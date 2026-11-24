@@ -200,6 +200,8 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
     la activa, así que `Espacio` funciona justo después de pinchar. Un clic en **cualquier punto
     de la barra de tiempo** (no solo en el círculo) salta ahí y reproduce desde ese
     punto.
+  - Un vídeo **grabado con el móvil en vertical** se ve de pie y a todo el
+    alto de la vista, también mientras arrastras la barra de tiempo.
   - **La barra de tiempo es una regla de fotogramas.** Al **arrastrar** por
     ella el vídeo te sigue fotograma a fotograma: siempre cae en un fotograma
     entero y, al soltar, te quedas en pausa en él (si estaba reproduciendo,

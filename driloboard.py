@@ -106,7 +106,7 @@ except ImportError:                                     # pragma: no cover
     HAS_VIDEO_EXPORT = False
 
 APP_NAME = "DriloBoard"
-VERSION = "2.6.1"
+VERSION = "2.6.2"
 
 
 def app_dir() -> Path:
@@ -14176,6 +14176,8 @@ larger than your screen.</p>
 <li>Tick <b>Videos</b> above the thumbnails to also list video files (mp4,
 mov, webm, mkv, avi…). It is off by default, and remembered.</li>
 <li>Video thumbnails show a ▶ badge with the duration.</li>
+<li>A video <b>shot with the phone upright</b> shows upright and fills the height of the
+view, also while you drag the time bar.</li>
 <li>In the preview and the large window a video opens <b>paused</b>, so
 browsing stays silent; tick <b>Autoplay</b> to have a video start playing as soon
 as you click it. Use the play button and the bar under it, or press <b>Space</b>:

@@ -190,7 +190,8 @@ webm, mkv, avi… — join the grid with a ▶ badge and their duration. They pl
 in the preview and the large window, opening paused so browsing stays silent
 (tick *Autoplay* to have them start playing as soon as you click them),
 and they go into categories and export like images. The editor and the A/B
-comparison stay image-only.
+comparison stay image-only. A video shot with the phone upright shows upright
+and fills the height of the view, also while you drag the time bar.
 **Click the video** to play or pause it; in the large window that also makes it the
 active window, so `Space` works right after the click. Click **anywhere on the time bar** (not
 only on its handle) to play from that point.
@@ -424,6 +425,9 @@ file, so they cannot touch your library. They cover, among other things:
 - Scrubbing: the time bar snaps to whole frames (with Shift for fine steps),
   frames are cached in memory and shown while dragging, the player settles on
   the exact frame, onion skin, playback speed and the stroke stabiliser.
+- Videos shot upright (stored sideways with a quarter-turn flag): the box is
+  upright, the cached frames are not stretched, and drawings made in the old
+  sideways box are moved onto it.
 - Annotation holds (a number of frames, or until the next one), the strip
   above the time bar, and the exported video: the drawing is on the frames
   where it is held and nowhere else.

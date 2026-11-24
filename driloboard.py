@@ -2755,6 +2755,62 @@ class FrameCache(QObject):
             self._decoded.pop(lejos, None)
 
 
+# --------------------------------------------------------------------------- #
+#  Videos grabados en vertical
+#
+#  Un movil en vertical guarda el video tumbado (1024 x 576, por ejemplo) y
+#  apunta en el archivo que se ensena girado un cuarto de vuelta. Qt lo pinta
+#  girado, pero la medida que da del video (nativeSize) es la de sin girar: la
+#  caja del visor quedaba apaisada, con el video pequeno en el centro, y los
+#  fotogramas de memoria, que si vienen ya girados, se estiraban a esa caja.
+# --------------------------------------------------------------------------- #
+def frame_turn(frame) -> int:
+    """Los grados (0, 90, 180 o 270) que se gira un fotograma al ensenarlo."""
+    for sacar in (lambda: frame.surfaceFormat().rotation(),
+                  lambda: frame.rotation(),
+                  lambda: frame.rotationAngle()):       # segun la version de Qt
+        try:
+            v = sacar()
+            grados = int(getattr(v, "value", v)) % 360
+        except Exception:
+            continue
+        if grados:
+            return grados
+    return 0
+
+
+def shown_video_size(nativo: QSizeF, ancho: int, alto: int, giro: int) -> QSizeF:
+    """La medida con que se ve un video: la que da Qt (nativo), de pie si el
+    fotograma (ancho x alto, sin girar) se ensena girado un cuarto de vuelta y
+    Qt la da tumbada como el. Si un Qt posterior la da ya girada, no se toca."""
+    if giro % 180 == 90 and ancho != alto and nativo.width() != nativo.height() \
+            and (nativo.width() > nativo.height()) == (ancho > alto):
+        return nativo.transposed()
+    return nativo
+
+
+def review_needs_turn(a: dict, w: float, h: float) -> bool:
+    """Una anotacion hecha cuando el visor ensenaba los videos verticales en
+    una caja tumbada: su caja es la del video (w x h) con ancho y alto cambiados."""
+    aw, ah = a.get("w") or 0, a.get("h") or 0
+    if aw <= 0 or ah <= 0 or w <= 0 or h <= 0 or aw == ah:
+        return False
+    return (aw > ah) != (w > h) and abs(aw * w - ah * h) <= 0.02 * aw * w
+
+
+def turned_review(a: dict) -> dict:
+    """Esa anotacion llevada a la caja de pie: el video se veia entero y
+    centrado dentro de la tumbada, y lo dibujado se queda sobre lo mismo."""
+    ow, oh = float(a["w"]), float(a["h"])
+    k = min(ow / oh, oh / ow)               # a cuanto se veia el video en la caja tumbada
+    x0, y0 = (ow - oh * k) / 2, (oh - ow * k) / 2
+    dibujo = [dict(f, puntos=[[round((x - x0) / k, 1), round((y - y0) / k, 1)]
+                              for x, y in f.get("puntos", [])],
+                   grosor=round(f.get("grosor", 4.0) / k, 2))
+              for f in a.get("draw") or []]
+    return dict(a, w=int(round(oh)), h=int(round(ow)), draw=dibujo)
+
+
 def review_page_image(frame: QImage, a: dict) -> QImage:
     """El fotograma con los dibujos de la anotacion encima, a la medida en que
     se dibujaron (un video con pixeles no cuadrados se ve de otro tamano)."""
@@ -2763,6 +2819,8 @@ def review_page_image(frame: QImage, a: dict) -> QImage:
         base.fill(QColor("#9a9ca1"))
         return base
     img = frame.convertToFormat(QImage.Format.Format_RGB32)
+    if review_needs_turn(a, img.width(), img.height()):
+        a = turned_review(a)
     w, h = a.get("w") or img.width(), a.get("h") or img.height()
     if (img.width(), img.height()) != (w, h):
         img = img.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
@@ -3032,6 +3090,8 @@ def review_frame_image(frame: QImage, a: dict | None, caption: bool = True) -> Q
     img = frame.convertToFormat(QImage.Format.Format_RGB32)
     if a is None or img.isNull():
         return img
+    if review_needs_turn(a, img.width(), img.height()):
+        a = turned_review(a)
     texto = review_text(a) if caption and (a.get("comment") or "").strip() else ""
     if not a.get("draw") and not texto:
         return img
@@ -8862,7 +8922,10 @@ class PreviewPane(QWidget):
         if self.player is not None:
             return
         self.video_item = QGraphicsVideoItem()
-        self.video_item.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
+        # la caja se le da ya con la proporcion del video (_set_video_box), y
+        # la llena entera: si se le deja a el cuadrarlo, en un video grabado en
+        # vertical se queda con la franja de en medio (ver shown_video_size)
+        self.video_item.setAspectRatioMode(Qt.AspectRatioMode.IgnoreAspectRatio)
         self.video_item.hide()
         self.scene.addItem(self.video_item)
         self.video_item.nativeSizeChanged.connect(self._on_native_size)
@@ -8973,6 +9036,10 @@ class PreviewPane(QWidget):
             self._frame_us = fin - inicio        # sin fps en el archivo: el fotograma lo dice
             self._sync_timeline()
         self._frame_start_us = inicio
+        # dos videos seguidos de la misma medida y distinto giro: Qt no avisa
+        caja = self._video_box(frame)
+        if caja.isValid() and not caja.isEmpty() and caja != self.video_item.size():
+            self._set_video_box(caja)
         if self._loop_jump(inicio):
             return
         if self._want_us is not None:
@@ -9940,7 +10007,7 @@ class PreviewPane(QWidget):
         self._play_after_seek() if salto else qt_call(self.player, "play")
 
     def _caption_video(self):
-        tam = self.video_item.nativeSize() if self.video_item is not None else QSizeF()
+        tam = self._video_box() if self.video_item is not None else QSizeF()
         partes = []
         if tam.isValid() and not tam.isEmpty():
             partes.append("%d x %d" % (tam.width(), tam.height()))
@@ -9950,15 +10017,43 @@ class PreviewPane(QWidget):
             partes.append("opening…")
         self._show_caption(self.loaded_path, *partes)
 
+    def _video_box(self, frame=None) -> QSizeF:
+        """La medida con que se ve el video: la que da Qt, de pie si el video
+        se grabo en vertical (ver shown_video_size)."""
+        tam = self.video_item.nativeSize()
+        if frame is None:
+            frame = self.video_item.videoSink().videoFrame()
+        if frame is not None and frame.isValid():
+            tam = shown_video_size(tam, frame.width(), frame.height(), frame_turn(frame))
+        return tam
+
     def _on_native_size(self, tam):
         if not self.showing_video or not tam.isValid() or tam.isEmpty():
             return
+        self._set_video_box(self._video_box())
+
+    def _set_video_box(self, tam: QSizeF):
         self.video_item.setSize(tam)
         self.overlay.set_box(QRectF(QPointF(0, 0), tam))
         self.onion.set_box(QRectF(QPointF(0, 0), tam))
         self.scene.setSceneRect(QRectF(QPointF(0, 0), tam))
+        self._onion_key = None
+        if self.scrub_item.isVisible() and not self.scrub_item.pixmap().isNull():
+            self._show_proxy(self.scrub_item.pixmap().toImage())
+        self._turn_old_reviews(tam)
         self.fit()
         self._caption_video()
+
+    def _turn_old_reviews(self, tam: QSizeF):
+        """Las anotaciones de este video hechas en la caja tumbada, a la de pie."""
+        lista = self.reviews()
+        if not any(review_needs_turn(a, tam.width(), tam.height()) for a in lista):
+            return
+        nueva = [turned_review(a) if review_needs_turn(a, tam.width(), tam.height()) else a
+                 for a in lista]
+        self.on_reviews_changed(self.loaded_path, nueva, "Annotations moved onto the upright video")
+        self._rv_list_sig = None
+        self._sync_review(force=True)
 
     def _on_duration(self, ms: int):
         self.sld_pos.blockSignals(True)

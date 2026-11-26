@@ -7,7 +7,18 @@ carpeta de red) y ejecuta DriloBoard.exe.
 Dentro del programa, el boton "? Help" de arriba a la derecha (o F1) explica
 como funciona todo. El manual en espanol esta en README.es.md.
 
-Novedades de la 2.6.1:
+Novedades de la 2.7:
+
+  - Que la maneje una IA (MCP): cualquier asistente que hable MCP (Claude,
+    Cursor, VS Code, Codex, Gemini CLI...) puede manejar DriloBoard: mirar los
+    trabajos, poner notas y comentarios, ordenar en categorias, dibujar sobre
+    imagenes y fotogramas de video y exportar los documentos. Help > Connect
+    an AI (MCP) da las lineas para pegar en la configuracion del asistente
+    (la orden es "DriloBoard.exe --mcp") y el interruptor para apagarlo.
+    Trabaja sobre la ventana abierta, todo se deshace con Ctrl+Z y no abre
+    nada a la red. En Windows es nuevo y esta poco probado.
+
+De la 2.6.1:
 
   - Espacio reproduce y pausa siempre que hay un video o un GIF puesto,
     tambien en la vista previa de la ventana principal (escribiendo en una

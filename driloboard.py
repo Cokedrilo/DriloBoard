@@ -8,6 +8,7 @@ El estado se guarda en biblioteca.json, junto a este script.
 """
 from __future__ import annotations
 
+import base64
 import copy
 import csv
 import datetime
@@ -19,6 +20,7 @@ import ntpath
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -61,8 +63,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication
                                QToolButton,
                                QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
-from PySide6.QtNetwork import (QNetworkAccessManager, QNetworkReply, QNetworkRequest,
-                               QSslSocket)
+from PySide6.QtNetwork import (QLocalServer, QNetworkAccessManager, QNetworkReply,
+                               QNetworkRequest, QSslSocket)
 
 # El video es opcional: QtMultimedia viene en PySide6-Addons, no en Essentials.
 # Sin el, DriloBoard sigue siendo un visor de imagenes y la casilla se apaga.
@@ -14242,6 +14244,25 @@ annotations gives its first and last frame. <b>Video</b> writes an MP4 copy of t
 with your drawings and comments on it, each for as long as it is held, and with its
 sound; the original file is never touched.</li>
 </ul>
+
+<h3>An AI assistant at the wheel (MCP)</h3>
+<p>DriloBoard can be driven by an AI assistant: Claude, Cursor, VS Code, Codex,
+Gemini CLI… anything that speaks <b>MCP</b>. <b>Help ▸ Connect an AI (MCP)…</b>
+gives the lines to paste into the assistant's configuration, and the switch.</p>
+<ul>
+<li>It works on <b>this window</b>: you see the folders it picks, the grades it
+sets and the drawings it makes, and DriloBoard opens by itself if it was closed.</li>
+<li>It can <b>look at the work</b> (an image with its edits, or the frames of a
+video), set grades and comments (many files at once), write a student's general
+comment, sort files into categories, edit and draw on images, comment and draw
+on video frames, compare two images and export the documents.</li>
+<li>Every change it makes is <b>one step of Ctrl+Z</b>, like yours. Your files
+are never modified; exporting never replaces a file unless you tell the
+assistant to.</li>
+<li>Nothing is opened to the network: the assistant talks to DriloBoard through
+a local channel that only your user on this computer can use. Untick <i>Let AI
+assistants control DriloBoard</i> and they are told it is switched off.</li>
+</ul>
 """
 
 
@@ -14598,6 +14619,9 @@ class MainWindow(QMainWindow):
         self.bank_window: BankWindow | None = None
         self._bank_state: dict = {}
         self._active_note = None                     # el editor de nota que tocaste ultimo
+        self.ai_control = True                       # dejar que una IA la maneje (MCP)
+        self.mcp: McpServer | None = None            # lo pone main(): las pruebas no escuchan
+        self._mcp_dialog = None
         self.times: dict[str, list] = {}             # ruta -> tramos de correccion
         self.tracker = TimeTracker(self)             # el cronometro (apagado al empezar)
         self.show_timer = True                       # el reloj abierto o plegado
@@ -16692,6 +16716,8 @@ class MainWindow(QMainWindow):
         SK.bind_action(a, "help")
         a = h.addAction("Keyboard shortcuts\u2026", self.show_shortcuts)
         SK.bind_action(a, "shortcuts")
+        a = h.addAction("Connect an AI (MCP)\u2026", self.show_mcp)
+        a.setToolTip("Let an AI assistant drive DriloBoard: how to connect it, and the switch")
         h.addSeparator()
         h.addAction("About DriloBoard…", self.about)
 
@@ -16758,6 +16784,23 @@ class MainWindow(QMainWindow):
         self._help.show()
         self._help.raise_()
         self._help.activateWindow()
+
+    def show_mcp(self):
+        """Como conectar una IA, y el interruptor. No es modal: se deja abierta."""
+        if self._mcp_dialog is None:
+            self._mcp_dialog = McpDialog(self)
+        self._mcp_dialog.refresh()
+        self._mcp_dialog.show()
+        self._mcp_dialog.raise_()
+        self._mcp_dialog.activateWindow()
+
+    def set_ai_control(self, on: bool):
+        """Con esto apagado la app sigue escuchando, pero a todo dice que no:
+        asi el puente no abre otra copia creyendo que esta cerrada."""
+        self.ai_control = bool(on)
+        if self._mcp_dialog is not None:
+            self._mcp_dialog.refresh()
+        self.touch()
 
     def about(self):
         QMessageBox.about(
@@ -17857,6 +17900,7 @@ class MainWindow(QMainWindow):
             "review_hold": PreviewPane.review_hold,
             "video_loop": PreviewPane.loop_default,
             "edit_smooth": EditorDialog.smooth,
+            "ai_control": self.ai_control,
         }
         try:
             if not self._backed_up and STATE_FILE.exists():
@@ -17945,6 +17989,7 @@ class MainWindow(QMainWindow):
         PreviewPane.loop_default = bool(data.get("video_loop", True))
         self.preview.set_loop(PreviewPane.loop_default)
         EditorDialog.smooth = clean_smooth(data.get("edit_smooth"))
+        self.ai_control = bool(data.get("ai_control", True))
         self.preview._sync_prefs_ui()
         anchos = data.get("edit_zone_widths")
         if isinstance(anchos, list) and len(anchos) == 2 and \
@@ -18044,6 +18089,8 @@ class MainWindow(QMainWindow):
                 d.accept()
             else:
                 d.reject()
+        if self.mcp is not None:                # ya no se atiende a ninguna IA
+            self.mcp.stop()
         self.tracker.flush()                    # lo que iba contando, apuntado
         self.tracker.timer.stop()
         self.commit_note()
@@ -18061,6 +18108,1727 @@ class MainWindow(QMainWindow):
             pool.clear()
             pool.waitForDone(3000)
         super().closeEvent(e)
+
+
+# --------------------------------------------------------------------------- #
+#  MCP: que una IA maneje DriloBoard
+#
+#  Dos piezas. La app, abierta, escucha en un socket local (QLocalServer: un
+#  socket de Unix o una tuberia con nombre de Windows, solo para este usuario;
+#  no abre ningun puerto de red) y atiende llamadas a herramientas en el hilo
+#  de la interfaz, por los mismos caminos que los botones: lo que cambia se
+#  deshace con Ctrl+Z. Y `DriloBoard --mcp` es un servidor MCP por stdio (lo
+#  que hablan Claude, Cursor, VS Code, Codex, Gemini CLI...) que no crea
+#  ventana: contesta el mismo a initialize y tools/list, y pasa cada tools/call
+#  a la app, abriendola si hace falta. El puente solo usa la biblioteca estandar.
+# --------------------------------------------------------------------------- #
+MCP_FILE = DATA_DIR / "mcp.json"            # donde escucha la app abierta
+MCP_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
+MCP_LAUNCH_WAIT_S = 45                      # lo que se espera a que la app arranque
+MCP_VIEW_SIDE = (256, 1024, 2048)           # lado de lo que se ensena: minimo, normal, maximo
+MCP_FRAMES_MAX = 8                          # fotogramas de un video por llamada
+MCP_SHAPES = {"arrow": "flecha", "line": "linea", "rect": "rect", "ellipse": "elipse",
+              "stroke": "trazo", "text": "texto"}
+MCP_INSTRUCTIONS = (
+    "DriloBoard is a teacher's board for reviewing images and videos: folders on the left "
+    "(each folder is a student; a class folder holds one subfolder per student), thumbnails "
+    "in the middle, categories on the right. Every file can carry a grade (0 to 10) and a "
+    "comment, each student a general comment, each video comments and drawings on single "
+    "frames. DriloBoard never modifies the files on disk: categories, edits and drawings "
+    "are instructions kept in its library, and every change you make is one step the user "
+    "can undo (the undo tool, or Ctrl+Z). Only the export_* tools write files, and they "
+    "never replace an existing one unless told to. Start with get_status and list_folders; "
+    "use view_file to actually look at a piece of work before judging it. Paths are "
+    "absolute. The window is live: the user sees what you do. If get_status says "
+    "blind_marking is on, the user is grading without knowing whose work it is: do not "
+    "tell them file or student names.")
+
+
+def _mcp_tool(nombre: str, texto: str, props: dict | None = None, required=(),
+              lee: bool = False) -> dict:
+    return {"name": nombre, "description": " ".join(texto.split()),
+            "inputSchema": {"type": "object", "properties": props or {},
+                            "required": list(required)},
+            "annotations": {"readOnlyHint": lee, "destructiveHint": False,
+                            "openWorldHint": False}}
+
+
+def _mcp_tools() -> list[dict]:
+    ruta = {"type": "string", "description": "Absolute path of the file."}
+    rutas = {"type": "array", "items": {"type": "string"},
+             "description": "Absolute paths of the files."}
+    pisar = {"type": "boolean",
+             "description": "Replace the destination if it already exists (default false)."}
+    formas = {
+        "type": "array",
+        "description": "Drawings. Points are fractions of what view_file shows: [0,0] is the "
+                       "top left corner and [1,1] the bottom right.",
+        "items": {"type": "object", "required": ["type", "points"], "properties": {
+            "type": {"type": "string", "enum": list(MCP_SHAPES)},
+            "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}},
+                       "description": "arrow and line: start and end (the arrow points at the "
+                                      "end). rect and ellipse: two opposite corners. stroke: "
+                                      "the path. text: where the text starts (its baseline)."},
+            "text": {"type": "string", "description": "What a 'text' drawing says."},
+            "color": {"type": "string", "description": "CSS colour, default #e6542f."},
+            "width": {"type": "number", "description": "Pen size from 1 to 5 (default 2); "
+                                                       "for text, its size."}}}}
+    return [
+        # ---- mirar --------------------------------------------------------- #
+        _mcp_tool("get_status", """What DriloBoard has open right now: version, library
+                  file, options (subfolders, videos, grades shown, blind marking, theme),
+                  what the window shows (selected folders, category filter, search, the
+                  file in the preview, the selected files), marking progress and the last
+                  step that can be undone.""", lee=True),
+        _mcp_tool("list_folders", """The folders in the library with their file counts,
+                  how many files are graded, the average grade, whether the folder is
+                  ticked as done and the student's general comment. With 'Include
+                  subfolders' on, each folder comes with its subfolders.""", lee=True),
+        _mcp_tool("list_files", """Files with their grade, comment, categories and whether
+                  they are edited. Without 'folder' or 'category' it lists what the grid
+                  shows now. 'folder' lists everything under that folder.""", {
+            "folder": {"type": "string", "description": "A library folder or one below it."},
+            "category": {"type": "string",
+                         "description": "Category name (its subcategories are included)."},
+            "search": {"type": "string",
+                       "description": "Words that the file or folder name must contain."},
+            "graded": {"type": "string", "enum": ["any", "graded", "ungraded"]},
+            "kind": {"type": "string", "enum": ["any", "image", "video"]},
+            "include_removed": {"type": "boolean",
+                                "description": "Also the files removed from DriloBoard."},
+            "limit": {"type": "integer", "description": "Default 200."},
+            "offset": {"type": "integer"}}, lee=True),
+        _mcp_tool("get_file", """Everything DriloBoard knows about one file: grade,
+                  comment, categories, size, the edit recipe, keyframes and frame
+                  comments of a video, the student folder and its general comment, and
+                  the marking time.""", {"path": ruta}, ["path"], lee=True),
+        _mcp_tool("view_file", """Look at a file: returns the picture itself. An image
+                  comes with its edits and drawings applied (original=true for the
+                  untouched file). For a video give time_ms (one time or up to 8) and you
+                  get those frames with their annotations drawn on, plus the duration and
+                  the frame rate; time_ms -1 is the last frame.""", {
+            "path": ruta,
+            "time_ms": {"description": "Video only: a time in milliseconds, or a list of "
+                                       "up to 8. Default 0.",
+                        "anyOf": [{"type": "number"},
+                                  {"type": "array", "items": {"type": "number"}}]},
+            "original": {"type": "boolean",
+                         "description": "Without edits, drawings or annotations."},
+            "max_side": {"type": "integer",
+                         "description": "Longest side in pixels, 256 to 2048 (default 1024)."}},
+                  ["path"], lee=True),
+        _mcp_tool("screenshot", """A picture of the DriloBoard window as the user sees
+                  it now.""", {"max_side": {"type": "integer",
+                                            "description": "Default 1600."}}, lee=True),
+        _mcp_tool("list_categories", """The category tree: name, colour and how many
+                  files each one holds.""", lee=True),
+        _mcp_tool("list_phrases", """The user's comment bank: the ready-made phrases they
+                  use when writing comments. Useful to write in their voice.""", lee=True),
+        _mcp_tool("get_marking_time", """The time the user has spent marking, per student
+                  and per file (only if they track it).""", lee=True),
+        # ---- moverse por la ventana ---------------------------------------- #
+        _mcp_tool("show", """Drive the window: choose folders in the left column, filter
+                  by a category, search, and select files in the grid (the first one
+                  opens in the preview). Only the keys you give change.""", {
+            "folders": {"type": "array", "items": {"type": "string"},
+                        "description": "Folders to select; an empty list shows them all."},
+            "category": {"type": ["string", "null"],
+                         "description": "Show only this category; null or '' removes the "
+                                        "filter."},
+            "uncategorised_only": {"type": "boolean"},
+            "search": {"type": "string", "description": "'' clears the search."},
+            "files": {"type": "array", "items": {"type": "string"},
+                      "description": "Files to select in the grid."}}),
+        _mcp_tool("compare", """Put two images in the preview as A and B, cross-faded, to
+                  compare them. stop=true ends the comparison.""", {
+            "a": {"type": "string"}, "b": {"type": "string"}, "stop": {"type": "boolean"}}),
+        _mcp_tool("set_options", """Switch options of the window. Only the keys you give
+                  change.""", {
+            "include_subfolders": {"type": "boolean"},
+            "show_videos": {"type": "boolean",
+                            "description": "Videos are only listed when this is on."},
+            "show_grades": {"type": "boolean",
+                            "description": "Off hides grades and comments everywhere."},
+            "blind_marking": {"type": "boolean", "description": "Hide the file names."},
+            "preview": {"type": "boolean", "description": "The preview below the grid."},
+            "track_time": {"type": "boolean"},
+            "theme": {"type": "string", "enum": ["dark", "light"]}}),
+        # ---- carpetas ------------------------------------------------------ #
+        _mcp_tool("add_folders", "Add folders to the library.",
+                  {"paths": {"type": "array", "items": {"type": "string"}}}, ["paths"]),
+        _mcp_tool("remove_folders", """Take top-level folders out of the library. Nothing
+                  is deleted from the disk, and their grades stay stored.""",
+                  {"paths": {"type": "array", "items": {"type": "string"}}}, ["paths"]),
+        _mcp_tool("refresh", "Re-read the folders from the disk."),
+        _mcp_tool("set_folder_done", "Tick or untick a folder as done (marked).", {
+            "folder": {"type": "string"}, "done": {"type": "boolean"}}, ["folder", "done"]),
+        # ---- notas y comentarios ------------------------------------------- #
+        _mcp_tool("set_notes", """Set the grade and/or the comment of one or many files,
+                  as a single undo step. Leave a key out to keep what the file has.""", {
+            "notes": {"type": "array", "items": {
+                "type": "object", "required": ["path"], "properties": {
+                    "path": ruta,
+                    "grade": {"type": ["number", "null"],
+                              "description": "0 to 10, two decimals at most; null clears it."},
+                    "comment": {"type": ["string", "null"],
+                                "description": "The whole comment; '' or null clears it."},
+                    "append": {"type": "boolean",
+                               "description": "Add the comment below the one it has."}}}}},
+                  ["notes"]),
+        _mcp_tool("set_student_comment", """The general comment of a student (of a
+                  folder), the one that heads their PDF. '' clears it.""", {
+            "folder": {"type": "string",
+                       "description": "The student's folder, or any file or folder in it."},
+            "comment": {"type": "string"}}, ["folder", "comment"]),
+        # ---- categorias ---------------------------------------------------- #
+        _mcp_tool("create_category", "Create a category (names are unique in the tree).", {
+            "name": {"type": "string"},
+            "parent": {"type": "string", "description": "Make it a subcategory of this one."},
+            "color": {"type": "string", "description": "CSS colour; by default the next "
+                                                       "one of the palette."}}, ["name"]),
+        _mcp_tool("rename_category", "Rename a category.", {
+            "name": {"type": "string"}, "new_name": {"type": "string"}}, ["name", "new_name"]),
+        _mcp_tool("delete_category", """Delete a category and its subcategories. No file
+                  is deleted.""", {"name": {"type": "string"}}, ["name"]),
+        _mcp_tool("assign_category", """Put files in a category (a file can be in several),
+                  or take them out with remove=true.""", {
+            "category": {"type": "string"}, "paths": rutas,
+            "remove": {"type": "boolean"}}, ["category", "paths"]),
+        _mcp_tool("remove_files", """Hide files from DriloBoard (they stay on the disk),
+                  or bring them back with restore=true.""", {
+            "paths": rutas, "restore": {"type": "boolean"}}, ["paths"]),
+        # ---- editar y anotar ----------------------------------------------- #
+        _mcp_tool("edit_image", """Change the non-destructive edit of an image. Only the
+                  keys you give change; reset=true starts from the untouched image.""", {
+            "path": ruta,
+            "reset": {"type": "boolean", "description": "Drop every edit and drawing first."},
+            "rotation": {"type": "integer", "enum": [0, 90, 180, 270],
+                         "description": "Quarter turns, clockwise."},
+            "angle": {"type": "number", "description": "Free straighten angle in degrees."},
+            "flip_h": {"type": "boolean"}, "flip_v": {"type": "boolean"},
+            "gray": {"type": "boolean"},
+            "brightness": {"type": "integer", "description": "-100 to 100."},
+            "contrast": {"type": "integer", "description": "-100 to 100."},
+            "hue": {"type": "integer", "description": "-180 to 180."},
+            "saturation": {"type": "integer", "description": "-100 to 100."},
+            "lightness": {"type": "integer", "description": "-100 to 100."},
+            "blur": {"type": "integer", "description": "0 to 50."},
+            "crop": {"description": "[x, y, width, height] as fractions (0 to 1) of the "
+                                    "ORIGINAL image, the one view_file gives with "
+                                    "original=true; null removes the crop.",
+                     "anyOf": [{"type": "array", "items": {"type": "number"}},
+                               {"type": "null"}]},
+            "clear_drawings": {"type": "boolean"}}, ["path"]),
+        _mcp_tool("annotate_image", """Draw on an image: arrows, lines, rectangles,
+                  ellipses, freehand strokes and text. The drawings are added to the ones
+                  it has (replace=true drops those first) and can be moved or deleted
+                  later in the editor.""", {
+            "path": ruta, "shapes": formas,
+            "replace": {"type": "boolean"}}, ["path", "shapes"]),
+        _mcp_tool("annotate_video", """Comment and/or draw on one frame of a video. The
+                  time snaps to the frame it falls in; giving a frame that already has an
+                  annotation changes it. delete=true removes the annotation of that
+                  frame.""", {
+            "path": ruta,
+            "time_ms": {"type": "number"},
+            "comment": {"type": "string", "description": "The whole comment of the frame."},
+            "shapes": formas,
+            "replace": {"type": "boolean",
+                        "description": "Drop the drawings the frame already has."},
+            "hold": {"description": "How long it stays on screen: a number of frames "
+                                    "(default 1) or 'next' (until the next annotation).",
+                     "anyOf": [{"type": "integer"}, {"type": "string", "enum": ["next"]}]},
+            "delete": {"type": "boolean"}}, ["path", "time_ms"]),
+        _mcp_tool("set_keyframes", """Set the keyframes of a video (the marks on its time
+                  bar), replacing the ones it has. An empty list clears them.""", {
+            "path": ruta,
+            "times_ms": {"type": "array", "items": {"type": "number"}}}, ["path", "times_ms"]),
+        _mcp_tool("undo", "Undo the last change (yours or the user's)."),
+        _mcp_tool("redo", "Redo what was just undone."),
+        # ---- exportar ------------------------------------------------------ #
+        _mcp_tool("export_grades", """Write the grades and comments to a document: .pdf
+                  (with thumbnails), .csv or .docx, chosen by the extension. Without
+                  'paths', the files the grid shows.""", {
+            "destination": {"type": "string"}, "paths": rutas, "overwrite": pisar},
+                  ["destination"]),
+        _mcp_tool("export_pdf", """One PDF with a page per file: the picture with its
+                  edits, the grade and the comment (videos give their annotated
+                  frames).""", {
+            "paths": rutas, "destination": {"type": "string"},
+            "before_after": {"type": "boolean",
+                             "description": "Edited images next to their original."},
+            "overwrite": pisar}, ["paths", "destination"]),
+        _mcp_tool("export_student_pdfs", """One PDF per student folder, named after the
+                  folder, into a directory. Without 'paths', the files the grid
+                  shows.""", {
+            "directory": {"type": "string"}, "paths": rutas,
+            "prefix": {"type": "string"}, "suffix": {"type": "string"},
+            "before_after": {"type": "boolean"}, "overwrite": pisar}, ["directory"]),
+        _mcp_tool("export_image", """Write a copy of an image with its edits and drawings
+                  applied, at full resolution.""", {
+            "path": ruta, "destination": {"type": "string"}, "overwrite": pisar},
+                  ["path", "destination"]),
+        _mcp_tool("export_video", """Write the review of a video: a .pdf with a page per
+                  annotated frame, or a .mp4 copy with the annotations burnt in (this
+                  one takes about as long as the video lasts).""", {
+            "path": ruta, "destination": {"type": "string"}, "overwrite": pisar},
+                  ["path", "destination"]),
+    ]
+
+
+MCP_TOOLS = _mcp_tools()
+MCP_TOOL_NAMES = {t["name"] for t in MCP_TOOLS}
+MCP_READ_ONLY = {t["name"] for t in MCP_TOOLS if t["annotations"]["readOnlyHint"]}
+
+
+class McpError(Exception):
+    """Lo que la IA pidio mal: vuelve como texto para que lo corrija."""
+
+
+class McpOut:
+    """Lo que devuelve una herramienta cuando ademas de datos lleva imagenes."""
+
+    def __init__(self, datos, imagenes=()):
+        self.datos = datos
+        self.imagenes = list(imagenes)
+
+
+def _mcp_image_block(img: QImage) -> dict:
+    """La imagen como la quiere MCP: JPEG en base64 (PNG si lleva transparencia)."""
+    for formato, tipo, calidad in (("JPEG", "image/jpeg", 85), ("PNG", "image/png", -1)):
+        if formato == "JPEG" and img.hasAlphaChannel():
+            continue
+        datos = QByteArray()
+        buf = QBuffer(datos)
+        buf.open(QBuffer.OpenModeFlag.WriteOnly)
+        bien = img.save(buf, formato, calidad)
+        buf.close()
+        if bien:
+            return {"type": "image", "mimeType": tipo,
+                    "data": base64.b64encode(bytes(datos)).decode("ascii")}
+    raise McpError("Could not encode the picture.")
+
+
+def _mcp_fit(img: QImage, lado: int) -> QImage:
+    if max(img.width(), img.height()) > lado:
+        return img.scaled(lado, lado, Qt.AspectRatioMode.KeepAspectRatio,
+                          Qt.TransformationMode.SmoothTransformation)
+    return img
+
+
+class McpTools:
+    """Las herramientas, una por metodo t_<nombre>. Todo pasa por los mismos
+    caminos que la interfaz (sin dialogos) y en su hilo."""
+
+    def __init__(self, win: "MainWindow"):
+        self.win = win
+        self._videos: dict[str, tuple] = {}     # ruta -> (mtime, us por fotograma, ms que dura)
+
+    def call(self, nombre: str, a: dict):
+        fn = getattr(self, "t_" + nombre, None)
+        if fn is None or nombre not in MCP_TOOL_NAMES:
+            raise McpError("Unknown tool: %s" % nombre)
+        return fn(a if isinstance(a, dict) else {})
+
+    # ---------------- lo que entra ---------------------------------------- #
+    @staticmethod
+    def _p(valor, que: str = "path") -> str:
+        if not isinstance(valor, str) or not valor.strip():
+            raise McpError("'%s' must be an absolute path." % que)
+        return canon_path(os.path.normpath(os.path.abspath(os.path.expanduser(valor.strip()))))
+
+    def _file(self, valor, que: str = "path") -> str:
+        """Un archivo que DriloBoard sabe ensenar y que existe (o del que ya guarda algo)."""
+        win, p = self.win, self._p(valor, que)
+        if os.path.splitext(p)[1].lower() not in (win.image_exts | VIDEO_EXTS):
+            raise McpError("Not an image or a video DriloBoard can show: %s" % p)
+        if not os.path.isfile(p) and p not in win.notes and p not in win.edits \
+                and p not in win.video_reviews:
+            raise McpError("No such file: %s" % p)
+        return p
+
+    def _files(self, a: dict, clave: str = "paths") -> list[str]:
+        v = a.get(clave)
+        if isinstance(v, str):
+            v = [v]
+        if not isinstance(v, list) or not v:
+            raise McpError("'%s' must be a list of file paths." % clave)
+        return list(dict.fromkeys(self._file(x, clave) for x in v))
+
+    def _image(self, valor, que: str = "path") -> str:
+        p = self._file(valor, que)
+        if is_video(p):
+            raise McpError("That is a video; this works with images: %s" % p)
+        return p
+
+    def _video(self, valor) -> str:
+        p = self._file(valor)
+        if not is_video(p):
+            raise McpError("That is not a video: %s" % p)
+        if not HAS_VIDEO:
+            raise McpError("This copy of DriloBoard has no video support.")
+        if not os.path.isfile(p):
+            raise McpError("No such file: %s" % p)
+        return p
+
+    def _in_library(self, carpeta: str) -> bool:
+        return any(carpeta == r or carpeta.startswith(r.rstrip(os.sep) + os.sep)
+                   for r in self.win.folders)
+
+    def _folder(self, valor, que: str = "folder") -> str:
+        f = self._p(valor, que)
+        if not self._in_library(f):
+            raise McpError("That folder is not in DriloBoard (add_folders adds it): %s" % f)
+        return f
+
+    def _cat(self, nombre) -> dict:
+        c = self.win.cat_by_name(nombre) if isinstance(nombre, str) else None
+        if c is None:
+            raise McpError("There is no category named %r; list_categories shows them."
+                           % (nombre,))
+        return c
+
+    @staticmethod
+    def _dest(a: dict, exts: tuple, clave: str = "destination") -> str:
+        v = a.get(clave)
+        if not isinstance(v, str) or not v.strip():
+            raise McpError("'%s' must be the path of the file to write." % clave)
+        d = os.path.normpath(os.path.abspath(os.path.expanduser(v.strip())))
+        if os.path.splitext(d)[1].lower() not in exts:
+            raise McpError("The destination must end in %s." % " or ".join(exts))
+        if not os.path.isdir(os.path.dirname(d)):
+            raise McpError("The folder to write into does not exist: %s" % os.path.dirname(d))
+        if os.path.exists(d) and not a.get("overwrite"):
+            raise McpError("That file already exists (overwrite=true replaces it): %s" % d)
+        return d
+
+    @staticmethod
+    def _number(v, que: str, minimo: float, maximo: float) -> float:
+        if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) \
+                or not minimo <= v <= maximo:
+            raise McpError("'%s' must be a number from %g to %g." % (que, minimo, maximo))
+        return v
+
+    # ---------------- lo que sale ----------------------------------------- #
+    def _entry(self, p: str) -> dict:
+        win = self.win
+        d = {"path": p, "name": os.path.basename(p),
+             "kind": "video" if is_video(p) else "image"}
+        n = win.notes.get(p) or {}
+        if n.get("grade") is not None:
+            d["grade"] = n["grade"]
+        if n.get("comment"):
+            d["comment"] = n["comment"]
+        cats = [c["name"] for c in win.cats_for_path(p)]
+        if cats:
+            d["categories"] = cats
+        if win.is_edited(p):
+            d["edited"] = True
+        if win.video_reviews.get(p):
+            d["frame_comments"] = len(win.video_reviews[p])
+        if p in win.removed:
+            d["removed"] = True
+        return d
+
+    def _view(self) -> dict:
+        win, tree = self.win, self.win.folder_tree
+        pv = win.preview
+        return {
+            "selected_folders": [it.data(0, Qt.ItemDataRole.UserRole)
+                                 for it in tree.all_items() if it.isSelected()],
+            "category_filter": (win.current_category() or {}).get("name")
+            if win.chk_only_cat.isChecked() else None,
+            "uncategorised_only": win.chk_unassigned.isChecked(),
+            "search": win.search_box.text(),
+            "files_in_view": win.model.rowCount(),
+            "selected_files": win.selected_images(),
+            "preview": [pv.path, pv.path_b] if pv.comparing else pv.path,
+        }
+
+    def _options(self) -> dict:
+        win = self.win
+        return {"include_subfolders": win.recursive, "show_videos": win.show_videos,
+                "video_support": HAS_VIDEO, "show_grades": win.show_notes,
+                "blind_marking": _blind, "preview": win.chk_preview.isChecked(),
+                "track_time": win.tracker.enabled, "theme": _theme}
+
+    # ---------------- mirar ------------------------------------------------ #
+    def t_get_status(self, a):
+        win = self.win
+        return {"app": APP_NAME, "version": VERSION, "library_file": str(STATE_FILE),
+                "folders": len(win.folders), "categories": len(win.flat_cats()),
+                "files_with_a_note": len(win.notes),
+                "options": self._options(), "window": self._view(),
+                "progress": win.marking_progress(),
+                "can_undo": shown_text(win._undo[-1][0]) if win._undo else None,
+                "can_redo": shown_text(win._redo[-1][0]) if win._redo else None}
+
+    def t_list_folders(self, a):
+        win = self.win
+
+        def nodo(n: dict, raiz: bool) -> dict:
+            f = n["path"]
+            archivos = [p for p in win.files_of(f) if p not in win.removed]
+            st = grade_stats(archivos, win.notes)
+            d = {"path": f, "name": n["name"], "files": len(archivos),
+                 "graded": st["graded"], "done": f in win.folders_done}
+            if st["avg"] is not None:
+                d["average"] = round(st["avg"], 2)
+            if raiz and not os.path.isdir(f):
+                d["missing"] = True             # el disco sin enchufar, la nube sin bajar
+            if win.folder_comments.get(f):
+                d["general_comment"] = win.folder_comments[f]
+            if win.recursive and n["children"]:
+                d["subfolders"] = [nodo(k, False) for k in n["children"]]
+            return d
+        return {"include_subfolders": win.recursive, "show_videos": win.show_videos,
+                "folders": [nodo(win.tree_of(f), True) for f in win.folders]}
+
+    def t_list_files(self, a):
+        win = self.win
+        if a.get("folder"):
+            paths = scan_folder(self._folder(a["folder"]), True, win.exts)
+        elif a.get("category"):
+            paths = subtree_images(self._cat(a["category"]))
+            if not win.show_videos:
+                paths = [p for p in paths if not is_video(p)]
+        else:
+            paths = list(win.model.paths())
+        if not a.get("include_removed"):
+            paths = [p for p in paths if p not in win.removed]
+        terms = search_terms(a["search"]) if isinstance(a.get("search"), str) else []
+        if terms:
+            paths = [p for p in paths if matches_search(p, terms)]
+        if a.get("graded") in ("graded", "ungraded"):
+            quiero = a["graded"] == "graded"
+            paths = [p for p in paths
+                     if ((win.notes.get(p) or {}).get("grade") is not None) == quiero]
+        if a.get("kind") in ("image", "video"):
+            paths = [p for p in paths if is_video(p) == (a["kind"] == "video")]
+        desde = max(0, int(a.get("offset") or 0))
+        cuantos = max(1, min(2000, int(a.get("limit") or 200)))
+        trozo = paths[desde:desde + cuantos]
+        out = {"total": len(paths), "offset": desde,
+               "files": [self._entry(p) for p in trozo]}
+        if desde + len(trozo) < len(paths):
+            out["next_offset"] = desde + len(trozo)
+        if not win.show_videos:
+            out["note"] = "Videos are not listed: set_options show_videos=true lists them."
+        return out
+
+    def _source_size(self, path: str) -> tuple[int, int]:
+        """La medida del original tal como se ve (con el giro que diga su EXIF)."""
+        r = QImageReader(path)
+        r.setAutoTransform(True)
+        tam = r.size()
+        if not tam.isValid():
+            img = r.read()
+            if img.isNull():
+                raise McpError("Could not read the image: %s" % path)
+            return img.width(), img.height()
+        try:
+            t = r.transformation()
+            tumbada = bool(int(getattr(t, "value", t)) & 4)     # TransformationRotate90
+        except (TypeError, ValueError):
+            tumbada = False
+        return (tam.height(), tam.width()) if tumbada else (tam.width(), tam.height())
+
+    def t_get_file(self, a):
+        win = self.win
+        p = self._file(a.get("path"))
+        d = self._entry(p)
+        d["exists"] = os.path.isfile(p)
+        if self._in_library(os.path.dirname(p)):
+            alumno = win.student_of(p)
+            d["student_folder"] = alumno
+            if win.folder_comments.get(alumno):
+                d["student_general_comment"] = win.folder_comments[alumno]
+        if is_video(p):
+            d["keyframes_ms"] = win.marks_of(p)
+            d["frame_comments"] = [
+                dict({"time_ms": x["ms"], "stamp": review_stamp(x["ms"], x.get("frame", 0)),
+                      "comment": x.get("comment", ""), "drawings": len(x.get("draw") or [])},
+                     **({"hold": x["hold"]} if x.get("hold") else {}))
+                for x in win.reviews_of(p)]
+        elif d["exists"]:
+            w, h = self._source_size(p)
+            d["size"] = [w, h]
+            edit = win.edits.get(p)
+            if not is_empty_edit(edit):
+                base = empty_edit()
+                d["edit"] = {k: v for k, v in edit.items()
+                             if k in base and k not in ("draw", "capas") and v != base[k]}
+                d["drawings"] = len(edit.get("draw") or [])
+                d["size_edited"] = list(edited_size(edit, w, h))
+        segundos = time_total(win.times.get(p))
+        if segundos:
+            d["marking_seconds"] = segundos
+        return d
+
+    # los videos: cuanto dura un fotograma y cuanto dura el video se saben al
+    # abrirlo; se apunta para no abrirlo dos veces por llamada
+    def _grab(self, path: str, mss: list) -> tuple[list, list, float]:
+        g = FrameGrabber(path, self.win)
+        try:
+            frames = g.grab(list(mss))
+            return frames, list(g.times_ms), (g.frame_us or 40000.0)
+        finally:
+            g.deleteLater()
+
+    def _video_info(self, path: str) -> tuple[float, int]:
+        """(microsegundos por fotograma, ms que dura)."""
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            mtime = 0
+        visto = self._videos.get(path)
+        if visto and visto[0] == mtime:
+            return visto[1], visto[2]
+        frames, tiempos, fus = self._grab(path, [FrameGrabber.LAST])
+        if not frames or frames[0].isNull():
+            raise McpError("Could not read the video: %s" % path)
+        dura = int(round(tiempos[0] + fus / 1000))
+        self._videos[path] = (mtime, fus, dura)
+        return fus, dura
+
+    def _frames(self, path: str, mss: list) -> tuple[list[tuple], float, int]:
+        """[(imagen, ms en que empieza su fotograma, numero de fotograma)]."""
+        fus, dura = self._video_info(path)
+        ultimo = max(0, int(round(dura * 1000 / fus)) - 1)
+        indices = [ultimo if m < 0 else min(ultimo, int(m * 1000 / fus + 1e-6)) for m in mss]
+        tiempos = [int(round(i * fus / 1000)) for i in indices]
+        frames, _t, _f = self._grab(path, tiempos)
+        if any(f.isNull() for f in frames):
+            raise McpError("Could not read that frame of the video.")
+        return list(zip(frames, tiempos, indices)), fus, dura
+
+    def t_view_file(self, a):
+        win = self.win
+        p = self._file(a.get("path"))
+        if not os.path.isfile(p):
+            raise McpError("No such file: %s" % p)
+        lado = int(a.get("max_side") or MCP_VIEW_SIDE[1])
+        lado = max(MCP_VIEW_SIDE[0], min(MCP_VIEW_SIDE[2], lado))
+        original = bool(a.get("original"))
+        info = self._entry(p)
+        if not is_video(p):
+            img = pdf_page_image(p, None if original else win.edits.get(p), lado)
+            if img.isNull():
+                raise McpError("Could not read the image: %s" % p)
+            info["shown"] = "original" if original or not win.is_edited(p) else "edited"
+            info["size_shown"] = [img.width(), img.height()]
+            return McpOut(info, [img])
+        self._video(p)
+        mss = a.get("time_ms", 0)
+        mss = mss if isinstance(mss, list) else [mss]
+        if not mss or len(mss) > MCP_FRAMES_MAX:
+            raise McpError("Give from 1 to %d times in time_ms." % MCP_FRAMES_MAX)
+        mss = [self._number(m, "time_ms", -1, 10 ** 9) for m in mss]
+        frames, fus, dura = self._frames(p, mss)
+        lista = win.reviews_of(p)
+        info.update(duration_ms=dura, fps=round(1_000_000 / fus, 3), frames=[])
+        info.pop("frame_comments", None)
+        imagenes = []
+        for img, ms, n in frames:
+            visto = None if original else review_shown(lista, ms, fus / 1000.0, dura)
+            nota = lista[visto] if visto is not None else None
+            imagenes.append(_mcp_fit(review_frame_image(img, nota), lado))
+            f = {"time_ms": ms, "frame": n, "stamp": review_stamp(ms, n)}
+            if nota is not None:
+                f["annotation"] = {"time_ms": nota["ms"], "comment": nota.get("comment", ""),
+                                   "drawings": len(nota.get("draw") or [])}
+            info["frames"].append(f)
+        info["size_shown"] = [imagenes[0].width(), imagenes[0].height()]
+        return McpOut(info, imagenes)
+
+    def t_screenshot(self, a):
+        win = self.win
+        img = win.grab().toImage()
+        if img.isNull():
+            raise McpError("The window could not be captured.")
+        return McpOut({"window": [win.width(), win.height()], "minimized": win.isMinimized()},
+                      [_mcp_fit(img, max(400, min(3000, int(a.get("max_side") or 1600))))])
+
+    def t_list_categories(self, a):
+        def nodo(c: dict) -> dict:
+            d = {"name": c["name"], "color": c["color"], "files": len(c["images"])}
+            if c["children"]:
+                d["files_with_subcategories"] = len(subtree_images(c))
+                d["subcategories"] = [nodo(k) for k in c["children"]]
+            return d
+        return {"categories": [nodo(c) for c in self.win.categories]}
+
+    def t_list_phrases(self, a):
+        banco = self.win.bank_store
+        return {"bank": banco.name, "banks": banco.names(),
+                "phrases": [dict({"label": f.get("plano", ""), "text": f.get("texto", "")},
+                                 **({"tag": f["tag"]} if f.get("tag") else {}))
+                            for f in banco.phrases]}
+
+    def t_get_marking_time(self, a):
+        win = self.win
+        datos = time_dataset(folder_groups(sorted(win.times), win.folders), win.times, win.notes)
+        return {"tracking": win.tracker.enabled,
+                "counting_now": {"path": win.tracker.path,
+                                 "seconds_not_yet_added": int(win.tracker.live())}
+                if win.tracker.path and win.tracker.counting() else None,
+                "total_seconds": sum(d["seconds"] for d in datos),
+                "students": [{"student": d["name"], "folder": d["folder"],
+                              "seconds": d["seconds"],
+                              "files": [{"path": f["path"], "seconds": f["seconds"],
+                                         "grade": f["grade"]} for f in d["files"]]}
+                             for d in datos]}
+
+    # ---------------- moverse por la ventana ------------------------------ #
+    def t_show(self, a):
+        win = self.win
+        win.commit_note()
+        if "folders" in a:
+            quiero = [self._p(f, "folders") for f in (a["folders"] or [])]
+            tree = win.folder_tree
+            items = {it.data(0, Qt.ItemDataRole.UserRole): it for it in tree.all_items()}
+            faltan = [f for f in quiero if f not in items]
+            if faltan:
+                raise McpError(
+                    "Not in the folders column: %s. Top-level folders come from add_folders; "
+                    "subfolders only show with set_options include_subfolders=true."
+                    % ", ".join(faltan))
+            tree.blockSignals(True)
+            tree.clearSelection()
+            for f in quiero:
+                items[f].setSelected(True)
+                padre = items[f].parent()
+                while padre is not None:            # que se vea lo elegido
+                    padre.setExpanded(True)
+                    padre = padre.parent()
+            tree.blockSignals(False)
+        if "category" in a:
+            if a["category"]:
+                c = self._cat(a["category"])
+                tree = win.cat_tree
+                tree.blockSignals(True)
+                for it in tree.all_items():
+                    if tree.name_of(it) == c["name"]:
+                        tree.setCurrentItem(it)
+                        it.setSelected(True)
+                tree.blockSignals(False)
+            win.chk_only_cat.blockSignals(True)
+            win.chk_only_cat.setChecked(bool(a["category"]))
+            win.chk_only_cat.blockSignals(False)
+        if "uncategorised_only" in a:
+            win.chk_unassigned.blockSignals(True)
+            win.chk_unassigned.setChecked(bool(a["uncategorised_only"]))
+            win.chk_unassigned.blockSignals(False)
+        if "search" in a:
+            if a["search"] and _blind:
+                raise McpError("Blind marking is on, and it turns the search off.")
+            win.search_box.setText(str(a["search"] or ""))
+            win._search_timer.stop()
+        win.refresh_images()
+        out = {}
+        if "files" in a:
+            quiero = [self._p(f, "files") for f in (a["files"] or [])]
+            estan = [p for p in quiero if p in win.model._row]
+            sm = win.view.selectionModel()
+            sm.clearSelection()
+            if estan:
+                if not win.chk_preview.isChecked():
+                    win.chk_preview.setChecked(True)
+                idx = win.model.index(win.model._row[estan[0]])
+                win.view.setCurrentIndex(idx)
+                win.reselect(set(estan), estan[0])
+                win.view.scrollTo(idx)
+            fuera = [p for p in quiero if p not in estan]
+            if fuera:
+                out["not_in_view"] = fuera
+        out["window"] = self._view()
+        return out
+
+    def t_compare(self, a):
+        win = self.win
+        if a.get("stop"):
+            win.clear_marks()
+            return "Comparison ended."
+        pa, pb = self._image(a.get("a"), "a"), self._image(a.get("b"), "b")
+        if pa == pb:
+            raise McpError("A and B are the same file.")
+        win.mark_a, win.mark_b = pa, pb
+        win.update_marks(compare=True)
+        return "Comparing A (%s) and B (%s) in the preview." % (os.path.basename(pa),
+                                                             os.path.basename(pb))
+
+    def t_set_options(self, a):
+        win = self.win
+        win.commit_note()
+        if "include_subfolders" in a:
+            win.chk_recursive.setChecked(bool(a["include_subfolders"]))
+        if "show_videos" in a:
+            if a["show_videos"] and not HAS_VIDEO:
+                raise McpError("This copy of DriloBoard has no video support.")
+            win.chk_videos.setChecked(bool(a["show_videos"]))
+        if "show_grades" in a:
+            win.set_show_notes(bool(a["show_grades"]))
+        if "blind_marking" in a:
+            win.set_blind(bool(a["blind_marking"]))
+        if "preview" in a:
+            win.chk_preview.setChecked(bool(a["preview"]))
+        if "track_time" in a:
+            win.act_track.setChecked(bool(a["track_time"]))
+        if "theme" in a:
+            if a["theme"] not in ("dark", "light"):
+                raise McpError("theme is 'dark' or 'light'.")
+            win.set_theme(a["theme"])
+        return {"options": self._options()}
+
+    # ---------------- carpetas -------------------------------------------- #
+    def t_add_folders(self, a):
+        win = self.win
+        v = a.get("paths")
+        v = [v] if isinstance(v, str) else v
+        if not isinstance(v, list) or not v:
+            raise McpError("'paths' must be a list of folders.")
+        carpetas = [self._p(f, "paths") for f in v]
+        faltan = [f for f in carpetas if not os.path.isdir(f)]
+        if faltan:
+            raise McpError("Not a folder: %s" % ", ".join(faltan))
+        nuevas = [f for f in dict.fromkeys(carpetas) if f not in win.folders]
+        win.add_folders(carpetas)
+        return {"added": nuevas, "already_there": [f for f in carpetas if f not in nuevas],
+                "folders": len(win.folders)}
+
+    def t_remove_folders(self, a):
+        win = self.win
+        v = a.get("paths")
+        v = [v] if isinstance(v, str) else v
+        if not isinstance(v, list) or not v:
+            raise McpError("'paths' must be a list of folders.")
+        pedidas = {self._p(f, "paths") for f in v}
+        fuera = [f for f in win.folders if f in pedidas]
+        if not fuera:
+            raise McpError("None of those is a top-level folder of the library.")
+        win.commit_note()
+        win.push_undo("remove %d folder(s)" % len(fuera))
+        for f in fuera:
+            win.folders.remove(f)
+            win._tree_cache.pop(f, None)
+        win.refresh_folders()
+        win.refresh_images()
+        win.touch()
+        return {"removed": fuera, "folders": len(win.folders)}
+
+    def t_refresh(self, a):
+        self.win.rescan()
+        return {"files_in_view": self.win.model.rowCount()}
+
+    def t_set_folder_done(self, a):
+        win = self.win
+        f = self._folder(a.get("folder"))
+        on = bool(a.get("done"))
+        if on != (f in win.folders_done):
+            win.folders_auto.add(f)             # decidido a mano: ya no se marca sola
+            (win.folders_done.add if on else win.folders_done.discard)(f)
+            win.refresh_folders()
+            win.touch()
+        return {"folder": f, "done": on}
+
+    # ---------------- notas y comentarios --------------------------------- #
+    def t_set_notes(self, a):
+        win = self.win
+        pedidas = a.get("notes")
+        if not isinstance(pedidas, list) or not pedidas:
+            raise McpError("'notes' must be a list of {path, grade, comment}.")
+        win.commit_note()
+        nuevas: dict[str, dict] = {}
+        for it in pedidas:
+            if not isinstance(it, dict):
+                raise McpError("Each note is an object: {path, grade, comment}.")
+            p = self._file(it.get("path"))
+            n = dict(nuevas.get(p, win.notes.get(p) or {}))
+            if "grade" in it:
+                if it["grade"] is None:
+                    n.pop("grade", None)
+                else:
+                    n["grade"] = round(float(self._number(it["grade"], "grade", 0, GRADE_MAX)), 2)
+            if "comment" in it:
+                c = it["comment"] if it["comment"] is not None else ""
+                if not isinstance(c, str):
+                    raise McpError("'comment' must be text.")
+                if it.get("append") and n.get("comment") and c.strip():
+                    c = n["comment"].rstrip() + "\n" + c
+                if c.strip():
+                    n["comment"] = c.rstrip()
+                else:
+                    n.pop("comment", None)
+            nuevas[p] = n
+        cambian = {p: n for p, n in nuevas.items() if n != (win.notes.get(p) or {})}
+        if not cambian:
+            return {"changed": 0}
+        primero = next(iter(cambian))
+        win.push_undo(with_name("grade and comment", primero) if len(cambian) == 1
+                      else "grades and comments of %d files" % len(cambian))
+        for p, n in cambian.items():
+            if n:
+                win.notes[p] = n
+            else:
+                win.notes.pop(p, None)
+        for ed in win.live_note_editors():
+            if ed.path in cambian:
+                ed.load(ed.path)
+        win.refresh_note_views()
+        return {"changed": len(cambian), "progress": win.marking_progress()}
+
+    def t_set_student_comment(self, a):
+        win = self.win
+        f = self._p(a.get("folder"), "folder")
+        if os.path.isfile(f):
+            f = os.path.dirname(f)
+        if not self._in_library(f):
+            raise McpError("That folder is not in DriloBoard (add_folders adds it): %s" % f)
+        texto = a.get("comment")
+        if not isinstance(texto, str):
+            raise McpError("'comment' must be text ('' clears it).")
+        win.commit_note()
+        alumno = win.student_of_folder(f)
+        win.store_folder_comment(alumno, texto.rstrip())
+        return {"student_folder": alumno, "general_comment": win.folder_comment_of(alumno)}
+
+    # ---------------- categorias ------------------------------------------ #
+    def t_create_category(self, a):
+        win = self.win
+        nombre = a.get("name").strip() if isinstance(a.get("name"), str) else ""
+        if not nombre:
+            raise McpError("'name' is missing.")
+        if win.cat_by_name(nombre):
+            raise McpError("A category named %r already exists (names are unique)." % nombre)
+        padre = self._cat(a["parent"]) if a.get("parent") else None
+        color = PALETTE[len(win.flat_cats()) % len(PALETTE)]
+        if a.get("color"):
+            c = QColor(str(a["color"]))
+            if not c.isValid():
+                raise McpError("Not a colour: %r" % (a["color"],))
+            color = c.name()
+        win.push_undo("create category '%s'" % nombre)
+        (padre["children"] if padre else win.categories).append(
+            {"name": nombre, "color": color, "images": [], "children": []})
+        win.refresh_categories()
+        win.touch()
+        return {"name": nombre, "color": color, "parent": padre["name"] if padre else None}
+
+    def t_rename_category(self, a):
+        win = self.win
+        c = self._cat(a.get("name"))
+        nuevo = a.get("new_name").strip() if isinstance(a.get("new_name"), str) else ""
+        if not nuevo:
+            raise McpError("'new_name' is missing.")
+        if nuevo != c["name"]:
+            if win.cat_by_name(nuevo):
+                raise McpError("A category named %r already exists." % nuevo)
+            win.push_undo("rename '%s'" % c["name"])
+            c["name"] = nuevo
+            win.refresh_categories()
+            win.touch()
+        return {"name": nuevo}
+
+    def t_delete_category(self, a):
+        win = self.win
+        c = self._cat(a.get("name"))
+        hijas = len(list(iter_cats(c["children"])))
+        win.push_undo("delete category '%s'" % c["name"])
+        loc = locate_cat(win.categories, c["name"])
+        if loc:
+            loc[0].pop(loc[1])
+        win.refresh_categories()
+        win.refresh_images()
+        win.touch()
+        return {"deleted": c["name"], "subcategories_deleted": hijas}
+
+    def t_assign_category(self, a):
+        win = self.win
+        c = self._cat(a.get("category"))
+        paths = self._files(a)
+        antes = len(c["images"])
+        if a.get("remove"):
+            if set(paths) & set(c["images"]):
+                win.unassign_paths(c["name"], paths)
+        else:
+            win.assign_paths(c["name"], paths)
+        return {"category": c["name"], "files": len(c["images"]),
+                "changed": abs(len(c["images"]) - antes)}
+
+    def t_remove_files(self, a):
+        win = self.win
+        paths = self._files(a)
+        antes = len(win.removed)
+        if a.get("restore"):
+            win.restore_removed(paths)
+        else:
+            win.remove_selected(paths)
+        return {"changed": abs(len(win.removed) - antes), "removed_files": len(win.removed)}
+
+    # ---------------- editar y anotar ------------------------------------- #
+    def _shapes(self, crudo, mapa, alto: float) -> list[dict]:
+        """Los dibujos que manda la IA, al formato de la biblioteca. mapa lleva
+        un punto dado en fracciones de lo que se ve a las coordenadas del dibujo."""
+        if not isinstance(crudo, list) or not crudo:
+            raise McpError("'shapes' must be a list of drawings.")
+        out = []
+        for s in crudo:
+            if not isinstance(s, dict) or s.get("type") not in MCP_SHAPES:
+                raise McpError("Each drawing needs a 'type': %s." % ", ".join(MCP_SHAPES))
+            tipo = MCP_SHAPES[s["type"]]
+            pts = s.get("points")
+            if isinstance(pts, list) and len(pts) == 2 and all(
+                    isinstance(v, (int, float)) and not isinstance(v, bool) for v in pts):
+                pts = [pts]                     # un solo punto, dado sin su lista
+            if not isinstance(pts, list) or not pts or not all(
+                    isinstance(q, (list, tuple)) and len(q) == 2 and all(
+                        isinstance(v, (int, float)) and not isinstance(v, bool)
+                        and math.isfinite(v) for v in q) for q in pts):
+                raise McpError("'points' must be a list of [x, y] pairs, as fractions from "
+                               "0 to 1 of the picture.")
+            if tipo not in ("texto", "trazo") and len(pts) < 2:
+                raise McpError("A %s needs two points." % s["type"])
+            if any(not -0.5 <= v <= 1.5 for q in pts for v in q):
+                raise McpError("Points are fractions of the picture, from 0 to 1 (not pixels).")
+            f = {"tipo": tipo,
+                 "puntos": [[round(x, 1), round(y, 1)] for x, y in (mapa(*q) for q in pts)],
+                 "color": REVIEW_COLORS[0],
+                 "grosor": review_pen(self._number(s.get("width", 2), "width", 0.2, 20), alto)}
+            if s.get("color"):
+                c = QColor(str(s["color"]))
+                if not c.isValid():
+                    raise McpError("Not a colour: %r" % (s["color"],))
+                f["color"] = c.name()
+            if tipo == "texto":
+                if not isinstance(s.get("text"), str) or not s["text"].strip():
+                    raise McpError("A text drawing needs its 'text'.")
+                f["texto"] = s["text"]
+            out.append(f)
+        return out
+
+    def _editable(self, valor) -> str:
+        p = self._image(valor)
+        if is_gif(p):
+            raise McpError("GIFs cannot be edited or drawn on.")
+        if not os.path.isfile(p):
+            raise McpError("No such file: %s" % p)
+        return p
+
+    def t_edit_image(self, a):
+        win = self.win
+        p = self._editable(a.get("path"))
+        w, h = self._source_size(p)
+        e = empty_edit() if a.get("reset") else dict(empty_edit(),
+                                                     **copy.deepcopy(win.edits.get(p) or {}))
+        if "rotation" in a:
+            if a["rotation"] not in (0, 90, 180, 270):
+                raise McpError("rotation is 0, 90, 180 or 270.")
+            e["rot"] = int(a["rotation"])
+        if "angle" in a:
+            e["angle"] = round(float(self._number(a["angle"], "angle", -180, 180)), 2)
+        for k in ("flip_h", "flip_v", "gray"):
+            if k in a:
+                e[k] = bool(a[k])
+        for clave, mia in (("brightness", "bright"), ("contrast", "contrast"), ("hue", "hue"),
+                           ("saturation", "sat"), ("lightness", "light"), ("blur", "blur")):
+            if clave in a:
+                lo, hi = next((lo, hi) for k, _r, lo, hi in ADJUST_SLIDERS if k == mia)
+                e[mia] = int(round(self._number(a[clave], clave, lo, hi)))
+        if "crop" in a:
+            if a["crop"] is None:
+                e["crop"] = None
+            else:
+                c = a["crop"]
+                if not isinstance(c, list) or len(c) != 4:
+                    raise McpError("crop is [x, y, width, height] in fractions, or null.")
+                x, y, cw, ch = (self._number(v, "crop", 0, 1) for v in c)
+                if cw <= 0 or ch <= 0 or x + cw > 1.0001 or y + ch > 1.0001:
+                    raise McpError("The crop must stay inside the image.")
+                sw, sh = straightened_size(e, w, h)
+                e["crop"] = [int(x * sw), int(y * sh),
+                             max(1, int(round(cw * sw))), max(1, int(round(ch * sh)))]
+        if a.get("clear_drawings"):
+            e["draw"], e["capas"] = [], []
+        if edit_signature(e) == edit_signature(win.edits.get(p)):
+            return {"changed": False}
+        win.set_edit(p, None if is_empty_edit(e) else e)
+        return {"changed": True, "edited": win.is_edited(p),
+                "size_edited": list(edited_size(win.edits.get(p), w, h))}
+
+    def t_annotate_image(self, a):
+        win = self.win
+        p = self._editable(a.get("path"))
+        w, h = self._source_size(p)
+        e = dict(empty_edit(), **copy.deepcopy(win.edits.get(p) or {}))
+        vw, vh = edited_size(e, w, h)
+        inversa, bien = source_to_display_transform(e, w, h).inverted()
+        if not bien:
+            raise McpError("This image's edit cannot be drawn on.")
+
+        def mapa(fx, fy):
+            q = inversa.map(QPointF(fx * vw, fy * vh))
+            return q.x(), q.y()
+        nuevas = self._shapes(a.get("shapes"), mapa, h)
+        if a.get("replace"):
+            e["draw"], e["capas"] = [], []
+        e["draw"] = list(e.get("draw") or []) + nuevas
+        win.set_edit(p, e)
+        return {"drawings": len(e["draw"]), "added": len(nuevas)}
+
+    def _video_changed(self, path: str):
+        pv = self.win.preview
+        if pv.showing_video and pv.loaded_path == path:
+            pv.refresh_marks()
+        self.win.view.viewport().update()
+
+    def t_annotate_video(self, a):
+        win = self.win
+        p = self._video(a.get("path"))
+        ms = self._number(a.get("time_ms"), "time_ms", -1, 10 ** 9)
+        win.commit_note()
+        (img, ms, n), = self._frames(p, [ms])[0]
+        fus, _dura = self._video_info(p)
+        lista = [dict(x) for x in win.reviews_of(p)]
+        i = review_index(lista, ms, fus / 2000.0)
+        if a.get("delete"):
+            if i is None:
+                raise McpError("There is no annotation on frame %d." % n)
+            lista.pop(i)
+            win.set_video_reviews(p, lista, "delete annotation on frame %d" % n)
+            self._video_changed(p)
+            return {"deleted": True, "frame": n, "frame_comments": len(lista)}
+        if i is None:
+            pv = win.preview
+            caja = pv._video_box() if pv.showing_video and pv.loaded_path == p else QSizeF()
+            if not caja.isValid() or caja.isEmpty():
+                caja = QSizeF(img.width(), img.height())
+            item = {"ms": ms, "frame": n, "w": int(caja.width()), "h": int(caja.height()),
+                    "comment": "", "draw": []}
+        else:
+            item = lista.pop(i)
+        if "comment" in a:
+            if not isinstance(a["comment"], str):
+                raise McpError("'comment' must be text.")
+            item["comment"] = a["comment"].rstrip()
+        if a.get("replace"):
+            item["draw"] = []
+        if "shapes" in a:
+            w = item.get("w") or img.width()
+            h = item.get("h") or img.height()
+            item["w"], item["h"] = w, h
+            item["draw"] = list(item.get("draw") or []) + self._shapes(
+                a["shapes"], lambda fx, fy: (fx * w, fy * h), h)
+        if "hold" in a:
+            item.pop("hold", None)
+            if clean_hold(a["hold"]) != 1:
+                item["hold"] = clean_hold(a["hold"])
+        if not item["comment"].strip() and not item["draw"]:
+            raise McpError("Give a comment or some shapes (delete=true removes an annotation).")
+        lista.append(item)
+        lista.sort(key=lambda x: x["ms"])
+        win.set_video_reviews(p, lista, "annotation on frame %d" % n)
+        self._video_changed(p)
+        return {"time_ms": ms, "frame": n, "stamp": review_stamp(ms, n),
+                "comment": item["comment"], "drawings": len(item["draw"]),
+                "frame_comments": len(lista)}
+
+    def t_set_keyframes(self, a):
+        win = self.win
+        p = self._video(a.get("path"))
+        v = a.get("times_ms")
+        if not isinstance(v, list):
+            raise McpError("'times_ms' must be a list of times in milliseconds.")
+        marcas = sorted({int(self._number(m, "times_ms", 0, 10 ** 9)) for m in v})
+        if marcas:
+            marcas = sorted({t for _i, t, _n in self._frames(p, marcas)[0]})
+        if marcas != win.marks_of(p):
+            win.set_video_marks(p, marcas, "set keyframes")
+            self._video_changed(p)
+        return {"keyframes_ms": win.marks_of(p)}
+
+    def t_undo(self, a):
+        win = self.win
+        win.commit_note()
+        win._commit_panel()
+        if not win._undo:
+            return "Nothing to undo."
+        que = shown_text(win._undo[-1][0])
+        win.undo()
+        return "Undone: %s" % que
+
+    def t_redo(self, a):
+        win = self.win
+        win.commit_note()
+        win._commit_panel()
+        if not win._redo:
+            return "Nothing to redo."
+        que = shown_text(win._redo[-1][0])
+        win.redo()
+        return "Redone: %s" % que
+
+    # ---------------- exportar -------------------------------------------- #
+    def _shown_files(self, a: dict) -> list[str]:
+        paths = self._files(a) if a.get("paths") else list(self.win.model.paths())
+        return [p for p in paths if p not in self.win.removed]
+
+    def t_export_grades(self, a):
+        win = self.win
+        destino = self._dest(a, (".pdf", ".csv", ".docx"))
+        win.commit_note()
+        filas = notes_rows(self._shown_files(a), win.notes)
+        if not filas:
+            raise McpError("None of those files has a grade or a comment.")
+        try:
+            win.write_notes(filas, destino)
+        except (OSError, zipfile.BadZipFile) as e:
+            raise McpError("Could not write the document: %s" % e)
+        return {"written": destino, "summary": notes_summary(filas)}
+
+    def t_export_pdf(self, a):
+        win = self.win
+        destino = self._dest(a, (".pdf",))
+        win.commit_note()
+        paths = [p for p in self._files(a) if os.path.isfile(p)]
+        if not paths:
+            raise McpError("None of those files is on the disk.")
+        try:
+            win.write_selection_pdf(paths, destino, before_after=bool(a.get("before_after")),
+                                    labels=tuple(win.pdf_before_after["labels"]))
+        except OSError as e:
+            raise McpError("Could not write the PDF: %s" % e)
+        return {"written": destino, "files": len(paths)}
+
+    def t_export_student_pdfs(self, a):
+        win = self.win
+        v = a.get("directory")
+        if not isinstance(v, str) or not v.strip():
+            raise McpError("'directory' must be the folder to write the PDFs into.")
+        carpeta = os.path.normpath(os.path.abspath(os.path.expanduser(v.strip())))
+        if not os.path.isdir(carpeta):
+            raise McpError("That folder does not exist: %s" % carpeta)
+        win.commit_note()
+        paths = [p for p in self._shown_files(a) if os.path.isfile(p)]
+        plan = win.folder_pdf_plan(paths, str(a.get("prefix") or ""), str(a.get("suffix") or ""))
+        if not plan:
+            raise McpError("There are no files to export.")
+        ya = [n + ".pdf" for n, _c, _p in plan if os.path.exists(os.path.join(carpeta, n + ".pdf"))]
+        if ya and not a.get("overwrite"):
+            raise McpError("These PDFs already exist there (overwrite=true replaces them): %s"
+                           % ", ".join(ya))
+        try:
+            hechos = win.write_folder_pdfs(plan, carpeta,
+                                           before_after=bool(a.get("before_after")),
+                                           labels=tuple(win.pdf_before_after["labels"]))
+        except OSError as e:
+            raise McpError("Could not write the PDFs: %s" % e)
+        return {"written": hechos}
+
+    def t_export_image(self, a):
+        win = self.win
+        p = self._image(a.get("path"))
+        destino = self._dest(a, tuple(sorted(
+            "." + bytes(f).decode().lower() for f in QImageWriter.supportedImageFormats())))
+        bien, texto = export_edited(p, win.edits.get(p), destino)
+        if not bien:
+            raise McpError("Could not write the image: %s" % texto)
+        return {"written": texto}
+
+    def t_export_video(self, a):
+        win = self.win
+        p = self._video(a.get("path"))
+        destino = self._dest(a, (".pdf", ".mp4"))
+        win.commit_note()
+        if destino.lower().endswith(".pdf"):
+            try:
+                fallidos = win.write_video_review(p, destino, con_progreso=False)
+            except OSError as e:
+                raise McpError("Could not write the PDF: %s" % e)
+            return {"written": destino, "frames_not_read": fallidos or 0}
+        bien, texto = win.write_video_annotated(p, destino, con_progreso=False)
+        if not bien:
+            raise McpError("Could not write the video: %s" % (texto or "unknown reason"))
+        return {"written": destino}
+
+
+def mcp_socket_name() -> str:
+    """Donde escucha esta copia de DriloBoard: un nombre por carpeta de datos,
+    asi dos copias (la del Dock y la del USB) no se pisan."""
+    marca = hashlib.sha1(str(DATA_DIR).encode("utf-8")).hexdigest()[:12]
+    if sys.platform.startswith("win"):
+        return "\\\\.\\pipe\\driloboard-%s" % marca
+    ruta = os.path.join(tempfile.gettempdir(), "driloboard-%s.sock" % marca)
+    if len(ruta.encode("utf-8")) > 100:         # un socket de Unix no admite rutas largas
+        ruta = "/tmp/driloboard-%d-%s.sock" % (os.getuid(), marca)
+    return ruta
+
+
+class McpServer(QObject):
+    """La app escuchando al puente: una linea de JSON por llamada y otra por
+    respuesta. Atiende en el hilo de la interfaz y de una en una: una
+    herramienta que espera dentro de un bucle de eventos (leer un fotograma de
+    un video) no se cruza con la siguiente."""
+    changed = Signal()
+
+    def __init__(self, win: "MainWindow", direccion: str | None = None):
+        super().__init__(win)
+        self.win = win
+        self.tools = McpTools(win)
+        self.address = direccion or mcp_socket_name()
+        self.calls = 0                          # llamadas atendidas en esta sesion
+        self.last = ""                          # la ultima, para la ventana de conexion
+        self.problem = ""                       # por que no escucha, si no escucha
+        self._server = QLocalServer(self)
+        self._server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+        self._server.newConnection.connect(self._on_connection)
+        self._bufs: dict = {}                   # conexion -> lo que lleva sin terminar
+        self._cola: deque = deque()
+        self._busy = False
+
+    def listening(self) -> bool:
+        return self._server.isListening()
+
+    def clients(self) -> int:
+        return len(self._bufs)
+
+    def start(self) -> bool:
+        if self._server.isListening():
+            return True
+        if mcp_alive(self.address):             # otra ventana de esta misma copia ya atiende
+            self.problem = "another DriloBoard window is already listening"
+            return False
+        QLocalServer.removeServer(self.address)     # el resto de un cierre a la fuerza
+        if not self._server.listen(self.address):
+            self.problem = self._server.errorString()
+            return False
+        self.problem = ""
+        self.address = self._server.fullServerName()
+        try:
+            MCP_FILE.write_text(json.dumps({"socket": self.address, "pid": os.getpid(),
+                                            "version": VERSION}), encoding="utf-8")
+        except OSError:
+            pass                                # el puente sabe calcular la direccion
+        self.changed.emit()
+        return True
+
+    def stop(self):
+        if not self._server.isListening():
+            return
+        self._server.close()
+        for s in list(self._bufs):
+            s.disconnectFromServer()
+        self._bufs.clear()
+        self._cola.clear()
+        try:
+            if json.loads(MCP_FILE.read_text(encoding="utf-8")).get("pid") == os.getpid():
+                MCP_FILE.unlink()
+        except (OSError, ValueError, AttributeError):
+            pass
+        self.changed.emit()
+
+    def _on_connection(self):
+        while self._server.hasPendingConnections():
+            s = self._server.nextPendingConnection()
+            self._bufs[s] = bytearray()
+            s.readyRead.connect(lambda s=s: self._on_ready(s))
+            s.disconnected.connect(lambda s=s: self._on_gone(s))
+        self.changed.emit()
+
+    def _on_gone(self, s):
+        if self._bufs.pop(s, None) is not None:
+            try:
+                s.deleteLater()
+            except RuntimeError:                # Qt ya se la llevo (al cerrar la app)
+                return
+            self.changed.emit()
+
+    def _on_ready(self, s):
+        buf = self._bufs.get(s)
+        if buf is None:
+            return
+        buf += bytes(s.readAll())
+        while True:
+            corte = buf.find(b"\n")
+            if corte < 0:
+                break
+            linea = bytes(buf[:corte]).strip()
+            del buf[:corte + 1]
+            if linea:
+                self._cola.append((s, linea))
+        self._pump()
+
+    def _pump(self):
+        if self._busy:
+            return
+        self._busy = True
+        try:
+            while self._cola:
+                s, linea = self._cola.popleft()
+                respuesta = self._answer(linea)
+                if s in self._bufs:             # sigue ahi (no se fue mientras tanto)
+                    s.write((json.dumps(respuesta) + "\n").encode("utf-8"))
+                    s.flush()
+        finally:
+            self._busy = False
+
+    def _answer(self, linea: bytes) -> dict:
+        try:
+            msg = json.loads(linea.decode("utf-8"))
+            ident, nombre = msg.get("id"), msg.get("tool")
+            args = msg.get("arguments") or {}
+        except (ValueError, AttributeError):
+            return {"id": None, "result": mcp_text("Bad request.", True)}
+        return {"id": ident, "result": self.run(nombre, args)}
+
+    def run(self, nombre, args) -> dict:
+        """Una llamada, ya como resultado de MCP: {content, isError}."""
+        win = self.win
+        if not win.ai_control:
+            return mcp_text("AI control is switched off in DriloBoard. The user can switch it "
+                            "on in Help ▸ Connect an AI (MCP)…", True)
+        if win._closing:
+            return mcp_text("DriloBoard is closing.", True)
+        self.calls += 1
+        self.last = str(nombre)
+        if nombre not in MCP_READ_ONLY:
+            win.statusBar().showMessage("AI ▸ %s" % nombre, 4000)
+        try:
+            out = self.tools.call(nombre, args)
+        except McpError as e:
+            resultado = mcp_text(str(e), True)
+        except Exception as e:                  # noqa: BLE001 - un fallo no tumba la app
+            log_errors(type(e), e, e.__traceback__)
+            resultado = mcp_text("DriloBoard failed inside %s: %s: %s"
+                                 % (nombre, type(e).__name__, e), True)
+        else:
+            imagenes = out.imagenes if isinstance(out, McpOut) else []
+            datos = out.datos if isinstance(out, McpOut) else out
+            texto = datos if isinstance(datos, str) else json.dumps(datos, ensure_ascii=False)
+            resultado = {"content": [{"type": "text", "text": texto}]
+                         + [_mcp_image_block(i) for i in imagenes], "isError": False}
+        self.changed.emit()
+        return resultado
+
+
+def mcp_text(texto: str, error: bool = False) -> dict:
+    return {"content": [{"type": "text", "text": texto}], "isError": error}
+
+
+# ---- el puente: `DriloBoard --mcp`, sin ventana y sin Qt ------------------- #
+class _McpWire:
+    """Un socket de Unix o una tuberia con nombre de Windows, leidos por lineas."""
+
+    def __init__(self, direccion: str):
+        self._sock = self._pipe = None
+        self._resto = b""
+        if sys.platform.startswith("win"):
+            self._pipe = open(direccion, "r+b", buffering=0)
+        else:
+            self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                self._sock.connect(direccion)
+            except OSError:
+                self._sock.close()
+                raise
+
+    def send(self, datos: bytes):
+        if self._sock is not None:
+            self._sock.sendall(datos)
+        else:
+            self._pipe.write(datos)
+
+    def readline(self) -> bytes:
+        while b"\n" not in self._resto:
+            trozo = self._sock.recv(1 << 16) if self._sock is not None \
+                else self._pipe.read(1 << 16)
+            if not trozo:
+                raise OSError("DriloBoard closed the connection")
+            self._resto += trozo
+        linea, _sep, self._resto = self._resto.partition(b"\n")
+        return linea
+
+    def close(self):
+        for c in (self._sock, self._pipe):
+            try:
+                if c is not None:
+                    c.close()
+            except OSError:
+                pass
+
+
+def mcp_address() -> str:
+    """Donde escucha la app: lo que ella dejo apuntado o, si no, lo calculado."""
+    try:
+        d = json.loads(MCP_FILE.read_text(encoding="utf-8"))
+        if isinstance(d, dict) and isinstance(d.get("socket"), str) and d["socket"]:
+            return d["socket"]
+    except (OSError, ValueError):
+        pass
+    return mcp_socket_name()
+
+
+def mcp_alive(direccion: str) -> bool:
+    try:
+        _McpWire(direccion).close()
+        return True
+    except OSError:
+        return False
+
+
+def mcp_command() -> list[str]:
+    """La orden que arranca el puente con ESTA copia de DriloBoard."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--mcp"]
+    return [sys.executable, os.path.abspath(__file__), "--mcp"]
+
+
+def mcp_launch_app():
+    """Abre DriloBoard (sin heredar la entrada ni la salida del puente, que son
+    el canal de MCP)."""
+    if getattr(sys, "frozen", False):
+        exe = Path(sys.executable).resolve()
+        if MAC and exe.parent.name == "MacOS" and exe.parents[2].suffix == ".app":
+            args = ["open", str(exe.parents[2])]        # como desde el Finder
+        else:
+            args = [str(exe)]
+    else:
+        args = [sys.executable, os.path.abspath(__file__)]
+    extra = {"creationflags": 0x00000008 | 0x00000200} if sys.platform.startswith("win") \
+        else {"start_new_session": True}        # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, close_fds=True, **extra)
+
+
+class McpLink:
+    """El puente hablando con la app: la abre si no esta y reconecta si la
+    cierran y la vuelven a abrir."""
+
+    def __init__(self, direccion: str | None = None, launch=mcp_launch_app,
+                 espera_s: float = MCP_LAUNCH_WAIT_S):
+        self._fija = direccion                  # las pruebas dan la suya
+        self._launch = launch
+        self._espera = espera_s
+        self._wire: _McpWire | None = None
+        self._n = 0
+
+    def _connect(self):
+        if self._wire is not None:
+            return
+        try:
+            self._wire = _McpWire(self._fija or mcp_address())
+            return
+        except OSError:
+            pass
+        if self._launch is None:
+            raise OSError("DriloBoard is not open")
+        self._launch()
+        limite = time.time() + self._espera
+        while time.time() < limite:
+            time.sleep(0.25)
+            try:
+                self._wire = _McpWire(self._fija or mcp_address())
+                return
+            except OSError:
+                continue
+        raise OSError("DriloBoard did not answer in %d seconds (if its window is already "
+                      "open it may be an older copy, or a second window: close it and try "
+                      "again)" % self._espera)
+
+    def close(self):
+        if self._wire is not None:
+            self._wire.close()
+            self._wire = None
+
+    def call(self, nombre: str, args: dict) -> dict:
+        self._n += 1
+        pedido = (json.dumps({"id": self._n, "tool": nombre, "arguments": args})
+                  + "\n").encode("utf-8")
+        for intento in (0, 1):
+            try:
+                self._connect()
+                self._wire.send(pedido)
+                break
+            except OSError as e:
+                # la app se cerro desde la ultima llamada: se vuelve a conectar
+                # (abriendola) una vez. Aun no le habia llegado nada: no se repite nada
+                self.close()
+                if intento:
+                    return mcp_text("Could not reach DriloBoard: %s." % e, True)
+        try:
+            return json.loads(self._wire.readline().decode("utf-8"))["result"]
+        except (OSError, ValueError, KeyError) as e:
+            self.close()
+            return mcp_text("DriloBoard went away before answering (%s). The change may or "
+                            "may not have been made: check with get_status." % e, True)
+
+
+def mcp_handle(msg, link: McpLink) -> dict | None:
+    """Un mensaje JSON-RPC de MCP -> su respuesta (None si no lleva)."""
+    if not isinstance(msg, dict) or not isinstance(msg.get("method"), str):
+        return None                             # una respuesta del cliente: nada que hacer
+    if "id" not in msg:
+        return None                             # un aviso (notifications/initialized...)
+    ident, metodo = msg["id"], msg["method"]
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+    def ok(resultado):
+        return {"jsonrpc": "2.0", "id": ident, "result": resultado}
+
+    def mal(codigo, texto):
+        return {"jsonrpc": "2.0", "id": ident, "error": {"code": codigo, "message": texto}}
+    if metodo == "initialize":
+        pedida = params.get("protocolVersion")
+        return ok({"protocolVersion": pedida if pedida in MCP_PROTOCOLS else MCP_PROTOCOLS[0],
+                   "capabilities": {"tools": {"listChanged": False}},
+                   "serverInfo": {"name": "driloboard", "title": APP_NAME, "version": VERSION},
+                   "instructions": MCP_INSTRUCTIONS})
+    if metodo == "ping":
+        return ok({})
+    if metodo == "tools/list":
+        return ok({"tools": MCP_TOOLS})
+    if metodo == "tools/call":
+        nombre = params.get("name")
+        if nombre not in MCP_TOOL_NAMES:
+            return mal(-32602, "Unknown tool: %s" % nombre)
+        args = params.get("arguments")
+        return ok(link.call(nombre, args if isinstance(args, dict) else {}))
+    return mal(-32601, "Method not found: %s" % metodo)
+
+
+def mcp_bridge() -> int:
+    """`DriloBoard --mcp`: servidor MCP por la entrada y la salida estandar,
+    un mensaje JSON por linea. Lo arranca el cliente de IA, no el usuario."""
+    try:
+        entrada = sys.stdin.buffer if sys.stdin is not None else os.fdopen(0, "rb")
+        salida = sys.stdout.buffer if sys.stdout is not None else os.fdopen(1, "wb")
+    except OSError:
+        return 1                                # sin entrada ni salida no hay con quien hablar
+    link = McpLink()
+
+    def manda(obj):
+        salida.write((json.dumps(obj) + "\n").encode("utf-8"))
+        salida.flush()
+    try:
+        for cruda in iter(entrada.readline, b""):
+            linea = cruda.strip()
+            if not linea:
+                continue
+            try:
+                msg = json.loads(linea.decode("utf-8"))
+            except ValueError:
+                manda({"jsonrpc": "2.0", "id": None,
+                       "error": {"code": -32700, "message": "Parse error"}})
+                continue
+            if isinstance(msg, list):           # un lote (protocolo 2025-03-26)
+                respuestas = [r for r in (mcp_handle(m, link) for m in msg) if r is not None]
+                if respuestas:
+                    manda(respuestas)
+                continue
+            respuesta = mcp_handle(msg, link)
+            if respuesta is not None:
+                manda(respuesta)
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass
+    finally:
+        link.close()
+    return 0
+
+
+def mcp_config_text() -> str:
+    """Lo que se pega en la configuracion de un cliente de IA."""
+    orden = mcp_command()
+    return ('{\n  "mcpServers": {\n    "driloboard": {\n      "command": %s,\n'
+            '      "args": %s\n    }\n  }\n}' % (json.dumps(orden[0]), json.dumps(orden[1:])))
+
+
+def mcp_shell_text() -> str:
+    orden = mcp_command()
+    if sys.platform.startswith("win"):
+        return subprocess.list2cmdline(orden)
+    import shlex
+    return " ".join(shlex.quote(x) for x in orden)
+
+
+class McpDialog(QDialog):
+    """Help > Connect an AI: como conectar un cliente de IA y si se le deja."""
+
+    def __init__(self, win: "MainWindow"):
+        super().__init__(win)
+        self.win = win
+        self.setWindowTitle("%s — Connect an AI (MCP)" % APP_NAME)
+        self.resize(700, 660)
+        self.setMinimumSize(520, 640)
+        intro = QLabel(
+            "DriloBoard can be driven by an AI assistant (Claude, Cursor, VS Code, Codex, "
+            "Gemini CLI… anything that speaks <b>MCP</b>): it can look at the work, "
+            "set grades and comments, sort files into categories, draw on images and video "
+            "frames and export the documents. It works on this window, so you see what it "
+            "does, and every change is one step of <b>%s</b>. Your files are never "
+            "modified.<br><br>Nothing is opened to the network: the assistant talks to "
+            "DriloBoard through a local channel that only your user can use."
+            % keys_text("Ctrl+Z"))
+        intro.setWordWrap(True)
+        self.chk = QCheckBox("Let AI assistants control DriloBoard on this computer")
+        self.chk.setChecked(win.ai_control)
+        self.chk.toggled.connect(win.set_ai_control)
+        self.lbl_estado = QLabel()
+        self.lbl_estado.setWordWrap(True)
+
+        def bloque(titulo: str, texto: str, alto: int) -> QVBoxLayout:
+            caja = QPlainTextEdit(texto)
+            caja.setReadOnly(True)
+            caja.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+            caja.setFixedHeight(alto)
+            f = QFont("Menlo" if MAC else "Consolas")
+            f.setStyleHint(QFont.StyleHint.Monospace)
+            caja.setFont(f)
+            copiar = QPushButton("Copy")
+            copiar.clicked.connect(lambda: (QGuiApplication.clipboard().setText(texto),
+                                            copiar.setText("Copied")))
+            fila = QHBoxLayout()
+            fila.addWidget(QLabel(titulo), 1)
+            fila.addWidget(copiar)
+            col = QVBoxLayout()
+            col.setSpacing(3)
+            col.addLayout(fila)
+            col.addWidget(caja)
+            return col
+        cerrar = QPushButton("Close")
+        cerrar.clicked.connect(self.close)
+        pie = QHBoxLayout()
+        pie.addStretch(1)
+        pie.addWidget(cerrar)
+        lay = QVBoxLayout(self)
+        lay.addWidget(intro)
+        lay.addWidget(self.chk)
+        lay.addWidget(self.lbl_estado)
+        lay.addSpacing(6)
+        lay.addLayout(bloque("<b>Claude Desktop, Cursor, VS Code…</b> — add this to "
+                             "the client's MCP configuration:", mcp_config_text(), 168))
+        lay.addLayout(bloque("<b>Claude Code</b> — run this in a terminal:",
+                             "claude mcp add driloboard -- " + mcp_shell_text(), 58))
+        lay.addLayout(bloque("<b>Any other client</b> — the command of the MCP server "
+                             "(stdio):", mcp_shell_text(), 58))
+        lay.addStretch(1)
+        lay.addLayout(pie)
+        if win.mcp is not None:
+            win.mcp.changed.connect(self.refresh)
+        self.refresh()
+
+    def refresh(self):
+        srv = self.win.mcp
+        if not self.win.ai_control:
+            texto = "Off: assistants that try are told it is switched off."
+        elif srv is None or not srv.listening():
+            texto = "Not listening%s." % (": " + srv.problem if srv is not None and srv.problem
+                                          else "")
+        else:
+            n = srv.clients()
+            texto = "Ready. %s%s" % (
+                "%d assistant%s connected" % (n, "" if n == 1 else "s") if n
+                else "No assistant connected right now",
+                "  ·  %d call%s this session (last: %s)."
+                % (srv.calls, "" if srv.calls == 1 else "s", srv.last) if srv.calls else ".")
+        self.lbl_estado.setText("<span style='color:%s'>%s</span>" % (theme_color("dim"), texto))
 
 
 def selftest() -> int:
@@ -18171,6 +19939,8 @@ def relaunch():
 
 
 def main():
+    if "--mcp" in sys.argv:                 # el puente de MCP: sin ventana, antes de Qt
+        sys.exit(mcp_bridge())
     sys.excepthook = log_errors
     # el factor de escala solo vale antes de crear la aplicacion; lo que ya
     # venga puesto en el entorno manda
@@ -18187,6 +19957,8 @@ def main():
     area = app.primaryScreen().availableGeometry()
     win.resize(*fit_to_screen(win.width(), win.height(), (area.width(), area.height())))
     win.show()
+    win.mcp = McpServer(win)                # a partir de aqui una IA puede manejarla
+    win.mcp.start()
     codigo = app.exec()
     if _restart_requested:
         relaunch()

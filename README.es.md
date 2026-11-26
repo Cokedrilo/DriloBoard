@@ -101,7 +101,7 @@ gh workflow run windows.yml -f tag=v1.4.1
 .venv\Scripts\python.exe tests\correr_tests.py
 ```
 
-Diecisiete suites que corren sin abrir ninguna ventana y usan su propio archivo de
+Suites que corren sin abrir ninguna ventana y usan su propio archivo de
 estado, así que no pueden tocar tu `biblioteca.json`. Cubren, entre otras cosas, el mapeo de
 coordenadas de recortes y dibujos en 14 combinaciones de transformaciones (y 9
 más con giro libre), los dos temas, el marco azul de la selección, los
@@ -675,6 +675,59 @@ reordenar carpetas. Se guardan los últimos 40 pasos de la sesión.
   moverte la comparación que tenías montada.
 - El historial es de la sesión: al cerrar el programa se pierde (lo hecho,
   no; eso está en `biblioteca.json`).
+
+## Que la maneje una IA (MCP)
+
+DriloBoard trae un servidor **MCP**: cualquier asistente que hable ese
+protocolo (Claude Desktop, Claude Code, Cursor, VS Code, Codex, Gemini CLI…)
+puede manejarla. *Help* → *Connect an AI (MCP)…* da las líneas ya hechas para
+pegar en la configuración del asistente, con la ruta de **esa** copia de
+DriloBoard:
+
+```json
+{
+  "mcpServers": {
+    "driloboard": {
+      "command": "/ruta/a/DriloBoard.app/Contents/MacOS/DriloBoard",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+En Claude Code, de una vez:
+
+```
+claude mcp add driloboard -- /ruta/a/DriloBoard.app/Contents/MacOS/DriloBoard --mcp
+```
+
+(En Windows la orden es `DriloBoard.exe --mcp`; desde el código fuente,
+`.venv/bin/python driloboard.py --mcp`.)
+
+- **Trabaja sobre la ventana abierta**: ves las carpetas que elige, las notas
+  que pone y lo que dibuja. Si DriloBoard estaba cerrada, se abre sola a la
+  primera orden.
+- **Qué puede hacer** (34 herramientas): ver el estado y lo que hay en
+  pantalla; listar carpetas, archivos y categorías; **mirar** una imagen con
+  sus ediciones o los fotogramas de un vídeo (y una captura de la ventana);
+  poner notas y comentarios a muchos archivos de una vez; el comentario
+  general de un alumno; marcar carpetas como corregidas; crear, renombrar,
+  borrar y asignar categorías; quitar y recuperar archivos; girar, recortar y
+  ajustar imágenes; dibujar flechas, cajas, elipses, trazos y texto sobre una
+  imagen o sobre un fotograma de un vídeo, con su comentario; fotogramas
+  clave; comparar A/B; exportar las notas (PDF, CSV, Word), un PDF de una
+  selección, un PDF por alumno, la imagen editada y la revisión de un vídeo
+  (PDF o MP4); deshacer y rehacer.
+- **Todo se deshace**: cada cosa que hace es un paso de `Ctrl+Z`, como si la
+  hubieras hecho tú. Tus archivos no se tocan, y al exportar nunca pisa un
+  archivo que ya existe salvo que se lo digas.
+- **No abre nada a la red.** El asistente arranca `DriloBoard --mcp`, un
+  puente sin ventana que habla con la app abierta por un socket local (una
+  tubería con nombre en Windows) que solo puede usar tu usuario.
+- **Interruptor**: en esa misma ventana, *Let AI assistants control
+  DriloBoard on this computer*. Desmarcado, a todo contesta que está apagado.
+- Con el **modo ciego** puesto, al asistente se le avisa de que no te diga
+  nombres de archivos ni de alumnos (él sí los ve: son las rutas).
 
 ## Detalles
 

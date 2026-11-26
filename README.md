@@ -363,6 +363,44 @@ you try it there, reports are welcome.
 There is a **? Help** button in the top-right corner with a full guide that
 stays open while you work.
 
+## Let an AI drive it (MCP)
+
+DriloBoard ships an **MCP server**, so any assistant that speaks the protocol
+(Claude Desktop, Claude Code, Cursor, VS Code, Codex, Gemini CLI…) can operate
+it. *Help* → *Connect an AI (MCP)…* gives the exact lines for your copy:
+
+```json
+{
+  "mcpServers": {
+    "driloboard": {
+      "command": "/path/to/DriloBoard.app/Contents/MacOS/DriloBoard",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+```
+claude mcp add driloboard -- /path/to/DriloBoard.app/Contents/MacOS/DriloBoard --mcp
+```
+
+On Windows the command is `DriloBoard.exe --mcp`; from source,
+`.venv/bin/python driloboard.py --mcp`.
+
+- It works on the **open window** — you watch it pick folders, set grades and
+  draw — and opens DriloBoard by itself if it was closed.
+- 34 tools: read the state, folders, files and categories; **look** at an image
+  or at the frames of a video; set grades and comments in bulk; students'
+  general comments; categories; non-destructive edits; arrows, boxes, strokes
+  and text on images and on video frames; keyframes; A/B comparison; every
+  export; undo and redo.
+- Every change is **one Ctrl+Z step**. Files are never modified, and exports
+  never replace an existing file unless told to.
+- **Nothing is opened to the network**: `DriloBoard --mcp` is a windowless
+  stdio bridge that reaches the running app through a local socket (a named
+  pipe on Windows) only your user can use. A switch in that same dialog turns
+  it off.
+
 ## Where your things live
 
 Everything sits next to the program:
@@ -371,6 +409,7 @@ Everything sits next to the program:
 |---|---|
 | `biblioteca.json` | folders, categories, assignments, edits and drawings |
 | `biblioteca.json.bak` | the library as it was when you opened the program, written on the first save of each session |
+| `mcp.json` | where the open DriloBoard listens for an AI assistant; rewritten at every start |
 | `traduccion.json` | your DeepL key, if you use the translate button — private, never exported or committed |
 | `cache/` | thumbnails already generated — safe to delete, it rebuilds |
 

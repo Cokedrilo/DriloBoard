@@ -728,6 +728,14 @@ claude mcp add driloboard -- /ruta/a/DriloBoard.app/Contents/MacOS/DriloBoard --
   DriloBoard on this computer*. Desmarcado, a todo contesta que está apagado.
 - Con el **modo ciego** puesto, al asistente se le avisa de que no te diga
   nombres de archivos ni de alumnos (él sí los ve: son las rutas).
+- **Desde otro ordenador**, por SSH: como el puente habla por la entrada y la
+  salida estándar, un asistente que viva en otra máquina puede usar
+  `ssh usuario@este-mac /ruta/a/DriloBoard.app/Contents/MacOS/DriloBoard --mcp`
+  como orden del servidor MCP. Conviene darle una clave solo para eso y atarla
+  a esa orden en `~/.ssh/authorized_keys`
+  (`restrict,command="/ruta/a/…/DriloBoard --mcp" ssh-ed25519 AAAA…`): con esa
+  clave no se puede abrir una terminal, solo hablar con DriloBoard. Hace falta
+  «Sesión remota» activada y este Mac encendido y con tu sesión abierta.
 
 ## Detalles
 

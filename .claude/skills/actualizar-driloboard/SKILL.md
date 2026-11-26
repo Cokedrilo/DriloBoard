@@ -46,8 +46,11 @@ salvo petición expresa.
 Debe terminar con `selftest: OK` y `listo: dist/DriloBoard-X.Y.Z-portable-macos.zip`.
 
 ## 6. Instalar (la del Dock está en ~/software, NO en /Applications)
-1. Mira si está abierta: `pgrep -fl "software/DriloBoard.app"`. Si lo está, **pregunta
-   a Jorge si la cierras tú o la cierra él** y espera; no la mates.
+1. Mira si está abierta: `pgrep -fl "software/DriloBoard.app" | grep -v -- --mcp`. Si lo
+   está, **pregunta a Jorge si la cierras tú o la cierra él** y espera; no la mates.
+   Las líneas con `--mcp` no son la app: son puentes de MCP que deja abiertos un
+   asistente (Claude Code, Nexus por SSH). No tienen ventana y no estorban al
+   sustituir la app; el asistente los relanza solo con la versión nueva.
 2. Copia de seguridad de la biblioteca (que vive junto a la app):
    `cp ~/software/biblioteca.json ~/software/biblioteca.json.antes-X.Y.Z`
 3. `rm -rf ~/software/DriloBoard.app` y

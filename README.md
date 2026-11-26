@@ -400,6 +400,12 @@ On Windows the command is `DriloBoard.exe --mcp`; from source,
   stdio bridge that reaches the running app through a local socket (a named
   pipe on Windows) only your user can use. A switch in that same dialog turns
   it off.
+- **From another computer**, over SSH: the bridge speaks on stdin and stdout,
+  so an assistant on another machine can use
+  `ssh user@this-mac /path/to/DriloBoard.app/Contents/MacOS/DriloBoard --mcp`
+  as the MCP server command. Give it a key of its own, tied to that command in
+  `~/.ssh/authorized_keys` (`restrict,command="/path/to/…/DriloBoard --mcp"
+  ssh-ed25519 AAAA…`): that key cannot open a shell, only talk to DriloBoard.
 
 ## Where your things live
 

@@ -286,6 +286,7 @@ SHORTCUT_DEFS = [
     ("mark_b", "Mark the image as B", "B"),
     ("edit", "Open the editor", "E"),
     ("note", "Grade / comment the image", "N"),
+    ("grade_reset", "Reset the grade of the file (keeps the comment)", "\u00ba"),
     ("search", "Search files", "Ctrl+F"),
     ("show_notes", "Show / hide grades and comments", "Ctrl+G"),
     ("blind", "Blind marking: hide / show file names", "Ctrl+B"),
@@ -6082,15 +6083,19 @@ REWRITE_SYSTEM = ("You rewrite a teacher's dictated feedback for a student, foll
 REWRITE_DEFAULT_INSTRUCTIONS = (
     "Eres el ayudante de un profesor. El comentario que te paso lo ha dictado en voz alta "
     "para un alumno, así que trae muletillas, frases sin terminar y errores del dictado. "
-    "Redáctalo de nuevo en español formal, claro y correcto, dirigido al alumno.\n\n"
+    "Redáctalo de nuevo para el alumno con el mismo estilo que las frases de la tabla de "
+    "comentarios: frases cortas y directas, de tú, una idea por frase, con su vocabulario "
+    "técnico y sin saludos ni despedidas.\n\n"
     "Reglas:\n"
     "- Conserva exactamente el contenido y la intención: no añadas correcciones, elogios "
     "ni consejos que no estén, y no elimines ninguno.\n"
     "- No suavices ni endurezcas las críticas. Nunca cambies el sentido: lo que está mal "
     "sigue estando mal. Si una frase es ambigua, mantén su sentido más literal.\n"
-    "- Cuando un punto coincida con una frase de la tabla de comentarios, usa su "
-    "redacción y su vocabulario.\n"
-    "- Si hay un ejemplo de estilo, imita su tono, su trato (tú o usted) y su extensión.\n"
+    "- Cuando un punto coincida con una frase de la tabla, usa esa frase casi literal. "
+    "Si no coincide con ninguna, escríbelo como si fuera una frase más de la tabla.\n"
+    "- Si hay un ejemplo de estilo, imita también su tono y su extensión.\n"
+    "- Corrige la ortografía y la puntuación, también la de las frases de la tabla que "
+    "uses.\n"
     "- Respeta los párrafos. Devuelve solo el comentario redactado, sin comillas, "
     "títulos ni explicaciones.")
 
@@ -6407,6 +6412,13 @@ class NoteEditor(QWidget):
         self.txt.textChanged.connect(self._sync_translate)
         self.txt.textChanged.connect(self._sync_rewrite)
 
+        self.b_reset = QPushButton("" if compact else "  Reset grade")
+        themed(self.b_reset, icon="reset")
+        if compact:
+            self.b_reset.setFixedWidth(30)
+        self.b_reset.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.b_reset.clicked.connect(self.reset_grade)
+        self.spn.valueChanged.connect(self._sync_reset)
         self.b_clear = QPushButton("Clear")
         self.b_clear.setToolTip("Remove the grade and the comment of this file")
         self.b_clear.clicked.connect(self.clear)
@@ -6503,6 +6515,7 @@ class NoteEditor(QWidget):
             lay.addWidget(QLabel("Grade"))
             lay.addWidget(self.spn)
             lay.addWidget(QLabel("/ %s" % format_grade(GRADE_MAX)))
+            lay.addWidget(self.b_reset)
             lay.addSpacing(6)
             caja = QVBoxLayout()
             caja.setSpacing(0)
@@ -6543,6 +6556,7 @@ class NoteEditor(QWidget):
             fila.addWidget(self.b_bank)
             fila.addWidget(self.b_translate)
             fila.addWidget(self.b_rewrite)
+            fila.addWidget(self.b_reset)     # junto a la nota no cabe sin ensanchar la columna
             fila.addWidget(self.b_para)
             fila.addWidget(self.b_font_down)
             fila.addWidget(self.b_font_up)
@@ -6646,6 +6660,7 @@ class NoteEditor(QWidget):
         self._loading = False
         for wd in (self.spn, self.txt, self.b_clear):
             wd.setEnabled(path is not None)
+        self._sync_reset()
         self.load_general()
         self._sync_copy()
         self._sync_translate()
@@ -6700,6 +6715,23 @@ class NoteEditor(QWidget):
         self.txt.clear()
         self._loading = False
         self.commit()
+
+    def _sync_reset(self, *_):
+        self.b_reset.setEnabled(self.path is not None and self.spn.value() >= 0)
+        self.b_reset.setToolTip("Reset the grade of this file; the comment stays (%s)"
+                                % SK.text("grade_reset"))
+
+    def reset_grade(self) -> bool:
+        """Quita la nota del archivo y deja el comentario. Un paso de deshacer."""
+        if self.path is None or self.spn.value() < 0:
+            return False
+        self._loading = True
+        self.spn.setValue(-0.5)
+        self._loading = False
+        self.commit()
+        self._sync_reset()
+        self.say("Grade reset (Ctrl+Z to undo).")
+        return True
 
     def _sync_copy(self):
         for b, caja, hay in ((self.b_copy, self.txt, self.path is not None),
@@ -6952,6 +6984,13 @@ class NoteEditor(QWidget):
         self.spn.selectAll()
 
     def eventFilter(self, obj, e):
+        if (obj is self.spn and e.type() in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress)
+                and QKeySequence(e.keyCombination()) == QKeySequence(SK.seq("grade_reset"))):
+            # en la caja de la nota la tecla no se escribe: borra la nota
+            if e.type() == QEvent.Type.KeyPress:
+                self.reset_grade()
+            e.accept()
+            return True
         if e.type() == QEvent.Type.Resize and obj in (self.txt, self.gen):
             place_corner_button(obj, self.b_copy if obj is self.txt else self.b_copy_gen)
         if e.type() == QEvent.Type.FocusIn:
@@ -9183,6 +9222,14 @@ class PreviewPane(QWidget):
             return
         self.b_notes.setChecked(True)
         self.notes_box.focus_grade()
+
+    def reset_grade(self):
+        """La tecla de borrar la nota en un visor: la del archivo que ensena."""
+        if self.notes_box is None or not self.notes_box.host.show_notes \
+                or self.note_path() is None:
+            return
+        if not self.notes_box.reset_grade():
+            self.flash("This file has no grade")
 
     def _cap(self, path: str | None, *partes: str) -> str:
         """El pie sin nota: 'n / total  ·  nombre  ·  partes'. En modo ciego, sin nombre."""
@@ -14429,7 +14476,10 @@ document…</i> under the panel) writes the files <b>you see in the grid</b>, in
 the same order, that have a grade or a comment: a <b>PDF</b> with thumbnails,
 a <b>spreadsheet</b> (CSV, for Excel or Numbers) or a <b>Word</b> document. The
 PDF and Word list the average grade at the top.</li>
-<li>Arrow down below 0, or <i>Clear</i>, removes the grade. Ctrl+Z undoes
+<li><b>Reset the grade</b> with the round-arrow button (next to the grade under a viewer, <i>Reset grade</i> in
+the right column), or the key <b>[[grade_reset]]</b>: the
+grade goes and the comment stays. Arrowing down below 0 does the same, and <i>Clear</i>
+removes grade and comment. Ctrl+Z undoes
 grades and comments, and they travel with <b>Export library…</b>.</li>
 <li>Untick <b>Grades</b> above the thumbnails (or <b>View ▸ Show grades and
 comments</b>, <b>[[show_notes]]</b>) to hide them everywhere — thumbnails,
@@ -14445,8 +14495,8 @@ remembered between sessions.</li>
 
 <a name="rewrite"></a><h3>Rewrite formally with Claude</h3>
 <p>Dictate the comment as you would say it, then press <b>Rewrite formally</b>
-under the comment box. Claude turns it into clear, formal feedback for the
-student and puts it in the box in place of what you dictated. Select part of
+under the comment box. Claude turns it into clean feedback for the student,
+written like the phrases of your bank (short, direct, one idea per sentence), and puts it in the box in place of what you dictated. Select part of
 the text first to rewrite only that part. <b>Ctrl+Z</b> gives back what you
 dictated. Only the text of the comment leaves the computer; images, drawings and
 grades never do.</p>
@@ -14456,7 +14506,8 @@ terminal, run <code>claude</code> and sign in with your Claude account. DriloBoa
 uses that subscription; it keeps no key.</li>
 <li><b>Choose the phrase bank</b> of the exercise in <i>Phrases</i>. Its phrases
 go to Claude as the table of comments for that exercise: where a point matches a
-phrase, Claude uses its wording.</li>
+phrase, Claude uses it almost word for word, and the rest is written in the same
+style.</li>
 <li><b>Give it your style</b>: right-click the button, <i>Instructions, style
 example and model…</i>, and paste a comment you wrote formally yourself, for
 instance the first student's. Claude copies its tone and length, never its
@@ -14915,6 +14966,7 @@ class ImageViewer(QDialog):
                 parent.touch()
             self.pane.on_notes_toggled = recordar
             SK.bind(self, "note", self.pane.open_notes)
+            SK.bind(self, "grade_reset", self.pane.reset_grade)
             if hasattr(parent, "bank_store"):
                 SK.bind(self, "bank", self.toggle_bank)
         if hasattr(parent, "tracker"):
@@ -15444,6 +15496,7 @@ class MainWindow(QMainWindow):
         SK.bind(self, "mark_b", lambda: self.mark_image("B"))
         SK.bind(self, "edit", self.edit_current)
         SK.bind(self, "note", self.focus_note)
+        SK.bind(self, "grade_reset", self.reset_grade)
         SK.bind(self, "search", self.focus_search)
         QShortcut(QKeySequence.StandardKey.Undo, self, self.undo)
         QShortcut(QKeySequence.StandardKey.Redo, self, self.redo)
@@ -16378,6 +16431,14 @@ class MainWindow(QMainWindow):
         self.view.viewport().update()
         self.preview.refresh_note()
         self.touch()
+
+    def reset_grade(self):
+        """La tecla de borrar la nota: la del archivo que se esta corrigiendo."""
+        if not self.show_notes or self._note_path is None:
+            self.statusBar().showMessage("Choose a file first.", 4000)
+            return
+        if not self.note_editor.reset_grade():
+            self.statusBar().showMessage("This file has no grade.", 3000)
 
     def focus_note(self):
         if not self.show_notes:

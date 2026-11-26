@@ -398,15 +398,16 @@ lo que ya ves. `Intro` salta al primer resultado. En modo ciego se apaga.
   archivo o editas mientras espera, la traducción se descarta para no pisarte.
 - **Redactar en formal con Claude** (opcional): dicta el comentario tal como lo
   dirías (con el dictado de macOS, por ejemplo) y pulsa *Rewrite formally* bajo el
-  comentario. Claude lo convierte en un comentario formal y claro dirigido al
-  alumno y lo pone en la caja; `Ctrl+Z` devuelve lo que dictaste. Si seleccionas
+  comentario. Claude lo convierte en un comentario limpio para el alumno, escrito
+  como las frases de tu banco, y lo pone en la caja; `Ctrl+Z` devuelve lo que dictaste. Si seleccionas
   un trozo, solo redacta ese trozo.
   - Usa **Claude Code** (el programa `claude`) con tu **suscripción de Claude**:
     instálalo desde [claude.com/product/claude-code](https://claude.com/product/claude-code),
     ejecuta `claude` una vez en una terminal e inicia sesión. DriloBoard no
     guarda ninguna clave ni necesita nada más.
   - El **banco de frases** elegido en *Phrases* va como tabla de comentarios del
-    ejercicio: cuando un punto coincide con una frase, Claude usa su redacción.
+    ejercicio: cuando un punto coincide con una frase, Claude la usa casi literal, y
+    el resto lo escribe con el mismo estilo.
   - Clic derecho en el botón → *Instructions, style example and model…*: pega un
     comentario que hayas redactado tú en formal (el del primer alumno, por
     ejemplo) y Claude copia su tono y su extensión, nunca su contenido. Ahí
@@ -448,8 +449,9 @@ lo que ya ves. `Intro` salta al primer resultado. En modo ciego se apaga.
 - **Nota media de la selección**: elige dos o más archivos y abajo, junto a
   los botones, sale la media y cuántos tienen nota (los que no, no cuentan);
   con el ratón encima, la más baja y la más alta.
-- Sin nota se ve una raya: baja con la flecha por debajo de 0, o *Clear*, que
-  borra nota y comentario.
+- Sin nota se ve una raya: baja con la flecha por debajo de 0, o pulsa *Reset grade*
+  (la flecha circular junto a la nota, bajo un visor) o la tecla `º`, que quitan la nota y dejan el
+  comentario. *Clear* borra nota y comentario.
 - La nota sale en la miniatura, abajo a la derecha: **roja** por debajo de 5,
   **ámbar** hasta el 7 y **verde** de ahí arriba. Un bocadillo indica que hay
   comentario; al dejar el ratón encima de la miniatura se lee entero. La vista

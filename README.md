@@ -75,14 +75,14 @@ The key lives in `traduccion.json` next to the program, never in `biblioteca.jso
 
 **Rewrite formally with Claude** (optional): dictate the comment as you would say it (macOS
 dictation, for instance) and press *Rewrite formally* under the comment. Claude turns it into
-clear, formal feedback for the student and puts it in the box; `Ctrl+Z` gives back what you
+clean feedback for the student, written like the phrases of your bank, and puts it in the box; `Ctrl+Z` gives back what you
 dictated. Select part of the text first to rewrite only that part.
 
 - It uses **Claude Code** (the `claude` program) with your **Claude subscription**: install it
   from [claude.com/product/claude-code](https://claude.com/product/claude-code), run `claude`
   once in a terminal and sign in. DriloBoard keeps no key and adds no dependency.
 - The **phrase bank** chosen in *Phrases* goes along as the table of comments of the exercise:
-  where a point matches a phrase, Claude uses its wording.
+  where a point matches a phrase, Claude uses it almost word for word, and writes the rest in the same style.
 - Right-click the button → *Instructions, style example and model…*: paste a comment you wrote
   formally yourself (the first student's, say) and Claude copies its tone and length, never its
   content. You can also change the instructions (by default: keep exactly the content, add,
@@ -368,6 +368,7 @@ you try it there, reports are welcome.
 | `C` | compare A and B |
 | `E` | open the editor |
 | `N` | grade / comment the chosen file |
+| `º` | reset the grade of the chosen file (the comment stays); also the *Reset grade* button (a round arrow next to the grade under a viewer) |
 | `Ctrl+G` | show / hide grades and comments |
 | `Ctrl+B` | blind marking: hide / show file names |
 | `0` | fit the image in view |

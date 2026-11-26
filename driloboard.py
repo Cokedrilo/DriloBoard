@@ -12,6 +12,7 @@ import base64
 import copy
 import csv
 import datetime
+import getpass
 import hashlib
 import html
 import json
@@ -39,7 +40,8 @@ except ImportError:       # pragma: no cover
 from PySide6.QtCore import (QAbstractListModel, QBuffer, QByteArray, QEvent, QEventLoop,
                             QCoreApplication, QItemSelectionModel, QLocale, QMetaObject, Q_ARG,
                             QMarginsF, QMimeData, QModelIndex,
-                            QObject, QPoint, QPointF, QRect, QRectF, QRunnable, QSize, QSizeF,
+                            QObject, QPoint, QPointF, QProcess, QProcessEnvironment,
+                            QRect, QRectF, QRunnable, QSize, QSizeF,
                             Qt, QThreadPool, QTimer, QUrl, Signal, Slot)
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFont, QGuiApplication, QIcon,
                            QImage, QImageReader, QPageLayout, QPageSize, QPdfWriter,
@@ -6058,6 +6060,316 @@ class DeepL(QObject):
             self.failed.emit("Could not reach DeepL: %s" % error, 0)
 
 
+# --------------------------------------------------------------------------- #
+#  Redactar el comentario (lo dictado -> texto formal) con Claude
+#
+#  Como el boton de traducir, pero lo hace Claude Code (el programa `claude`
+#  de la terminal) con la suscripcion de Claude que ya tiene iniciada este
+#  ordenador: DriloBoard no guarda ninguna clave. Se le pasa por la entrada
+#  estandar el comentario, las instrucciones, el banco de frases elegido y,
+#  si lo hay, un ejemplo de tu estilo; devuelve el texto redactado. Sale solo
+#  texto (nada de imagenes, dibujos ni notas), y solo cuando pulsas el boton.
+#  Las preferencias van en redaccion.json, junto a biblioteca.json pero aparte:
+#  son de este ordenador, no de una clase.
+# --------------------------------------------------------------------------- #
+REWRITE_FILE = DATA_DIR / "redaccion.json"
+REWRITE_TIMEOUT_MS = 180000                 # Claude suele tardar 10-20 s
+REWRITE_MODELS = (("sonnet", "Sonnet (recommended)"), ("opus", "Opus (slower, finer)"),
+                  ("haiku", "Haiku (fastest)"))
+CLAUDE_INSTALL_URL = "https://claude.com/product/claude-code"
+REWRITE_SYSTEM = ("You rewrite a teacher's dictated feedback for a student, following the "
+                  "teacher's instructions in the message. Reply with the rewritten text only.")
+REWRITE_DEFAULT_INSTRUCTIONS = (
+    "Eres el ayudante de un profesor. El comentario que te paso lo ha dictado en voz alta "
+    "para un alumno, así que trae muletillas, frases sin terminar y errores del dictado. "
+    "Redáctalo de nuevo en español formal, claro y correcto, dirigido al alumno.\n\n"
+    "Reglas:\n"
+    "- Conserva exactamente el contenido y la intención: no añadas correcciones, elogios "
+    "ni consejos que no estén, y no elimines ninguno.\n"
+    "- No suavices ni endurezcas las críticas. Nunca cambies el sentido: lo que está mal "
+    "sigue estando mal. Si una frase es ambigua, mantén su sentido más literal.\n"
+    "- Cuando un punto coincida con una frase de la tabla de comentarios, usa su "
+    "redacción y su vocabulario.\n"
+    "- Si hay un ejemplo de estilo, imita su tono, su trato (tú o usted) y su extensión.\n"
+    "- Respeta los párrafos. Devuelve solo el comentario redactado, sin comillas, "
+    "títulos ni explicaciones.")
+
+
+def load_rewrite_settings() -> dict:
+    try:
+        crudo = json.loads(REWRITE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return crudo if isinstance(crudo, dict) else {}
+
+
+def save_rewrite_settings(ajustes: dict) -> bool:
+    try:
+        tmp = REWRITE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(ajustes, indent=1, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(REWRITE_FILE)
+        return True
+    except OSError:
+        return False
+
+
+def rewrite_instructions(ajustes: dict) -> str:
+    t = ajustes.get("instructions")
+    return t if isinstance(t, str) and t.strip() else REWRITE_DEFAULT_INSTRUCTIONS
+
+
+def rewrite_model(ajustes: dict) -> str:
+    m = ajustes.get("model")
+    return m if m in dict(REWRITE_MODELS) else REWRITE_MODELS[0][0]
+
+
+def rewrite_prompt(comentario: str, instrucciones: str, frases: list[dict] | None = None,
+                   banco: str = "", ejemplo: str = "") -> str:
+    """Lo que se le manda a Claude: instrucciones, tabla, ejemplo y comentario,
+    cada cosa en su etiqueta para que no se confundan."""
+    partes = ["<instrucciones>\n%s\n</instrucciones>" % instrucciones.strip()]
+    filas = []
+    for f in frases or []:
+        titulo = (f.get("plano") or "").strip()
+        texto = " ".join((f.get("texto") or "").split())
+        if not texto and not titulo:
+            continue
+        filas.append("- %s: %s" % (titulo, texto) if titulo and texto and titulo != texto
+                     else "- %s" % (texto or titulo))
+    if filas:
+        partes.append("<tabla_de_comentarios nombre=\"%s\">\n%s\n</tabla_de_comentarios>"
+                      % (html.escape(banco or "Phrases"), "\n".join(filas)))
+    if ejemplo.strip():
+        partes.append("<ejemplo_de_estilo>\n%s\n</ejemplo_de_estilo>" % ejemplo.strip())
+    partes.append("<comentario_dictado>\n%s\n</comentario_dictado>" % comentario.strip())
+    partes.append("Devuelve solo el comentario redactado.")
+    return "\n\n".join(partes)
+
+
+def clean_rewrite(salida: str) -> str:
+    """La respuesta sin lo que a veces la envuelve: comillas, un bloque de
+    codigo o la etiqueta del comentario."""
+    t = (salida or "").strip()
+    m = re.fullmatch(r"```[\w-]*\n(.*?)\n?```", t, re.S)
+    if m:
+        t = m.group(1).strip()
+    m = re.fullmatch(r"<(comentario[\w_]*)>\s*(.*?)\s*</\1>", t, re.S)
+    if m:
+        t = m.group(2).strip()
+    if len(t) > 1 and t[0] + t[-1] in ('""', "“”", "«»"):
+        t = t[1:-1].strip()
+    return t
+
+
+def find_claude() -> str | None:
+    """Donde esta el programa `claude`. Abierta desde el Dock o el Finder, la app
+    no tiene el PATH de la terminal: se miran tambien los sitios de siempre."""
+    elegido = load_rewrite_settings().get("claude_path")
+    if isinstance(elegido, str) and elegido and os.path.isfile(elegido):
+        return elegido
+    hallado = shutil.which("claude")
+    if hallado:
+        return hallado
+    casa = Path.home()
+    if sys.platform.startswith("win"):
+        appdata = Path(os.environ.get("APPDATA", casa / "AppData/Roaming"))
+        sitios = [casa / ".local/bin/claude.exe", appdata / "npm/claude.cmd",
+                  casa / ".claude/local/claude.exe"]
+    else:
+        sitios = [casa / ".local/bin/claude", casa / ".claude/local/claude",
+                  Path("/opt/homebrew/bin/claude"), Path("/usr/local/bin/claude"),
+                  casa / ".npm-global/bin/claude"]
+    for s in sitios:
+        if s.is_file():
+            return str(s)
+    return None
+
+
+def claude_command(programa: str, modelo: str) -> tuple[str, list[str]]:
+    """La orden y sus argumentos: sin herramientas, sin MCP, sin guardar la
+    sesion. Todo el texto va por la entrada estandar, nada por la linea de
+    ordenes (en Windows las comillas de cmd.exe lo romperian)."""
+    args = ["-p", "--output-format", "text", "--model", modelo, "--tools", "",
+            "--strict-mcp-config", "--no-session-persistence",
+            "--system-prompt", REWRITE_SYSTEM]
+    if sys.platform.startswith("win") and programa.lower().endswith((".cmd", ".bat")):
+        return "cmd.exe", ["/c", programa] + args
+    return programa, args
+
+
+class ClaudeRewriter(QObject):
+    """Una redaccion a la vez; la respuesta llega por senal, sin bloquear."""
+    rewritten = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.proc: QProcess | None = None
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._timeout)
+        self._timed_out = False
+
+    def busy(self) -> bool:
+        return self.proc is not None
+
+    def rewrite(self, prompt: str, modelo: str, programa: str | None = None):
+        programa = programa or find_claude()
+        if not programa:
+            self.failed.emit("Claude Code is not installed on this computer, or DriloBoard "
+                             "cannot find it. Install it from %s, open a terminal, run "
+                             "'claude' once and sign in with your Claude account. Then "
+                             "click Rewrite again." % CLAUDE_INSTALL_URL)
+            return
+        orden, args = claude_command(programa, modelo)
+        p = QProcess(self)
+        entorno = QProcessEnvironment.systemEnvironment()
+        # su carpeta en el PATH (lo necesita si es el de npm, que tira de node)
+        extra = [os.path.dirname(programa)]
+        if not sys.platform.startswith("win"):
+            extra += ["/opt/homebrew/bin", "/usr/local/bin"]
+        entorno.insert("PATH", os.pathsep.join(extra + [entorno.value("PATH", "")]))
+        # sin USER, Claude Code no encuentra su sesion en el Llavero de macOS
+        if not sys.platform.startswith("win"):
+            try:
+                quien = getpass.getuser()
+            except (KeyError, OSError):
+                quien = ""
+            for clave in ("USER", "LOGNAME"):
+                if quien and not entorno.value(clave, ""):
+                    entorno.insert(clave, quien)
+        p.setProcessEnvironment(entorno)
+        # en una carpeta neutra: que no lea el CLAUDE.md de ningun proyecto
+        p.setWorkingDirectory(tempfile.gettempdir())
+        p.finished.connect(self._finished)
+        p.errorOccurred.connect(self._error)
+        self.proc = p
+        self._timed_out = False
+        p.start(orden, args)
+        if not p.waitForStarted(5000):
+            return                              # _error ya aviso
+        p.write(prompt.encode("utf-8"))
+        p.closeWriteChannel()
+        self._timer.start(REWRITE_TIMEOUT_MS)
+
+    def _timeout(self):
+        if self.proc is not None:
+            self._timed_out = True
+            self.proc.kill()
+
+    def _take(self) -> QProcess | None:
+        p, self.proc = self.proc, None
+        self._timer.stop()
+        if p is not None:
+            p.deleteLater()
+        return p
+
+    def _error(self, err):
+        if err == QProcess.ProcessError.FailedToStart and self.proc is not None:
+            self._take()
+            self.failed.emit("Could not start Claude Code. Check that 'claude' works in a "
+                             "terminal.")
+
+    def _finished(self, codigo: int, estado):
+        p = self._take()
+        if p is None:
+            return
+        salida = bytes(p.readAllStandardOutput()).decode("utf-8", "replace")
+        errores = bytes(p.readAllStandardError()).decode("utf-8", "replace").strip()
+        if self._timed_out:
+            self.failed.emit("Claude did not answer in %d seconds. Try again."
+                             % (REWRITE_TIMEOUT_MS // 1000))
+            return
+        texto = clean_rewrite(salida)
+        if codigo == 0 and texto:
+            self.rewritten.emit(texto)
+            return
+        motivo = (errores or salida).strip().splitlines()
+        motivo = motivo[-1] if motivo else "no answer"
+        if re.search(r"log ?in|auth|credential|api key|401", motivo, re.I):
+            motivo += ("\n\nOpen a terminal, run 'claude' and sign in with your Claude "
+                       "account (the subscription), then try again.")
+        self.failed.emit("Claude could not rewrite the comment: %s" % motivo[:600])
+
+
+class RewriteSettingsDialog(QDialog):
+    """Instrucciones, ejemplo de estilo, banco de frases y modelo de Redactar."""
+
+    def __init__(self, ajustes: dict, banco: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Rewrite with Claude — settings")
+        self.resize(640, 640)
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("<b>Instructions</b> for Claude (what to do with the comment):"))
+        self.txt_instr = QPlainTextEdit(rewrite_instructions(ajustes))
+        lay.addWidget(self.txt_instr, 3)
+        b_reset = QPushButton("Restore the default instructions")
+        b_reset.clicked.connect(
+            lambda: self.txt_instr.setPlainText(REWRITE_DEFAULT_INSTRUCTIONS))
+        fila = QHBoxLayout()
+        fila.addStretch(1)
+        fila.addWidget(b_reset)
+        lay.addLayout(fila)
+        lay.addWidget(QLabel("<b>Style example</b>: paste a comment you wrote formally "
+                             "yourself (for instance the first student's). Claude copies "
+                             "its tone and length, never its content. Optional."))
+        self.txt_example = QPlainTextEdit(str(ajustes.get("example") or ""))
+        self.txt_example.setPlaceholderText("Optional")
+        lay.addWidget(self.txt_example, 2)
+        self.chk_bank = QCheckBox("Use the phrase bank chosen now (“%s”) as the table "
+                                  "of comments of this exercise" % banco)
+        self.chk_bank.setChecked(ajustes.get("use_bank", True) is not False)
+        lay.addWidget(self.chk_bank)
+        fila = QHBoxLayout()
+        fila.addWidget(QLabel("Model"))
+        self.cmb_model = QComboBox()
+        for clave, nombre in REWRITE_MODELS:
+            self.cmb_model.addItem(nombre, clave)
+        self.cmb_model.setCurrentIndex(
+            [k for k, _n in REWRITE_MODELS].index(rewrite_model(ajustes)))
+        fila.addWidget(self.cmb_model)
+        fila.addStretch(1)
+        lay.addLayout(fila)
+        botones = QDialogButtonBox(QDialogButtonBox.StandardButton.Save
+                                   | QDialogButtonBox.StandardButton.Cancel)
+        b_help = botones.addButton("How it works", QDialogButtonBox.ButtonRole.HelpRole)
+        b_help.clicked.connect(lambda: show_help_at(self.parent(), "rewrite"))
+        botones.accepted.connect(self.accept)
+        botones.rejected.connect(self.reject)
+        lay.addWidget(botones)
+
+    def values(self) -> dict:
+        instr = self.txt_instr.toPlainText().strip()
+        return {"instructions": "" if instr == REWRITE_DEFAULT_INSTRUCTIONS.strip() else instr,
+                "example": self.txt_example.toPlainText().strip(),
+                "use_bank": self.chk_bank.isChecked(),
+                "model": self.cmb_model.currentData()}
+
+
+CORNER_BUTTON = 22                      # el boton de copiar, en la esquina de la caja
+
+
+def corner_copy_button(caja: QPlainTextEdit, ayuda: str) -> QToolButton:
+    """Un boton pequeno de copiar dentro de la caja, arriba a la derecha. Se le
+    deja su franja a la derecha para que el texto no se meta debajo."""
+    b = QToolButton(caja)
+    themed(b, icon="copy")
+    b.setToolTip(ayuda)
+    b.setAutoRaise(True)
+    b.setCursor(Qt.CursorShape.ArrowCursor)
+    b.setFocusPolicy(Qt.FocusPolicy.NoFocus)            # la caja no pierde el cursor
+    b.setFixedSize(CORNER_BUTTON, CORNER_BUTTON)
+    caja.setViewportMargins(0, 0, CORNER_BUTTON + 2, 0)
+    b.hide()
+    return b
+
+
+def place_corner_button(caja: QPlainTextEdit, b: QToolButton):
+    g = caja.viewport().geometry()
+    b.move(g.right() + 2, g.top() + 1)
+    b.raise_()
+
+
 class NoteEditor(QWidget):
     """Nota (0-10) y comentario de un archivo.
 
@@ -6093,13 +6405,13 @@ class NoteEditor(QWidget):
         self.txt.textChanged.connect(self._typed)
         self.txt.textChanged.connect(self._sync_copy)
         self.txt.textChanged.connect(self._sync_translate)
+        self.txt.textChanged.connect(self._sync_rewrite)
 
         self.b_clear = QPushButton("Clear")
         self.b_clear.setToolTip("Remove the grade and the comment of this file")
         self.b_clear.clicked.connect(self.clear)
-        self.b_copy = QPushButton("" if compact else "  Copy comment")
-        themed(self.b_copy, icon="copy")
-        self.b_copy.setToolTip("Copy the text of the comment to the clipboard")
+        # copiar va dentro de cada caja, en la esquina: deja su sitio a Redactar
+        self.b_copy = corner_copy_button(self.txt, "Copy the comment to the clipboard")
         self.b_copy.clicked.connect(self.copy)
         self.b_translate = QPushButton("" if compact else "  Translate to EN")
         themed(self.b_translate, icon="translate")
@@ -6113,6 +6425,20 @@ class NoteEditor(QWidget):
         self.deepl.translated.connect(self._translated)
         self.deepl.failed.connect(self._translate_failed)
         self._translating = None            # (archivo, texto, seleccion o None) mientras espera
+        self.b_rewrite = QPushButton("" if compact else "  Rewrite formally")
+        themed(self.b_rewrite, icon="rewrite")
+        self.b_rewrite.setToolTip("Rewrite the dictated comment (or the selected text) as formal "
+                                  "feedback with Claude, using the phrase bank and your style "
+                                  "example. The text is sent to Anthropic through Claude Code "
+                                  "and your Claude subscription.\n"
+                                  "Right-click for the instructions, the example and the model.")
+        self.b_rewrite.clicked.connect(self.rewrite_comment)
+        self.b_rewrite.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.b_rewrite.customContextMenuRequested.connect(self._rewrite_menu)
+        self.rewriter = ClaudeRewriter(self)
+        self.rewriter.rewritten.connect(self._rewritten)
+        self.rewriter.failed.connect(self._rewrite_failed)
+        self._rewriting = None              # como _translating, mientras Claude redacta
         self.b_font_up = QPushButton("A+")
         self.b_font_down = QPushButton("A\u2212")
         self.b_para = QPushButton("\u00b6" if compact else "\u00b6  Paragraph")
@@ -6143,6 +6469,10 @@ class NoteEditor(QWidget):
         self.gen.setToolTip("General comment for the whole student (the folder), not for "
                             "one file. Click a folder without choosing a file to write only here.")
         self.gen.textChanged.connect(self._gen_typed)
+        self.gen.textChanged.connect(self._sync_copy)
+        self.b_copy_gen = corner_copy_button(self.gen,
+                                             "Copy the general comment to the clipboard")
+        self.b_copy_gen.clicked.connect(self.copy_general)
         self.gen.installEventFilter(self)
         self.gen.viewport().installEventFilter(self)
         self.lbl_gen = QLabel("General comment")
@@ -6185,7 +6515,7 @@ class NoteEditor(QWidget):
             col.setSpacing(2)
             col.addWidget(self.b_bank, 0, 0)
             col.addWidget(self.b_translate, 0, 1)
-            col.addWidget(self.b_copy, 1, 0)
+            col.addWidget(self.b_rewrite, 1, 0)
             col.addWidget(self.b_clear, 1, 1)
             lay.addLayout(col)
             col3 = QGridLayout()
@@ -6212,7 +6542,7 @@ class NoteEditor(QWidget):
             fila = FlowLayout(llenar=True)
             fila.addWidget(self.b_bank)
             fila.addWidget(self.b_translate)
-            fila.addWidget(self.b_copy)
+            fila.addWidget(self.b_rewrite)
             fila.addWidget(self.b_para)
             fila.addWidget(self.b_font_down)
             fila.addWidget(self.b_font_up)
@@ -6276,6 +6606,7 @@ class NoteEditor(QWidget):
         self.gen.moveCursor(QTextCursor.MoveOperation.End)
         self._gen_loading = False
         self.gen.setEnabled(destino is not None)
+        self._sync_copy()
         if destino is None:
             self.lbl_gen.setText("General comment")
             self.gen.setPlaceholderText("Choose one student folder…")
@@ -6318,6 +6649,7 @@ class NoteEditor(QWidget):
         self.load_general()
         self._sync_copy()
         self._sync_translate()
+        self._sync_rewrite()
         self.show_file_label()
 
     def show_file_label(self):
@@ -6370,8 +6702,18 @@ class NoteEditor(QWidget):
         self.commit()
 
     def _sync_copy(self):
-        self.b_copy.setEnabled(self.path is not None
-                               and bool(self.txt.toPlainText().strip()))
+        for b, caja, hay in ((self.b_copy, self.txt, self.path is not None),
+                             (self.b_copy_gen, self.gen, self.gen.isEnabled())):
+            si = hay and bool(caja.toPlainText().strip())
+            b.setEnabled(si)
+            b.setVisible(si)                # vacia, la esquina no ensena nada
+            place_corner_button(caja, b)
+
+    def copy_general(self):
+        texto = self.gen.toPlainText().strip()
+        if texto:
+            QApplication.clipboard().setText(texto)
+            self.say("General comment copied to the clipboard.")
 
     def copy(self):
         """El comentario tal cual se ve, aunque aun no se haya guardado."""
@@ -6501,11 +6843,117 @@ class NoteEditor(QWidget):
         self.say("Translation failed.")
         self._warn(aviso)
 
+    # ---------------- redactar con Claude --------------------------------- #
+    def _sync_rewrite(self):
+        self.b_rewrite.setEnabled(self.path is not None and self._rewriting is None
+                                  and bool(self.txt.toPlainText().strip()))
+
+    def _ask_rewrite_notice(self) -> bool:
+        return QMessageBox.question(
+            self, APP_NAME,
+            "Rewrite sends the text of the comment, your instructions, your style example "
+            "and the phrases of the chosen bank to Anthropic, through Claude Code and your "
+            "Claude subscription. Images, drawings and grades are not sent. Do not put "
+            "students' names in the comment if you do not want them to leave this "
+            "computer.\n\nSend it?") == QMessageBox.StandardButton.Yes
+
+    def _rewrite_settings_dialog(self, ajustes: dict) -> dict | None:
+        banco = getattr(self.host, "bank_store", None)
+        d = RewriteSettingsDialog(ajustes, banco.name if banco else "Phrases", self)
+        return d.values() if d.exec() == QDialog.DialogCode.Accepted else None
+
+    def _build_rewrite_menu(self) -> QMenu:
+        menu = QMenu(self.b_rewrite)
+        menu.addAction("Instructions, style example and model…", self.rewrite_settings)
+        menu.addAction("How it works", lambda: show_help_at(self.window(), "rewrite"))
+        return menu
+
+    def _rewrite_menu(self, pos):
+        self._build_rewrite_menu().exec(self.b_rewrite.mapToGlobal(pos))
+
+    def rewrite_settings(self):
+        ajustes = load_rewrite_settings()
+        nuevos = self._rewrite_settings_dialog(ajustes)
+        if nuevos is None:
+            return
+        ajustes.update(nuevos)
+        if save_rewrite_settings(ajustes):
+            self.say("Rewrite settings saved.")
+        else:
+            self._warn("Could not save the rewrite settings.")
+
+    def rewrite_prompt_now(self, texto: str) -> tuple[str, str]:
+        """El mensaje para Claude y el modelo, con las preferencias de ahora."""
+        ajustes = load_rewrite_settings()
+        banco = getattr(self.host, "bank_store", None)
+        usar = banco is not None and ajustes.get("use_bank", True) is not False
+        return (rewrite_prompt(texto, rewrite_instructions(ajustes),
+                               banco.phrases if usar else None,
+                               banco.name if usar else "",
+                               str(ajustes.get("example") or "")),
+                rewrite_model(ajustes))
+
+    def rewrite_comment(self):
+        """Redacta en formal la seleccion, o todo el comentario."""
+        if not self.path or self._rewriting is not None:
+            return
+        cur = self.txt.textCursor()
+        parcial = cur.hasSelection()
+        texto = cur.selectedText().replace("\u2029", "\n") if parcial \
+            else self.txt.toPlainText()
+        if not texto.strip():
+            return
+        ajustes = load_rewrite_settings()
+        if not ajustes.get("notice_accepted"):
+            if not self._ask_rewrite_notice():
+                return
+            ajustes["notice_accepted"] = True
+            save_rewrite_settings(ajustes)
+        prompt, modelo = self.rewrite_prompt_now(texto)
+        self._rewriting = (self.path, self.txt.toPlainText(),
+                           (cur.selectionStart(), cur.selectionEnd()) if parcial else None)
+        self.b_rewrite.setText("" if self.compact else "  Rewriting…")
+        self._sync_rewrite()
+        self.say("Claude is rewriting the comment…")
+        self.rewriter.rewrite(prompt, modelo)
+
+    def _rewrite_done(self):
+        espera, self._rewriting = self._rewriting, None
+        self.b_rewrite.setText("" if self.compact else "  Rewrite formally")
+        self._sync_rewrite()
+        return espera
+
+    def _rewritten(self, formal: str):
+        espera = self._rewrite_done()
+        if espera is None:
+            return
+        path, antes, parcial = espera
+        if path != self.path or self.txt.toPlainText() != antes:
+            self.say("The comment changed while Claude was rewriting it: rewrite discarded.")
+            return
+        c = self.txt.textCursor()
+        if parcial:
+            c.setPosition(parcial[0])
+            c.setPosition(parcial[1], QTextCursor.MoveMode.KeepAnchor)
+        else:
+            c.select(QTextCursor.SelectionType.Document)
+        c.insertText(formal)
+        self.txt.setTextCursor(c)
+        self.say("Rewritten by Claude (Ctrl+Z gives back what you dictated).")
+
+    def _rewrite_failed(self, aviso: str):
+        if self._rewrite_done() is None:
+            return
+        self.say("Rewrite failed.")
+        self._warn(aviso)
+
     def focus_grade(self):
         self.spn.setFocus(Qt.FocusReason.ShortcutFocusReason)
         self.spn.selectAll()
 
     def eventFilter(self, obj, e):
+        if e.type() == QEvent.Type.Resize and obj in (self.txt, self.gen):
+            place_corner_button(obj, self.b_copy if obj is self.txt else self.b_copy_gen)
         if e.type() == QEvent.Type.FocusIn:
             if obj is self.gen:
                 self._box = self.gen
@@ -10967,6 +11415,11 @@ def tool_icon(kind: str, size: int = 20) -> QIcon:
         p.drawPolyline([QPointF(m, m + 3), QPointF(m, M), QPointF(M - 3, M)])
         p.drawLine(QPointF(m + 6, m + 4), QPointF(M - 3, m + 4))
         p.drawLine(QPointF(m + 6, m + 7.5), QPointF(M - 5, m + 7.5))
+    elif kind == "rewrite":                     # un lapiz escribiendo sobre dos renglones
+        p.drawLine(QPointF(m, m + 2), QPointF(m + 6, m + 2))
+        p.drawLine(QPointF(m, m + 6), QPointF(m + 4, m + 6))
+        p.drawPolygon([QPointF(M - 3.5, m), QPointF(M, m + 3.5), QPointF(m + 5.5, M - 2),
+                       QPointF(m + 2, M), QPointF(m + 4, M - 5.5)])
     elif kind == "translate":                   # una A y una flecha hacia el otro idioma
         p.drawPolyline([QPointF(m, m + 8), QPointF(m + 4, m), QPointF(m + 8, m + 8)])
         p.drawLine(QPointF(m + 1.7, m + 5.2), QPointF(m + 6.3, m + 5.2))
@@ -13933,7 +14386,7 @@ files out of DriloBoard — <b>they stay on the disk</b>, they just stop showing
 them back, and <b>Library ▸ Removed files…</b> lists them to bring back any time.</li>
 <li>Press <b>[[note]]</b> (or right-click ▸ <i>Grade / comment…</i>) to jump to the
 grade box; <b>Tab</b> goes on to the comment. They are saved as you type.
-<i>Copy comment</i> puts its text on the clipboard. Drag the little handle under
+The copy icon in the top right corner of the box (and of the general comment) puts its text on the clipboard. Drag the little handle under
 the comment box to make it taller or shorter (double-click it for the usual size).</li>
 <li><b>Comment bank</b> (<i>Phrases</i> under the comment, <b>[[bank]]</b>, or
 <i>View ▸ Comment bank</i>): your ready-made phrases, as in Feedback 3000, in two
@@ -13989,6 +14442,32 @@ tooltips and messages — so a student's name does not sway the grade. Folder
 names and the exported documents are not changed, and nothing is renamed. It is
 remembered between sessions.</li>
 </ul>
+
+<a name="rewrite"></a><h3>Rewrite formally with Claude</h3>
+<p>Dictate the comment as you would say it, then press <b>Rewrite formally</b>
+under the comment box. Claude turns it into clear, formal feedback for the
+student and puts it in the box in place of what you dictated. Select part of
+the text first to rewrite only that part. <b>Ctrl+Z</b> gives back what you
+dictated. Only the text of the comment leaves the computer; images, drawings and
+grades never do.</p>
+<ol>
+<li><b>Once</b>: install Claude Code (claude.com/product/claude-code), open a
+terminal, run <code>claude</code> and sign in with your Claude account. DriloBoard
+uses that subscription; it keeps no key.</li>
+<li><b>Choose the phrase bank</b> of the exercise in <i>Phrases</i>. Its phrases
+go to Claude as the table of comments for that exercise: where a point matches a
+phrase, Claude uses its wording.</li>
+<li><b>Give it your style</b>: right-click the button, <i>Instructions, style
+example and model…</i>, and paste a comment you wrote formally yourself, for
+instance the first student's. Claude copies its tone and length, never its
+content. Here you can also change the instructions and the model.</li>
+<li>For each student, dictate, press <b>Rewrite formally</b> (it takes about ten
+seconds), read the result and correct it if needed. Then export the PDF as
+always.</li>
+</ol>
+<p>The instructions tell Claude not to add, soften or remove anything, but read
+every result before sending it: a dictated sentence can be ambiguous. If you
+change the comment while Claude is working, its answer is discarded.</p>
 
 <h3>3 · Comparing two images</h3>
 <ul>
@@ -14369,6 +14848,7 @@ class HelpDialog(QDialog):
         texto = QTextBrowser(self)
         texto.setOpenExternalLinks(False)
         texto.setHtml(help_html())
+        self.texto = texto
         cerrar = QPushButton("Close")
         cerrar.clicked.connect(self.close)
         fila = QHBoxLayout()
@@ -14378,6 +14858,24 @@ class HelpDialog(QDialog):
         lay.addWidget(texto, 1)
         lay.addLayout(fila)
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.close)
+
+    def go_to(self, section: str):
+        """Salta a una seccion de la guia (su <a name>)."""
+        self.texto.scrollToAnchor(section)
+
+
+def show_help_at(widget, section: str):
+    """La guia abierta por una seccion, desde cualquier dialogo o panel."""
+    w = widget
+    while w is not None and not hasattr(w, "show_help"):
+        w = w.parent() if hasattr(w, "parent") else None
+    if w is not None:
+        w.show_help(section)
+        return
+    d = HelpDialog(widget)
+    d.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    d.show()
+    d.go_to(section)
 
 
 class ImageViewer(QDialog):
@@ -16778,12 +17276,14 @@ class MainWindow(QMainWindow):
     def show_shortcuts(self):
         ShortcutsDialog(self).exec()
 
-    def show_help(self):
+    def show_help(self, section: str | None = None):
         if getattr(self, "_help", None) is None:
             self._help = HelpDialog(self)      # no modal: se lee mientras usas
         self._help.show()
         self._help.raise_()
         self._help.activateWindow()
+        if section:
+            self._help.go_to(section)
 
     def show_mcp(self):
         """Como conectar una IA, y el interruptor. No es modal: se deja abierta."""

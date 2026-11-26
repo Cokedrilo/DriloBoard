@@ -357,7 +357,8 @@ lo que ya ves. `Intro` salta al primer resultado. En modo ciego se apaga.
   nota (un solo paso de deshacer).
 - `N` (o clic derecho ▸ *Grade / comment…*) te lleva a la casilla de la nota;
   `Tab` pasa al comentario. Se guarda solo al dejar de escribir un momento o al
-  cambiar de archivo. *Copy comment* copia el texto del comentario al
+  cambiar de archivo. El icono de copiar, en la esquina de arriba a la
+  derecha de la caja (y de la del comentario general), copia su texto al
   portapapeles, para pegarlo donde haga falta.
 - La caja del comentario se agranda o achica arrastrando el **tirador** de
   cuatro puntitos que tiene debajo; doble clic la deja como siempre. El alto
@@ -391,10 +392,36 @@ lo que ya ves. `Intro` salta al primer resultado. En modo ciego se apaga.
   inglés; `Ctrl+Z` devuelve el español. La primera vez pide tu clave de
   **DeepL API Free** (gratis, 500.000 caracteres al mes; las claves Free acaban
   en `:fx`) y avisa de que el texto sale de tu ordenador: el plan Free no
-  promete que DeepL no lo conserve. Es lo único de DriloBoard que usa internet, y
-  solo al pulsar el botón. La clave se guarda en `traduccion.json`, junto a
+  promete que DeepL no lo conserve. Es, junto con *Redactar* (abajo), lo único de DriloBoard
+  que usa internet, y solo al pulsar el botón. La clave se guarda en `traduccion.json`, junto a
   `biblioteca.json`, nunca dentro de la biblioteca ni en git. Con clic derecho en el botón puedes cambiar u olvidar la clave. Si cambias de
   archivo o editas mientras espera, la traducción se descarta para no pisarte.
+- **Redactar en formal con Claude** (opcional): dicta el comentario tal como lo
+  dirías (con el dictado de macOS, por ejemplo) y pulsa *Rewrite formally* bajo el
+  comentario. Claude lo convierte en un comentario formal y claro dirigido al
+  alumno y lo pone en la caja; `Ctrl+Z` devuelve lo que dictaste. Si seleccionas
+  un trozo, solo redacta ese trozo.
+  - Usa **Claude Code** (el programa `claude`) con tu **suscripción de Claude**:
+    instálalo desde [claude.com/product/claude-code](https://claude.com/product/claude-code),
+    ejecuta `claude` una vez en una terminal e inicia sesión. DriloBoard no
+    guarda ninguna clave ni necesita nada más.
+  - El **banco de frases** elegido en *Phrases* va como tabla de comentarios del
+    ejercicio: cuando un punto coincide con una frase, Claude usa su redacción.
+  - Clic derecho en el botón → *Instructions, style example and model…*: pega un
+    comentario que hayas redactado tú en formal (el del primer alumno, por
+    ejemplo) y Claude copia su tono y su extensión, nunca su contenido. Ahí
+    cambias también las instrucciones (por defecto: conservar exactamente el
+    contenido, sin añadir, suavizar ni quitar nada) y el modelo (Sonnet).
+  - Solo sale texto (el comentario, tus instrucciones, el ejemplo y las frases),
+    a Anthropic, y solo al pulsar el botón; las imágenes, dibujos y notas nunca.
+    Tarda unos segundos; si editas el comentario o cambias de archivo mientras
+    tanto, la respuesta se descarta. Revisa cada resultado antes de exportar: una
+    frase dictada puede ser ambigua.
+  - Las preferencias van en `redaccion.json`, junto a `biblioteca.json`. En
+    Windows funciona igual si Claude Code está instalado y con la sesión iniciada.
+  - Flujo típico: corriges el primer alumno y redactas tú su comentario en
+    formal; lo pegas como ejemplo de estilo; con los siguientes, dictas, pulsas
+    *Rewrite formally*, revisas y exportas el PDF como siempre.
 - **Tiempo de corrección**: casilla **Time** arriba, junto a *Grades* (o
   *View ▸ Track marking time*). Viene apagado. Empieza a contar al hacer **clic o doble clic en un
   archivo**; si pasas a otro (con las flechas o en la ventana grande), el

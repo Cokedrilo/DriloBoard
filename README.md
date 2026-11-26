@@ -70,8 +70,33 @@ Several banks, import / export as .json (the files of Feedback 3000 open as they
 the English version; `Ctrl+Z` brings the Spanish back. The first time it asks for your
 **DeepL API Free** key (free, 500,000 characters a month; Free keys end in `:fx`) and warns
 you that the text leaves your computer — the Free plan does not promise DeepL won't keep it.
-This is the only thing in DriloBoard that goes online, and only when you press the button.
+Together with *Rewrite formally* (below), this is the only thing in DriloBoard that goes online, and only when you press the button.
 The key lives in `traduccion.json` next to the program, never in `biblioteca.json`. Right-click the button to change or forget the key.
+
+**Rewrite formally with Claude** (optional): dictate the comment as you would say it (macOS
+dictation, for instance) and press *Rewrite formally* under the comment. Claude turns it into
+clear, formal feedback for the student and puts it in the box; `Ctrl+Z` gives back what you
+dictated. Select part of the text first to rewrite only that part.
+
+- It uses **Claude Code** (the `claude` program) with your **Claude subscription**: install it
+  from [claude.com/product/claude-code](https://claude.com/product/claude-code), run `claude`
+  once in a terminal and sign in. DriloBoard keeps no key and adds no dependency.
+- The **phrase bank** chosen in *Phrases* goes along as the table of comments of the exercise:
+  where a point matches a phrase, Claude uses its wording.
+- Right-click the button → *Instructions, style example and model…*: paste a comment you wrote
+  formally yourself (the first student's, say) and Claude copies its tone and length, never its
+  content. You can also change the instructions (by default: keep exactly the content, add,
+  soften or remove nothing) and the model (Sonnet by default).
+- Only text leaves the computer (the comment, your instructions, the example and the phrases),
+  to Anthropic, and only when you press the button; images, drawings and grades never do. It
+  takes a few seconds; if you edit the comment or change file meanwhile, the answer is
+  discarded. Read each result before exporting: a dictated sentence can be ambiguous.
+- The settings live in `redaccion.json` next to the program. Works the same on Windows if
+  Claude Code is installed and signed in there.
+
+A typical round: grade the first student by hand and write their comment formally; paste it as
+the style example; then for each next student dictate, press *Rewrite formally*, check, export
+the PDF as always.
 
 **Marking time** (optional): the time you spend on each file and each student,
 counted from your click on a file and paused after 2 minutes without touching
@@ -107,8 +132,8 @@ just a fragment marked with `I` and `O`.
 Under the categories, give the chosen file a **grade from 0 to 10** (decimals
 allowed) and a free **comment** — images, GIFs and videos alike. The grade
 shows on the thumbnail, coloured red / amber / green; a speech bubble means
-there is a comment, which you can read by hovering; *Copy comment* puts it on
-the clipboard. Press `N` to jump to the grade box. **A+ / A−** (or `Ctrl` + mouse wheel over the box)
+there is a comment, which you can read by hovering; the copy icon in the top right corner of the comment box (and of the
+general comment) puts it on the clipboard. Press `N` to jump to the grade box. **A+ / A−** (or `Ctrl` + mouse wheel over the box)
 make the comment text bigger or smaller in every comment box, and **¶ Paragraph**
 starts a new line where the cursor is. Saved as you type, undoable, and carried by *Export library…*.
 The same grade and comment bar sits under the preview and the large window,
@@ -417,6 +442,7 @@ Everything sits next to the program:
 | `biblioteca.json.bak` | the library as it was when you opened the program, written on the first save of each session |
 | `mcp.json` | where the open DriloBoard listens for an AI assistant; rewritten at every start |
 | `traduccion.json` | your DeepL key, if you use the translate button — private, never exported or committed |
+| `redaccion.json` | the instructions, style example and model of *Rewrite formally* — never exported or committed |
 | `cache/` | thumbnails already generated — safe to delete, it rebuilds |
 
 Nothing is lost without a warning: a `biblioteca.json` that cannot be read is

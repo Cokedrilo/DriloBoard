@@ -392,7 +392,7 @@ lo que ya ves. `Intro` salta al primer resultado. En modo ciego se apaga.
   inglés; `Ctrl+Z` devuelve el español. La primera vez pide tu clave de
   **DeepL API Free** (gratis, 500.000 caracteres al mes; las claves Free acaban
   en `:fx`) y avisa de que el texto sale de tu ordenador: el plan Free no
-  promete que DeepL no lo conserve. Es, junto con *Redactar* (abajo), lo único de DriloBoard
+  promete que DeepL no lo conserve. Es, junto con *Redactar* y con importar una rúbrica (abajo), lo único de DriloBoard
   que usa internet, y solo al pulsar el botón. La clave se guarda en `traduccion.json`, junto a
   `biblioteca.json`, nunca dentro de la biblioteca ni en git. Con clic derecho en el botón puedes cambiar u olvidar la clave. Si cambias de
   archivo o editas mientras espera, la traducción se descarta para no pisarte.
@@ -423,6 +423,39 @@ lo que ya ves. `Intro` salta al primer resultado. En modo ciego se apaga.
   - Flujo típico: corriges el primer alumno y redactas tú su comentario en
     formal; lo pegas como ejemplo de estilo; con los siguientes, dictas, pulsas
     *Rewrite formally*, revisas y exportas el PDF como siempre.
+- **Corregir con rúbricas**: una rúbrica es una tabla de **criterios**, cada uno con su
+  peso y sus **niveles** (nombre, puntos y descriptor). Eliges un nivel por criterio y la
+  nota de 0 a 10 sale sola: cada criterio aporta su peso por la fracción de sus puntos.
+  - **Traer la rúbrica**: *Library ▸ Rubrics…* ▸ **Import from a file…** admite PDF, Word
+    (.docx), Excel (.xlsx), imágenes o capturas de pantalla, texto, CSV y HTML;
+    **Import pasted text…**, lo que copies del campus virtual. La lee **Claude** (con
+    Claude Code y tu suscripción, igual que *Redactar*) y el resultado se abre en el
+    editor: **repasa criterios, pesos y puntos contra el original** y corrige lo que haga
+    falta antes de guardar. Solo sale el documento de la rúbrica, y solo al pulsar el
+    botón; de tus alumnos, nada. Sin Claude: **New…** la crea a mano en el mismo editor
+    y un `.json` exportado desde aquí entra tal cual. Un `.doc`, un Pages o un Google
+    Doc: guárdalo como PDF.
+  - **Asignarla**: botón **Rubric** bajo el comentario (`Ctrl+Shift+U`, o *View ▸
+    Rubric…*). Arriba eliges la rúbrica y qué puntúa. Se pone en la carpeta de la clase
+    y vale para todos sus alumnos. **Each file**: cada archivo tiene su nota. **Whole
+    submission**: una sola nota para el alumno, tenga los archivos que tenga. Depende del
+    ejercicio, así que cada carpeta lleva lo suyo (clic derecho en una carpeta ▸ *Rubric*
+    para ponerla en cualquiera, también en la de un solo alumno).
+  - **Puntuar**: un clic en un nivel de cada fila (otro clic lo quita). Con la ventana
+    delante, `↑` `↓` eligen el criterio y `1`–`9` le dan ese nivel y pasan al siguiente.
+    Con todos los criterios puntuados se pone la nota: en el archivo, como si la hubieras
+    escrito, o en el alumno, donde sale junto al comentario general y como nota de su
+    carpeta. Un alumno con nota de la entrega cuenta como corregido.
+  - **Retocar y explicar**: la casilla *Grade* de la ventana cambia el resultado a mano
+    (los niveles se quedan). **Add to the comment** escribe al final del comentario el
+    nivel elegido en cada criterio con su descriptor (en el general, si es la entrega
+    entera), listo para *Redactar* o para el PDF del alumno.
+  - La ventana sigue al archivo en el que estás; en el visor grande la rúbrica se abre a
+    la derecha de la imagen. Cada clic es un paso de `Ctrl+Z`. *Export grades and
+    comments* añade el desglose por criterio (una columna en el CSV, unas líneas en el
+    PDF y el Word) y una fila por cada entrega entera. Las rúbricas van en
+    `rubricas.json`, junto a `biblioteca.json`; editar una rúbrica conserva lo ya
+    puntuado, y la biblioteca exportada lleva sus rúbricas.
 - **Tiempo de corrección**: casilla **Time** arriba, junto a *Grades* (o
   *View ▸ Track marking time*). Viene apagado. Empieza a contar al hacer **clic o doble clic en un
   archivo**; si pasas a otro (con las flechas o en la ventana grande), el
@@ -736,11 +769,13 @@ claude mcp add driloboard -- /ruta/a/DriloBoard.app/Contents/MacOS/DriloBoard --
 - **Trabaja sobre la ventana abierta**: ves las carpetas que elige, las notas
   que pone y lo que dibuja. Si DriloBoard estaba cerrada, se abre sola a la
   primera orden.
-- **Qué puede hacer** (34 herramientas): ver el estado y lo que hay en
+- **Qué puede hacer** (37 herramientas): ver el estado y lo que hay en
   pantalla; listar carpetas, archivos y categorías; **mirar** una imagen con
   sus ediciones o los fotogramas de un vídeo (y una captura de la ventana);
   poner notas y comentarios a muchos archivos de una vez; el comentario
-  general de un alumno; marcar carpetas como corregidas; crear, renombrar,
+  general de un alumno; listar las rúbricas, asignarlas a una carpeta y
+  puntuar con ellas un archivo o la entrega de un alumno; marcar carpetas
+  como corregidas; crear, renombrar,
   borrar y asignar categorías; quitar y recuperar archivos; girar, recortar y
   ajustar imágenes; dibujar flechas, cajas, elipses, trazos y texto sobre una
   imagen o sobre un fotograma de un vídeo, con su comentario; fotogramas

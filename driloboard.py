@@ -291,6 +291,7 @@ SHORTCUT_DEFS = [
     ("show_notes", "Show / hide grades and comments", "Ctrl+G"),
     ("blind", "Blind marking: hide / show file names", "Ctrl+B"),
     ("bank", "Show / hide the comment bank (phrases)", "Ctrl+Shift+F"),
+    ("rubric", "Show / hide the rubric", "Ctrl+Shift+U"),
     ("timer", "Show / hide the marking timer", "Ctrl+Shift+T"),
     ("panel_left", "Fold / unfold the folders panel", "Ctrl+Shift+L"),
     ("panel_right", "Fold / unfold the search and categories panel", "Ctrl+Shift+R"),
@@ -1543,21 +1544,29 @@ def export_edited(path: str, edit: dict | None, destino: str):
 NOTES_THUMB = 200                    # lado de las miniaturas del documento, en px
 
 
-def notes_rows(paths: list[str], notes: dict) -> list[dict]:
-    """Los archivos con nota o comentario, en el orden dado."""
+def notes_rows(paths: list[str], notes: dict, rubric=None) -> list[dict]:
+    """Los archivos con nota o comentario, en el orden dado. rubric(ruta) da
+    el desglose de la rubrica de ese archivo ('' si no tiene)."""
     filas = []
     for p in paths:
         n = notes.get(p)
         if n:
             filas.append({"path": p, "name": os.path.basename(p),
                           "folder": os.path.basename(os.path.dirname(p)),
-                          "grade": n.get("grade"), "comment": n.get("comment", "")})
+                          "grade": n.get("grade"), "comment": n.get("comment", ""),
+                          "rubric": rubric(p) if rubric else ""})
     return filas
 
 
 def notes_summary(filas: list[dict]) -> str:
     notas = [f["grade"] for f in filas if f["grade"] is not None]
-    texto = "%d file%s" % (len(filas), "" if len(filas) == 1 else "s")
+    # las filas de la entrega entera de un alumno (rubrica) no son archivos
+    entregas = sum(1 for f in filas if f.get("student"))
+    archivos = len(filas) - entregas
+    texto = "%d file%s" % (archivos, "" if archivos == 1 else "s")
+    if entregas:
+        texto = "%s%d submission%s" % (texto + "  ·  " if archivos else "", entregas,
+                                       "" if entregas == 1 else "s")
     if notas:
         texto += "  ·  %d graded  ·  average %s" % (
             len(notas), format_grade(round(sum(notas) / len(notas), 2)))
@@ -1610,13 +1619,16 @@ def write_notes_csv(filas: list[dict], destino: str):
     """Para Excel o Numbers. Con coma decimal (espanol) el separador es ';',
     que es lo que esa hoja de calculo espera; si no, ','."""
     coma = QLocale().decimalPoint() == ","
+    # la columna de la rubrica solo sale si alguna fila se puntuo con una
+    rubrica = any(r.get("rubric") for r in filas)
     with open(destino, "w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f, delimiter=";" if coma else ",")
-        w.writerow(["Folder", "File", "Grade", "Comment", "Path"])
+        w.writerow(["Folder", "File", "Grade", "Comment", "Path"] + ["Rubric"] * rubrica)
         for r in filas:
             g = "" if r["grade"] is None else format_grade(r["grade"])
             w.writerow([r["folder"], r["name"], g.replace(".", ",") if coma else g,
-                        r["comment"], r["path"]])
+                        r["comment"], r["path"]]
+                       + [r.get("rubric", "").replace("\n", "; ")] * rubrica)
 
 
 def notes_html(filas: list[dict], titulo: str, subtitulo: str, thumbs: list[QImage]) -> str:
@@ -1635,7 +1647,10 @@ def notes_html(filas: list[dict], titulo: str, subtitulo: str, thumbs: list[QIma
             "<td>%s</td></tr>"
             % (i, img.width() * k, img.height() * k, html.escape(r["name"]),
                html.escape(r["folder"]), celda_nota(r["grade"]),
-               html.escape(r["comment"]).replace("\n", "<br>")))
+               html.escape(r["comment"]).replace("\n", "<br>")
+               + ("%s<span style='color:#666666; font-size:8pt'>%s</span>" % (
+                   "<br><br>" if r["comment"] else "",
+                   html.escape(r["rubric"]).replace("\n", "<br>")) if r.get("rubric") else "")))
     return ("<h2 style='margin-bottom:0'>%s</h2><p style='color:#555555'>%s</p>"
             "<table width='100%%' cellspacing='0' cellpadding='6' border='1' "
             "style='border-color:#cccccc; border-collapse:collapse'>"
@@ -1732,7 +1747,10 @@ def write_notes_docx(filas: list[dict], destino: str, titulo: str, subtitulo: st
             '<w:tr><w:trPr><w:cantSplit/></w:trPr>%s%s%s%s</w:tr>'
             % (celda(anchos[0], imagen(n, img)),
                celda(anchos[1], parrafo(r["name"], negrita=True) + parrafo(r["folder"], color="777777")),
-               nota, celda(anchos[3], parrafo(r["comment"]), centro_v=False)))
+               nota, celda(anchos[3], (parrafo(r["comment"]) if r["comment"]
+                                       or not r.get("rubric") else "")
+                           + (parrafo(r["rubric"], tam=16, color="666666")
+                              if r.get("rubric") else ""), centro_v=False)))
     borde = '<w:%s w:val="single" w:sz="4" w:space="0" w:color="BBBBBB"/>'
     # el orden de los hijos de tblPr lo fija el esquema, y Word lo exige
     tabla = ('<w:tbl><w:tblPr><w:tblW w:w="%d" w:type="dxa"/>'
@@ -6190,13 +6208,16 @@ def find_claude() -> str | None:
     return None
 
 
-def claude_command(programa: str, modelo: str) -> tuple[str, list[str]]:
-    """La orden y sus argumentos: sin herramientas, sin MCP, sin guardar la
-    sesion. Todo el texto va por la entrada estandar, nada por la linea de
-    ordenes (en Windows las comillas de cmd.exe lo romperian)."""
-    args = ["-p", "--output-format", "text", "--model", modelo, "--tools", "",
-            "--strict-mcp-config", "--no-session-persistence",
-            "--system-prompt", REWRITE_SYSTEM]
+def claude_command(programa: str, modelo: str, system: str = REWRITE_SYSTEM,
+                   tools: str = "") -> tuple[str, list[str]]:
+    """La orden y sus argumentos: sin herramientas (o solo las de 'tools', para
+    leer un documento), sin MCP, sin guardar la sesion. Todo el texto va por la
+    entrada estandar, nada por la linea de ordenes (en Windows las comillas de
+    cmd.exe lo romperian)."""
+    args = ["-p", "--output-format", "text", "--model", modelo, "--tools", tools]
+    if tools:
+        args += ["--allowedTools", tools]
+    args += ["--strict-mcp-config", "--no-session-persistence", "--system-prompt", system]
     if sys.platform.startswith("win") and programa.lower().endswith((".cmd", ".bat")):
         return "cmd.exe", ["/c", programa] + args
     return programa, args
@@ -6214,19 +6235,38 @@ class ClaudeRewriter(QObject):
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._timeout)
         self._timed_out = False
+        self._what = "rewrite the comment"
+        self._raw = False
+        self._timeout_ms = REWRITE_TIMEOUT_MS
 
     def busy(self) -> bool:
         return self.proc is not None
 
-    def rewrite(self, prompt: str, modelo: str, programa: str | None = None):
+    def cancel(self):
+        """Deja lo que estuviera haciendo, sin avisar de nada."""
+        p = self._take()
+        if p is not None:
+            p.kill()
+            p.waitForFinished(1000)
+
+    def rewrite(self, prompt: str, modelo: str, programa: str | None = None, *,
+                system: str = REWRITE_SYSTEM, tools: str = "", cwd: str | None = None,
+                timeout: int | None = None, what: str = "rewrite the comment",
+                raw: bool = False):
+        """what: lo que se le pide, para el aviso si falla. raw: la respuesta tal
+        cual, sin quitarle comillas ni envoltorios. cwd y tools: para que lea un
+        documento de esa carpeta (y nada mas)."""
+        timeout = timeout or REWRITE_TIMEOUT_MS
+        self._what, self._raw, self._timeout_ms = what, raw, timeout
         programa = programa or find_claude()
         if not programa:
             self.failed.emit("Claude Code is not installed on this computer, or DriloBoard "
                              "cannot find it. Install it from %s, open a terminal, run "
                              "'claude' once and sign in with your Claude account. Then "
-                             "click Rewrite again." % CLAUDE_INSTALL_URL)
+                             "%s." % (CLAUDE_INSTALL_URL, "click Rewrite again"
+                                      if what == "rewrite the comment" else "try again"))
             return
-        orden, args = claude_command(programa, modelo)
+        orden, args = claude_command(programa, modelo, system, tools)
         p = QProcess(self)
         entorno = QProcessEnvironment.systemEnvironment()
         # su carpeta en el PATH (lo necesita si es el de npm, que tira de node)
@@ -6245,7 +6285,7 @@ class ClaudeRewriter(QObject):
                     entorno.insert(clave, quien)
         p.setProcessEnvironment(entorno)
         # en una carpeta neutra: que no lea el CLAUDE.md de ningun proyecto
-        p.setWorkingDirectory(tempfile.gettempdir())
+        p.setWorkingDirectory(cwd or tempfile.gettempdir())
         p.finished.connect(self._finished)
         p.errorOccurred.connect(self._error)
         self.proc = p
@@ -6255,7 +6295,7 @@ class ClaudeRewriter(QObject):
             return                              # _error ya aviso
         p.write(prompt.encode("utf-8"))
         p.closeWriteChannel()
-        self._timer.start(REWRITE_TIMEOUT_MS)
+        self._timer.start(timeout)
 
     def _timeout(self):
         if self.proc is not None:
@@ -6283,9 +6323,9 @@ class ClaudeRewriter(QObject):
         errores = bytes(p.readAllStandardError()).decode("utf-8", "replace").strip()
         if self._timed_out:
             self.failed.emit("Claude did not answer in %d seconds. Try again."
-                             % (REWRITE_TIMEOUT_MS // 1000))
+                             % (self._timeout_ms // 1000))
             return
-        texto = clean_rewrite(salida)
+        texto = salida.strip() if self._raw else clean_rewrite(salida)
         if codigo == 0 and texto:
             self.rewritten.emit(texto)
             return
@@ -6294,7 +6334,7 @@ class ClaudeRewriter(QObject):
         if re.search(r"log ?in|auth|credential|api key|401", motivo, re.I):
             motivo += ("\n\nOpen a terminal, run 'claude' and sign in with your Claude "
                        "account (the subscription), then try again.")
-        self.failed.emit("Claude could not rewrite the comment: %s" % motivo[:600])
+        self.failed.emit("Claude could not %s: %s" % (self._what, motivo[:600]))
 
 
 class RewriteSettingsDialog(QDialog):
@@ -6470,6 +6510,14 @@ class NoteEditor(QWidget):
         self.b_bank.setToolTip("Comment bank: ready-made phrases to add to the comment (%s)"
                                % SK.text("bank"))
         self.b_bank.clicked.connect(lambda: host.toggle_bank(self))
+        self.b_rubric = QPushButton("" if compact else "  Rubric")
+        themed(self.b_rubric, icon="rubric")
+        self.b_rubric.setToolTip("Score with the rubric of this folder: one click per "
+                                 "criterion and the grade comes out by itself (%s)"
+                                 % SK.text("rubric"))
+        self.b_rubric.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.b_rubric.clicked.connect(lambda: host.toggle_rubric(self))
+        self.b_rubric.setVisible(hasattr(host, "toggle_rubric"))
         for w in (self.txt, self.spn):          # el banco escribe en el ultimo que tocaste
             w.installEventFilter(self)
 
@@ -6528,8 +6576,9 @@ class NoteEditor(QWidget):
             col.setSpacing(2)
             col.addWidget(self.b_bank, 0, 0)
             col.addWidget(self.b_translate, 0, 1)
+            col.addWidget(self.b_rubric, 0, 2)
             col.addWidget(self.b_rewrite, 1, 0)
-            col.addWidget(self.b_clear, 1, 1)
+            col.addWidget(self.b_clear, 1, 1, 1, 2)
             lay.addLayout(col)
             col3 = QGridLayout()
             col3.setSpacing(2)
@@ -6554,6 +6603,7 @@ class NoteEditor(QWidget):
             lay.addLayout(general)
             fila = FlowLayout(llenar=True)
             fila.addWidget(self.b_bank)
+            fila.addWidget(self.b_rubric)
             fila.addWidget(self.b_translate)
             fila.addWidget(self.b_rewrite)
             fila.addWidget(self.b_reset)     # junto a la nota no cabe sin ensanchar la columna
@@ -6627,7 +6677,11 @@ class NoteEditor(QWidget):
             self.lbl_gen.setToolTip("")
         else:
             nombre = "this student" if _blind else os.path.basename(os.path.normpath(destino))
-            self.lbl_gen.setText("General comment \u00b7 %s" % nombre)
+            # la nota de la entrega entera (la pone la rubrica), al lado del nombre
+            entrega = getattr(self.host, "folder_grade_of", lambda c: None)(destino)
+            self.lbl_gen.setText("General comment \u00b7 %s%s" % (
+                nombre, "" if entrega is None or not getattr(self.host, "show_notes", True)
+                else " \u00b7 %s / %s" % (format_grade(entrega), format_grade(GRADE_MAX))))
             self.gen.setPlaceholderText("General comment for %s…" % nombre)
             self.lbl_gen.setToolTip("" if _blind else destino)
 
@@ -6680,6 +6734,7 @@ class NoteEditor(QWidget):
         if path != self.path:
             self.commit()
             self.load(path)
+            getattr(self.host, "refresh_rubric_panels", lambda: None)()
 
     def detach(self):
         """Se suelta sin guardar (deshacer, importar): lo que ensena ya no vale."""
@@ -8022,6 +8077,1457 @@ class BankWindow(QWidget):
         if visible:
             self.show()
         self.host.touch()
+
+    def closeEvent(self, e):
+        if not getattr(self.host, "_closing", False):
+            self.host.touch()
+        super().closeEvent(e)
+
+
+# --------------------------------------------------------------------------- #
+#  Rubricas
+#
+#  Una rubrica es una lista de criterios, cada uno con su peso y sus niveles
+#  (nombre, puntos y descriptor). Se guardan en rubricas.json, aparte de la
+#  biblioteca, como los bancos de frases. Se asigna a una carpeta (la de la
+#  clase, normalmente) y puntua cada archivo o la entrega entera del alumno.
+#  Lo elegido va en biblioteca.json: "rubric_marks" (archivo o carpeta del
+#  alumno -> {rubric, levels: {criterio: nivel}}) y, para la entrega entera,
+#  "folder_grades" (carpeta del alumno -> nota).
+#
+#  Importar de un PDF, una imagen, Word, Excel o texto lo hace Claude (el
+#  mismo Claude Code de Redactar): devuelve la rubrica en JSON y se revisa en
+#  el editor antes de guardarla.
+# --------------------------------------------------------------------------- #
+RUBRIC_FILE = DATA_DIR / "rubricas.json"
+RUBRIC_SCOPES = (("file", "Each file"), ("student", "Whole submission"))
+RUBRIC_TIMEOUT_MS = 300000                  # leer un PDF largo lleva su tiempo
+RUBRIC_READ_EXTS = (".pdf", ".png", ".jpg", ".jpeg", ".webp")      # los lee Claude
+RUBRIC_TEXT_EXTS = (".docx", ".xlsx", ".csv", ".tsv", ".txt", ".md", ".html", ".htm")
+RUBRIC_SYSTEM = ("You turn a teacher's grading rubric into JSON, exactly as the document "
+                 "states it. Reply with the JSON object only.")
+RUBRIC_PROMPT = """<task>
+Extract the grading rubric from %s.
+Reply with one JSON object and nothing else, in this shape:
+{"name": "...", "criteria": [{"name": "...", "description": "...", "weight": 25,
+  "levels": [{"name": "...", "points": 10, "text": "..."}]}]}
+
+Rules:
+- Keep the language and the wording of the document: do not translate, summarise,
+  correct or invent anything.
+- "criteria": one entry per criterion (usually a row of the table), in the order of
+  the document. "description" is what the document says about the criterion besides
+  its name ("" if nothing).
+- "levels": one entry per achievement level of that criterion (usually a column), in
+  the order of the document. "name" is the name of the level and "text" its
+  descriptor for that criterion ("" if there is none).
+- "points": what that level is worth, as a number. If the document gives a range
+  (7-8.9), use the middle of the range. If it gives no numbers at all, use 0 for the
+  lowest level and count up one by one to the highest.
+- "weight": the weight of the criterion (a percentage, or its maximum points), as a
+  number. If the document gives none, use the highest "points" of the criterion.
+- "name": the title of the rubric, or of the assignment it belongs to.
+- If the document holds no rubric, reply {"error": "the reason, in one sentence"}.
+</task>"""
+
+
+def _rubric_text(v, lineas: bool = False) -> str:
+    if not isinstance(v, str):
+        return ""
+    if lineas:
+        return "\n".join(" ".join(l.split()) for l in v.strip().splitlines()).strip()
+    return " ".join(v.split())
+
+
+def _rubric_number(v) -> float | None:
+    """Un numero aunque venga como texto ('25 %', '7,5')."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v) if math.isfinite(v) else None
+    if isinstance(v, str):
+        m = re.search(r"-?\d+(?:[.,]\d+)?", v)
+        if m:
+            return float(m.group(0).replace(",", "."))
+    return None
+
+
+def _rubric_new_id(prefijo: str, usados) -> str:
+    n = 1
+    while "%s%d" % (prefijo, n) in usados:
+        n += 1
+    return "%s%d" % (prefijo, n)
+
+
+def new_rubric_id() -> str:
+    import uuid
+    return "r-" + uuid.uuid4().hex[:10]
+
+
+def clean_rubric(crudo) -> dict | None:
+    """Una rubrica leida de un json (o de Claude), o None si no lo es.
+
+    Criterios y niveles conservan su id, que es por lo que se guarda lo
+    elegido: asi editar la rubrica no descoloca lo ya puntuado."""
+    if not isinstance(crudo, dict):
+        return None
+    criterios, usados = [], set()
+    lista = crudo.get("criteria")
+    for c in lista if isinstance(lista, list) else []:
+        if not isinstance(c, dict):
+            continue
+        niveles, ids = [], set()
+        ln = c.get("levels")
+        for l in ln if isinstance(ln, list) else []:
+            if not isinstance(l, dict):
+                continue
+            nombre, texto = _rubric_text(l.get("name")), _rubric_text(l.get("text"), True)
+            puntos = _rubric_number(l.get("points"))
+            if not nombre and not texto and puntos is None:
+                continue
+            lid = l.get("id")
+            if not isinstance(lid, str) or not lid or lid in ids:
+                lid = _rubric_new_id("l", ids)
+            ids.add(lid)
+            niveles.append({"id": lid, "name": nombre, "points": round(max(0.0, puntos or 0.0), 4),
+                            "text": texto})
+        nombre = _rubric_text(c.get("name"))
+        if not nombre and not niveles:
+            continue
+        cid = c.get("id")
+        if not isinstance(cid, str) or not cid or cid in usados:
+            cid = _rubric_new_id("c", usados)
+        usados.add(cid)
+        tope = max((l["points"] for l in niveles), default=0.0)
+        peso = _rubric_number(c.get("weight"))
+        if peso is None or peso <= 0:           # sin peso, lo que vale su mejor nivel
+            peso = tope or 1.0
+        criterios.append({"id": cid, "name": nombre or "Criterion %d" % (len(criterios) + 1),
+                          "description": _rubric_text(c.get("description"), True),
+                          "weight": round(peso, 4), "levels": niveles})
+    if not criterios:
+        return None
+    rid = crudo.get("id")
+    return {"id": rid if isinstance(rid, str) and rid else new_rubric_id(),
+            "name": _rubric_text(crudo.get("name")) or "Rubric", "criteria": criterios}
+
+
+def rubric_max(criterio: dict) -> float:
+    return max((l["points"] for l in criterio["levels"]), default=0.0)
+
+
+def rubric_score(rubrica: dict, niveles: dict) -> dict:
+    """La nota (0 a GRADE_MAX) de lo elegido: cada criterio aporta su peso por
+    la fraccion de sus puntos. Solo hay nota con todos los criterios puntuados;
+    un criterio sin niveles con puntos no cuenta."""
+    filas, suma, pesos, total = [], 0.0, 0.0, 0
+    for c in rubrica["criteria"]:
+        tope = rubric_max(c)
+        if tope <= 0:
+            continue
+        total += 1
+        pesos += c["weight"]
+        l = next((l for l in c["levels"] if l["id"] == niveles.get(c["id"])), None)
+        if l is None:
+            continue
+        suma += c["weight"] * l["points"] / tope
+        filas.append({"id": c["id"], "criterion": c["name"], "level": l["name"],
+                      "level_id": l["id"], "points": l["points"], "max": tope,
+                      "text": l["text"], "weight": c["weight"]})
+    completa = total > 0 and len(filas) == total
+    # 8.125 es un 8.13, como lo redondea un profesor (round() daria 8.12)
+    nota = math.floor(GRADE_MAX * suma / pesos * 100 + 0.5 + 1e-9) / 100 \
+        if completa and pesos > 0 else None
+    return {"grade": nota,
+            "chosen": len(filas), "total": total, "complete": completa, "rows": filas}
+
+
+def rubric_line(fila: dict, con_texto: bool = True) -> str:
+    """'Composicion: Notable (3/4). El descriptor del nivel.'"""
+    puntos = "%s/%s" % (format_grade(fila["points"]), format_grade(fila["max"]))
+    t = "%s: %s" % (fila["criterion"], "%s (%s)" % (fila["level"], puntos)
+                    if fila["level"] else puntos)
+    if con_texto and fila["text"]:
+        t += ". " + " ".join(fila["text"].split())
+    return t
+
+
+def rubric_lines(rubrica: dict, niveles: dict, con_texto: bool = True) -> str:
+    return "\n".join(rubric_line(f, con_texto) for f in rubric_score(rubrica, niveles)["rows"])
+
+
+def rubric_html(rubrica: dict, niveles: dict | None = None) -> str:
+    """La rubrica como la tabla de siempre (criterios en filas, niveles en
+    columnas), para repasarla de un vistazo."""
+    niveles = niveles or {}
+    crits = [c for c in rubrica.get("criteria") or [] if isinstance(c, dict)]
+    cols = max((len(c.get("levels") or []) for c in crits), default=0)
+    total = sum(c.get("weight") or 0 for c in crits) or 1.0
+    dim, borde, marca = theme_color("dim"), theme_color("border"), theme_color("accent_soft")
+    filas = []
+    for c in crits:
+        celdas = []
+        for l in c.get("levels") or []:
+            on = c.get("id") is not None and niveles.get(c.get("id")) == l.get("id")
+            celdas.append(
+                "<td%s><b>%s</b> <span style='color:%s'>&middot; %s</span>%s</td>"
+                % (" bgcolor='%s'" % marca if on else "", html.escape(l.get("name") or ""), dim,
+                   format_grade(l.get("points") or 0),
+                   "<br>" + html.escape(l.get("text") or "").replace("\n", "<br>")
+                   if l.get("text") else ""))
+        celdas += ["<td></td>"] * (cols - len(celdas))
+        filas.append(
+            "<tr><td width='20%%'><b>%s</b><br><span style='color:%s'>%s %%</span>%s</td>%s</tr>"
+            % (html.escape(c.get("name") or ""), dim,
+               format_grade(round(100 * (c.get("weight") or 0) / total, 1)),
+               "<br><span style='color:%s'>%s</span>"
+               % (dim, html.escape(c.get("description") or "").replace("\n", "<br>"))
+               if c.get("description") else "", "".join(celdas)))
+    if not filas:
+        return "<p style='color:%s'>No criteria yet.</p>" % dim
+    return ("<table width='100%%' cellspacing='0' cellpadding='5' border='1' "
+            "style='border-collapse:collapse; border-color:%s'>%s</table>" % (borde, "".join(filas)))
+
+
+# --- lo que entra: el texto de un documento, sin dependencias ------------------
+# Los .docx y .xlsx son un zip con XML dentro. Se leen con expresiones regulares:
+# el modulo xml no va en la app empaquetada (DriloBoard.spec lo deja fuera).
+_DOCX_TOKEN = re.compile(r"<(/?)w:(tbl|tr|tc|tab|p|t|br|cr)\b[^>]*?(/?)>|([^<]+)")
+
+
+def docx_text(ruta: str) -> str:
+    """Parrafos y tablas de un Word; cada fila de tabla, con ' | ' entre celdas."""
+    with zipfile.ZipFile(ruta) as z:
+        xml = z.read("word/document.xml").decode("utf-8", "replace")
+    lineas: list[str] = []
+    filas: list[list[str]] = []          # las filas abiertas (una tabla dentro de otra)
+    celdas: list[list[str]] = []         # los parrafos de cada celda abierta
+    parrafo: list[str] | None = None
+    en_texto = False
+
+    def cierra_parrafo():
+        nonlocal parrafo
+        if parrafo is None:
+            return
+        texto = " ".join(html.unescape("".join(parrafo)).split())
+        parrafo = None
+        if not texto:
+            return
+        if celdas:
+            celdas[-1].append(texto)
+        else:
+            lineas.append(texto)
+
+    for m in _DOCX_TOKEN.finditer(xml):
+        cierre, etiqueta, vacia, suelto = m.groups()
+        if suelto is not None:
+            if en_texto and parrafo is not None:
+                parrafo.append(suelto)
+        elif etiqueta == "t":
+            en_texto = not cierre and not vacia
+        elif etiqueta in ("br", "tab", "cr"):
+            if parrafo is not None:
+                parrafo.append(" ")
+        elif etiqueta == "p":
+            cierra_parrafo()
+            if not cierre and not vacia:
+                parrafo = []
+        elif etiqueta == "tr" and not vacia:
+            if not cierre:
+                filas.append([])
+            elif filas:
+                lineas.append(" | ".join(filas.pop()))
+        elif etiqueta == "tc" and not vacia:
+            if not cierre:
+                celdas.append([])
+            elif celdas:
+                cierra_parrafo()
+                texto = " / ".join(celdas.pop())
+                if filas:
+                    filas[-1].append(texto)
+        elif etiqueta == "tbl" and cierre and not filas:
+            lineas.append("")
+    cierra_parrafo()
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lineas)).strip()
+
+
+def xlsx_text(ruta: str) -> str:
+    """Las hojas de un Excel, fila a fila, con ' | ' entre celdas."""
+    def textos(trozo: str) -> str:
+        return html.unescape("".join(re.findall(r"<(?:\w+:)?t\b[^>]*>(.*?)</(?:\w+:)?t>",
+                                                trozo, re.S)))
+
+    def columna(ref: str) -> int:
+        n = 0
+        for ch in ref:
+            if not ch.isalpha():
+                break
+            n = n * 26 + ord(ch.upper()) - 64
+        return max(0, n - 1)
+
+    lineas = []
+    with zipfile.ZipFile(ruta) as z:
+        nombres = z.namelist()
+        cadenas = []
+        if "xl/sharedStrings.xml" in nombres:
+            compartidas = z.read("xl/sharedStrings.xml").decode("utf-8", "replace")
+            cadenas = [textos(si) for si in re.findall(
+                r"<(?:\w+:)?si\b[^>]*>(.*?)</(?:\w+:)?si>", compartidas, re.S)]
+        hojas = sorted((n for n in nombres if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n)),
+                       key=lambda n: int(re.search(r"\d+", n.rsplit("/", 1)[1]).group(0)))
+        for hoja in hojas:
+            xml = z.read(hoja).decode("utf-8", "replace")
+            for fila in re.findall(r"<(?:\w+:)?row\b[^>]*>(.*?)</(?:\w+:)?row>", xml, re.S):
+                celdas: dict[int, str] = {}
+                for n, c in enumerate(re.finditer(
+                        r"<(?:\w+:)?c\b([^>]*?)(?:/>|>(.*?)</(?:\w+:)?c>)", fila, re.S)):
+                    attrs, dentro = c.group(1), c.group(2) or ""
+                    tipo = re.search(r'\bt="([^"]*)"', attrs)
+                    ref = re.search(r'\br="([^"]*)"', attrs)
+                    v = re.search(r"<(?:\w+:)?v\b[^>]*>(.*?)</(?:\w+:)?v>", dentro, re.S)
+                    if tipo and tipo.group(1) == "inlineStr":
+                        texto = textos(dentro)
+                    elif v is None:
+                        texto = ""
+                    elif tipo and tipo.group(1) == "s":
+                        try:
+                            texto = cadenas[int(v.group(1))]
+                        except (ValueError, IndexError):
+                            texto = ""
+                    else:
+                        texto = html.unescape(v.group(1))
+                    celdas[columna(ref.group(1)) if ref else n] = " ".join(texto.split())
+                if any(celdas.values()):
+                    lineas.append(" | ".join(celdas.get(i, "") for i in range(max(celdas) + 1)))
+            lineas.append("")
+    return "\n".join(lineas).strip()
+
+
+def rubric_file_text(ruta: str) -> str:
+    """El texto de un documento que DriloBoard sabe abrir sin ayuda."""
+    ext = os.path.splitext(ruta)[1].lower()
+    if ext == ".docx":
+        return docx_text(ruta)
+    if ext == ".xlsx":
+        return xlsx_text(ruta)
+    crudo = Path(ruta).read_bytes()
+    for cod in ("utf-8-sig", "utf-16", "cp1252"):
+        try:
+            texto = crudo.decode(cod)
+            break
+        except UnicodeError:
+            continue
+    else:
+        texto = crudo.decode("latin-1", "replace")
+    if ext in (".html", ".htm"):                # las celdas, separadas; lo demas, fuera
+        texto = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", texto)
+        texto = re.sub(r"(?i)</t[dh]>", " | ", texto)
+        texto = re.sub(r"(?i)<(br|/p|/tr|/div|/li|/h\d)\b[^>]*>", "\n", texto)
+        texto = html.unescape(re.sub(r"<[^>]+>", " ", texto))
+        texto = "\n".join(" ".join(l.split()) for l in texto.splitlines())
+        texto = re.sub(r"\n{3,}", "\n\n", texto)
+    return texto.strip()
+
+
+def rubric_prompt(texto: str | None = None, archivo: str | None = None) -> str:
+    if archivo:
+        return RUBRIC_PROMPT % ("the file \"%s\" in the current folder (read it with the "
+                                "Read tool, every page of it)" % archivo)
+    return "%s\n\n<document>\n%s\n</document>" % (RUBRIC_PROMPT % "the document below",
+                                                  (texto or "").strip())
+
+
+def rubric_from_reply(salida: str) -> tuple[dict | None, str]:
+    """(rubrica, '') o (None, por que no): lo que contesto Claude al importar."""
+    t = (salida or "").strip()
+    i, j = t.find("{"), t.rfind("}")
+    if i < 0 or j <= i:
+        return None, "Claude did not return a rubric."
+    try:
+        crudo = json.loads(t[i:j + 1])
+    except ValueError:
+        return None, "Claude's answer could not be read as a rubric. Try again."
+    if not isinstance(crudo, dict):
+        return None, "Claude did not return a rubric."
+    if crudo.get("error") and not crudo.get("criteria"):
+        return None, "Claude found no rubric in it: %s" % str(crudo["error"])[:400]
+    crudo.pop("id", None)
+    r = clean_rubric(crudo)
+    if r is None:
+        return None, "Claude found no criteria in that document."
+    return r, ""
+
+
+def read_rubric_json(crudo) -> list[dict]:
+    """Las rubricas de un .json exportado: una suelta, una lista o {"rubrics": [...]}."""
+    if isinstance(crudo, dict) and isinstance(crudo.get("rubrics"), list):
+        crudo = crudo["rubrics"]
+    elif isinstance(crudo, dict):
+        crudo = [crudo]
+    return [r for r in (clean_rubric(x) for x in crudo if isinstance(x, dict))
+            if r is not None] if isinstance(crudo, list) else []
+
+
+def clean_folder_rubrics(crudo) -> dict[str, dict]:
+    out = {}
+    for f, a in (crudo.items() if isinstance(crudo, dict) else []):
+        if isinstance(f, str) and f and isinstance(a, dict) and isinstance(a.get("rubric"), str) \
+                and a["rubric"]:
+            out[f] = {"rubric": a["rubric"],
+                      "scope": a.get("scope") if a.get("scope") in ("file", "student") else "file"}
+    return out
+
+
+def clean_rubric_marks(crudo) -> dict[str, dict]:
+    out = {}
+    for p, m in (crudo.items() if isinstance(crudo, dict) else []):
+        if not (isinstance(p, str) and p and isinstance(m, dict)
+                and isinstance(m.get("rubric"), str) and isinstance(m.get("levels"), dict)):
+            continue
+        niveles = {c: l for c, l in m["levels"].items()
+                   if isinstance(c, str) and isinstance(l, str)}
+        if niveles:
+            out[p] = {"rubric": m["rubric"], "levels": niveles}
+    return out
+
+
+def clean_folder_grades(crudo) -> dict[str, float]:
+    return {f: round(float(g), 2) for f, g in (crudo.items() if isinstance(crudo, dict) else [])
+            if isinstance(f, str) and f and isinstance(g, (int, float))
+            and not isinstance(g, bool) and 0 <= g <= GRADE_MAX}
+
+
+class RubricStore(QObject):
+    """Las rubricas guardadas, en su propio archivo."""
+    changed = Signal()
+
+    def __init__(self, path: Path | None = None):
+        super().__init__()
+        self.path = Path(path) if path else RUBRIC_FILE
+        self.rubrics: list[dict] = []
+        self.load()
+
+    def load(self):
+        try:
+            crudo = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else None
+        except (OSError, ValueError):
+            crudo = None
+        vistas, self.rubrics = set(), []
+        for r in read_rubric_json(crudo) if crudo is not None else []:
+            if r["id"] not in vistas:
+                vistas.add(r["id"])
+                self.rubrics.append(r)
+
+    def save(self):
+        try:
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"rubrics": self.rubrics}, indent=1, ensure_ascii=False),
+                           encoding="utf-8")
+            tmp.replace(self.path)
+        except OSError:
+            pass
+
+    def _done(self):
+        self.save()
+        self.changed.emit()
+
+    def get(self, rid) -> dict | None:
+        return next((r for r in self.rubrics if r["id"] == rid), None)
+
+    def by_name(self, nombre: str) -> dict | None:
+        n = (nombre or "").strip().lower()
+        return next((r for r in self.rubrics if r["name"].lower() == n), None)
+
+    def unique_name(self, nombre: str, salvo: str | None = None) -> str:
+        usados = {r["name"].lower() for r in self.rubrics if r["id"] != salvo}
+        nombre = nombre.strip() or "Rubric"
+        if nombre.lower() not in usados:
+            return nombre
+        n = 2
+        while ("%s (%d)" % (nombre, n)).lower() in usados:
+            n += 1
+        return "%s (%d)" % (nombre, n)
+
+    def put(self, rubrica: dict) -> dict:
+        """La anade, o sustituye a la que tenga su mismo id."""
+        r = clean_rubric(rubrica)
+        if r is None:
+            raise ValueError("not a rubric")
+        r["name"] = self.unique_name(r["name"], r["id"])
+        for i, vieja in enumerate(self.rubrics):
+            if vieja["id"] == r["id"]:
+                self.rubrics[i] = r
+                break
+        else:
+            self.rubrics.append(r)
+        self._done()
+        return r
+
+    def remove(self, rid: str):
+        antes = len(self.rubrics)
+        self.rubrics = [r for r in self.rubrics if r["id"] != rid]
+        if len(self.rubrics) != antes:
+            self._done()
+
+
+class RubricEditor(QDialog):
+    """Una rubrica a mano: criterios a la izquierda, los niveles del elegido a la
+    derecha y debajo la tabla entera, para repasarla (tambien lo que trajo Claude)."""
+
+    def __init__(self, rubrica: dict | None = None, parent=None, aviso: str = ""):
+        super().__init__(parent)
+        self.setWindowTitle("Rubric — %s" % APP_NAME)
+        self.resize(980, 760)
+        self.data = copy.deepcopy(rubrica) if rubrica else \
+            {"id": new_rubric_id(), "name": "", "criteria": []}
+        self.crits: list[dict] = self.data["criteria"]
+        self._loading = False
+        lay = QVBoxLayout(self)
+        if aviso:
+            et = QLabel(aviso)
+            et.setWordWrap(True)
+            themed(et, css="color:%(accent)s;")
+            lay.addWidget(et)
+        fila = QHBoxLayout()
+        fila.addWidget(QLabel("Name"))
+        self.txt_name = QLineEdit(self.data.get("name", ""))
+        self.txt_name.setPlaceholderText("Name of the rubric (the assignment, for instance)")
+        fila.addWidget(self.txt_name, 1)
+        lay.addLayout(fila)
+
+        partes = QSplitter(Qt.Orientation.Vertical)
+        arriba = QSplitter(Qt.Orientation.Horizontal)
+        # --- criterios
+        izq = QWidget()
+        li = QVBoxLayout(izq)
+        li.setContentsMargins(0, 0, 0, 0)
+        li.addWidget(QLabel("<b>Criteria</b> (the weight is relative: 25, 25, 50…)"))
+        self.tbl_crit = QTableWidget(0, 2)
+        self.tbl_crit.setHorizontalHeaderLabels(["Criterion", "Weight"])
+        self.tbl_crit.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.tbl_crit.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tbl_crit.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tbl_crit.verticalHeader().hide()
+        self.tbl_crit.itemChanged.connect(self._crit_edited)
+        self.tbl_crit.currentCellChanged.connect(lambda *_: self._load_levels())
+        li.addWidget(self.tbl_crit, 1)
+        li.addLayout(self._buttons(self.add_criterion, self.remove_criterion,
+                                   lambda: self.move_criterion(-1),
+                                   lambda: self.move_criterion(1)))
+        arriba.addWidget(izq)
+        # --- niveles del criterio elegido
+        der = QWidget()
+        ld = QVBoxLayout(der)
+        ld.setContentsMargins(0, 0, 0, 0)
+        self.lbl_levels = QLabel("<b>Levels</b>")
+        ld.addWidget(self.lbl_levels)
+        self.txt_desc = QLineEdit()
+        self.txt_desc.setPlaceholderText("What this criterion looks at (optional)")
+        self.txt_desc.textEdited.connect(self._desc_edited)
+        ld.addWidget(self.txt_desc)
+        self.tbl_lev = QTableWidget(0, 3)
+        self.tbl_lev.setHorizontalHeaderLabels(["Level", "Points", "Descriptor"])
+        self.tbl_lev.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.tbl_lev.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tbl_lev.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tbl_lev.verticalHeader().hide()
+        self.tbl_lev.setWordWrap(True)
+        self.tbl_lev.itemChanged.connect(self._level_edited)
+        ld.addWidget(self.tbl_lev, 1)
+        botones = self._buttons(self.add_level, self.remove_level,
+                                lambda: self.move_level(-1), lambda: self.move_level(1))
+        self.b_copy_levels = QPushButton("Same levels in every criterion")
+        self.b_copy_levels.setToolTip("Give every criterion the level names and points of this "
+                                      "one. Their own descriptors are kept.")
+        self.b_copy_levels.clicked.connect(self.copy_levels)
+        botones.addWidget(self.b_copy_levels)
+        ld.addLayout(botones)
+        arriba.addWidget(der)
+        arriba.setSizes([340, 620])
+        partes.addWidget(arriba)
+        self.preview = QTextBrowser()
+        self.preview.setOpenLinks(False)
+        partes.addWidget(self.preview)
+        partes.setSizes([400, 300])
+        lay.addWidget(partes, 1)
+
+        self.lbl_total = QLabel()
+        themed(self.lbl_total, css="color:%(dim)s;")
+        cajas = QDialogButtonBox(QDialogButtonBox.StandardButton.Save
+                                 | QDialogButtonBox.StandardButton.Cancel)
+        cajas.accepted.connect(self.accept)
+        cajas.rejected.connect(self.reject)
+        pie = QHBoxLayout()
+        pie.addWidget(self.lbl_total, 1)
+        pie.addWidget(cajas)
+        lay.addLayout(pie)
+        self._fill_criteria(0)
+
+    @staticmethod
+    def _buttons(mas, menos, sube, baja) -> QHBoxLayout:
+        fila = QHBoxLayout()
+        for texto, ayuda, fn in (("+ Add", "Add one below", mas), ("Remove", "Remove the selected one", menos),
+                                 ("↑", "Move up", sube), ("↓", "Move down", baja)):
+            b = QPushButton(texto)
+            b.setToolTip(ayuda)
+            b.setAutoDefault(False)
+            b.clicked.connect(fn)
+            if len(texto) == 1:
+                b.setFixedWidth(34)
+            fila.addWidget(b)
+        fila.addStretch(1)
+        return fila
+
+    # --- criterios ---------------------------------------------------------
+    def _crit(self) -> dict | None:
+        r = self.tbl_crit.currentRow()
+        return self.crits[r] if 0 <= r < len(self.crits) else None
+
+    def _fill_criteria(self, fila: int | None = None):
+        self._loading = True
+        t = self.tbl_crit
+        t.setRowCount(len(self.crits))
+        for i, c in enumerate(self.crits):
+            t.setItem(i, 0, QTableWidgetItem(c.get("name", "")))
+            t.setItem(i, 1, QTableWidgetItem(format_grade(c.get("weight") or 0)))
+        self._loading = False
+        if self.crits:
+            t.setCurrentCell(max(0, min(len(self.crits) - 1, fila if fila is not None else 0)), 0)
+        self._load_levels()
+
+    def _crit_edited(self, item):
+        if self._loading:
+            return
+        c = self.crits[item.row()]
+        if item.column() == 0:
+            c["name"] = _rubric_text(item.text())
+            self._load_levels()
+        else:
+            v = _rubric_number(item.text())
+            if v is not None and v > 0:
+                c["weight"] = round(v, 4)
+            self._loading = True
+            item.setText(format_grade(c.get("weight") or 0))
+            self._loading = False
+        self._preview()
+
+    def _desc_edited(self, texto: str):
+        c = self._crit()
+        if c is not None:
+            c["description"] = texto.strip()
+            self._preview()
+
+    def add_criterion(self):
+        ids = {c.get("id") for c in self.crits}
+        base = self._crit() or (self.crits[-1] if self.crits else None)
+        nuevo = {"id": _rubric_new_id("c", ids), "name": "Criterion %d" % (len(self.crits) + 1),
+                 "description": "", "weight": base["weight"] if base else 1.0,
+                 # con los niveles del de al lado: casi siempre son los mismos
+                 "levels": [dict(l, text="") for l in base["levels"]] if base else []}
+        pos = self.tbl_crit.currentRow() + 1 if self.crits else 0
+        self.crits.insert(pos, nuevo)
+        self._fill_criteria(pos)
+        self.tbl_crit.editItem(self.tbl_crit.item(pos, 0))
+
+    def remove_criterion(self):
+        r = self.tbl_crit.currentRow()
+        if 0 <= r < len(self.crits):
+            del self.crits[r]
+            self._fill_criteria(r)
+
+    def move_criterion(self, d: int):
+        r = self.tbl_crit.currentRow()
+        if 0 <= r < len(self.crits) and 0 <= r + d < len(self.crits):
+            self.crits[r], self.crits[r + d] = self.crits[r + d], self.crits[r]
+            self._fill_criteria(r + d)
+
+    # --- niveles -----------------------------------------------------------
+    def _load_levels(self, fila: int | None = None):
+        c = self._crit()
+        self._loading = True
+        self.lbl_levels.setText("<b>Levels of “%s”</b>" % html.escape(c.get("name", ""))
+                                if c else "<b>Levels</b> — add a criterion first")
+        self.txt_desc.setEnabled(c is not None)
+        self.txt_desc.setText(c.get("description", "") if c else "")
+        niveles = c["levels"] if c else []
+        t = self.tbl_lev
+        t.setEnabled(c is not None)
+        t.setRowCount(len(niveles))
+        for i, l in enumerate(niveles):
+            t.setItem(i, 0, QTableWidgetItem(l.get("name", "")))
+            t.setItem(i, 1, QTableWidgetItem(format_grade(l.get("points") or 0)))
+            t.setItem(i, 2, QTableWidgetItem(l.get("text", "")))
+        t.resizeRowsToContents()
+        self._loading = False
+        if niveles and fila is not None:
+            t.setCurrentCell(max(0, min(len(niveles) - 1, fila)), 0)
+        self._preview()
+
+    def _level_edited(self, item):
+        c = self._crit()
+        if self._loading or c is None or not 0 <= item.row() < len(c["levels"]):
+            return
+        l = c["levels"][item.row()]
+        if item.column() == 0:
+            l["name"] = _rubric_text(item.text())
+        elif item.column() == 1:
+            v = _rubric_number(item.text())
+            if v is not None and v >= 0:
+                l["points"] = round(v, 4)
+            self._loading = True
+            item.setText(format_grade(l.get("points") or 0))
+            self._loading = False
+        else:
+            l["text"] = _rubric_text(item.text(), True)
+            self.tbl_lev.resizeRowToContents(item.row())
+        self._preview()
+
+    def add_level(self):
+        c = self._crit()
+        if c is None:
+            return
+        ids = {l.get("id") for l in c["levels"]}
+        pos = self.tbl_lev.currentRow() + 1 if c["levels"] and self.tbl_lev.currentRow() >= 0 \
+            else len(c["levels"])
+        c["levels"].insert(pos, {"id": _rubric_new_id("l", ids), "name": "Level %d" % (len(ids) + 1),
+                                 "points": 0.0, "text": ""})
+        self._load_levels(pos)
+        self.tbl_lev.editItem(self.tbl_lev.item(pos, 0))
+
+    def remove_level(self):
+        c, r = self._crit(), self.tbl_lev.currentRow()
+        if c is not None and 0 <= r < len(c["levels"]):
+            del c["levels"][r]
+            self._load_levels(r)
+
+    def move_level(self, d: int):
+        c, r = self._crit(), self.tbl_lev.currentRow()
+        if c is not None and 0 <= r < len(c["levels"]) and 0 <= r + d < len(c["levels"]):
+            c["levels"][r], c["levels"][r + d] = c["levels"][r + d], c["levels"][r]
+            self._load_levels(r + d)
+
+    def copy_levels(self):
+        """Los nombres y puntos de este criterio, a todos; cada uno guarda sus descriptores."""
+        origen = self._crit()
+        if origen is None:
+            return
+        for c in self.crits:
+            if c is origen:
+                continue
+            viejos = c["levels"]
+            ids = {l.get("id") for l in viejos}
+            nuevos = []
+            for i, l in enumerate(origen["levels"]):
+                if i < len(viejos):
+                    nuevos.append(dict(viejos[i], name=l["name"], points=l["points"]))
+                else:
+                    lid = _rubric_new_id("l", ids)
+                    ids.add(lid)
+                    nuevos.append({"id": lid, "name": l["name"], "points": l["points"], "text": ""})
+            c["levels"] = nuevos
+        self._preview()
+
+    # --- el resultado ------------------------------------------------------
+    def _preview(self):
+        self.preview.setHtml(rubric_html(self.data))
+        r = clean_rubric(self.data)
+        flojos = [c["name"] for c in (r["criteria"] if r else []) if rubric_max(c) <= 0] if r else []
+        texto = "%d criteria" % len(self.crits) if len(self.crits) != 1 else "1 criterion"
+        if flojos:
+            texto += "  ·  cannot be scored yet (no level with points): %s" % ", ".join(flojos[:4])
+        self.lbl_total.setText(texto)
+
+    def rubric(self) -> dict | None:
+        """Lo que se guardaria; None si aun no hay nada que puntuar."""
+        r = clean_rubric(dict(self.data, name=self.txt_name.text()))
+        return r if r and any(rubric_max(c) > 0 for c in r["criteria"]) else None
+
+    def accept(self):
+        # lo que se estuviera escribiendo en una celda, dentro antes de mirar
+        for t in (self.tbl_crit, self.tbl_lev):
+            t.setCurrentItem(None)
+        if self.rubric() is None:
+            QMessageBox.information(
+                self, APP_NAME, "Add at least one criterion with its levels and their points.")
+            return
+        super().accept()
+
+
+class RubricManager(QDialog):
+    """Las rubricas guardadas: crear, importar (Claude lee el documento), editar,
+    duplicar, exportar y borrar."""
+    FILTER = ("Rubrics (*.pdf *.docx *.xlsx *.csv *.tsv *.txt *.md *.html *.htm *.png *.jpg "
+              "*.jpeg *.webp *.json);;All files (*)")
+
+    def __init__(self, host, parent=None):
+        super().__init__(parent or host)
+        self.host = host
+        self.store: RubricStore = host.rubric_store
+        self.setWindowTitle("Rubrics — %s" % APP_NAME)
+        self.resize(640, 480)
+        self._tmp: str | None = None            # la copia del documento que lee Claude
+        self._name = ""
+        self._importing = False
+        self.review = self._review              # las pruebas lo cambian
+        self.claude = ClaudeRewriter(self)
+        self.claude.rewritten.connect(self._imported)
+        self.claude.failed.connect(self._import_failed)
+
+        lay = QVBoxLayout(self)
+        cuerpo = QHBoxLayout()
+        self.lista = QListWidget()
+        self.lista.itemDoubleClicked.connect(lambda *_: self.edit())
+        self.lista.currentRowChanged.connect(lambda *_: self._sync())
+        cuerpo.addWidget(self.lista, 1)
+        col = QVBoxLayout()
+        self.b_new = QPushButton("New…")
+        self.b_import = QPushButton("Import from a file…")
+        self.b_import.setToolTip("A PDF, a Word or Excel document, a picture or a screenshot of "
+                                 "the rubric, a text file, or a rubric exported from DriloBoard "
+                                 "(.json). Claude reads the document and you review the result.")
+        self.b_paste = QPushButton("Import pasted text…")
+        self.b_edit = QPushButton("Edit…")
+        self.b_dup = QPushButton("Duplicate")
+        self.b_export = QPushButton("Export…")
+        self.b_delete = QPushButton("Delete")
+        for b, fn in ((self.b_new, self.new), (self.b_import, self.import_file),
+                      (self.b_paste, self.import_text), (self.b_edit, self.edit),
+                      (self.b_dup, self.duplicate), (self.b_export, self.export),
+                      (self.b_delete, self.delete)):
+            b.setAutoDefault(False)
+            b.clicked.connect(fn)
+            col.addWidget(b)
+            if b in (self.b_paste, self.b_dup):
+                col.addSpacing(10)
+        col.addStretch(1)
+        cuerpo.addLayout(col)
+        lay.addLayout(cuerpo, 1)
+        self.lbl_status = QLabel()
+        self.lbl_status.setWordWrap(True)
+        self.b_cancel = QPushButton("Cancel the import")
+        self.b_cancel.setAutoDefault(False)
+        self.b_cancel.clicked.connect(self.cancel_import)
+        fila = QHBoxLayout()
+        fila.addWidget(self.lbl_status, 1)
+        fila.addWidget(self.b_cancel)
+        lay.addLayout(fila)
+        nota = QLabel("Importing sends the rubric document to Anthropic through Claude Code "
+                      "(your Claude subscription), and only when you press the button. Nothing "
+                      "about your students is sent. A .json exported from here is read as it is.")
+        nota.setWordWrap(True)
+        themed(nota, css="color:%(dim)s; font-size:11px;")
+        lay.addWidget(nota)
+        cerrar = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        cerrar.rejected.connect(self.reject)
+        lay.addWidget(cerrar)
+        self.store.changed.connect(self.fill)
+        self.fill()
+        self._busy(False)
+
+    def fill(self, elegir: str | None = None):
+        elegir = elegir or self.current_id()
+        self.lista.clear()
+        for r in self.store.rubrics:
+            it = QListWidgetItem("%s   ·   %d criteria" % (r["name"], len(r["criteria"])))
+            it.setData(Qt.ItemDataRole.UserRole, r["id"])
+            self.lista.addItem(it)
+            if r["id"] == elegir:
+                self.lista.setCurrentItem(it)
+        if self.lista.currentRow() < 0 and self.lista.count():
+            self.lista.setCurrentRow(0)
+        self._sync()
+
+    def current_id(self) -> str | None:
+        it = self.lista.currentItem()
+        return it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+
+    def current(self) -> dict | None:
+        return self.store.get(self.current_id())
+
+    def _sync(self):
+        hay = self.current() is not None
+        ocupado = self._importing
+        for b in (self.b_edit, self.b_dup, self.b_export, self.b_delete):
+            b.setEnabled(hay and not ocupado)
+        for b in (self.b_new, self.b_import, self.b_paste):
+            b.setEnabled(not ocupado)
+
+    def _busy(self, on: bool, texto: str = ""):
+        self._importing = on
+        self.lbl_status.setText(texto)
+        self.b_cancel.setVisible(on)
+        self._sync()
+
+    def _review(self, rubrica: dict, aviso: str = "") -> dict | None:
+        d = RubricEditor(rubrica, self, aviso)
+        return d.rubric() if d.exec() == QDialog.DialogCode.Accepted else None
+
+    # --- a mano -------------------------------------------------------------
+    def new(self):
+        r = self.review({"id": new_rubric_id(), "name": "", "criteria": []})
+        if r:
+            self.fill(self.store.put(r)["id"])
+
+    def edit(self):
+        actual = self.current()
+        if actual is None or self._importing:
+            return
+        r = self.review(actual)
+        if r:
+            self.fill(self.store.put(dict(r, id=actual["id"]))["id"])
+
+    def duplicate(self):
+        actual = self.current()
+        if actual is not None:
+            self.fill(self.store.put(dict(copy.deepcopy(actual), id=new_rubric_id(),
+                                          name=actual["name"] + " (copy)"))["id"])
+
+    def delete(self):
+        actual = self.current()
+        if actual is None:
+            return
+        usos = sum(1 for a in self.host.folder_rubrics.values() if a["rubric"] == actual["id"])
+        if QMessageBox.question(
+                self, APP_NAME, "Delete the rubric “%s”?%s" % (
+                    actual["name"], "\n\nIt is assigned to %d folder%s: they stay without a "
+                    "rubric. The grades already given stay." % (usos, "" if usos == 1 else "s")
+                    if usos else "")) != QMessageBox.StandardButton.Yes:
+            return
+        self.store.remove(actual["id"])
+        self.host.refresh_rubric_panels()
+
+    def export(self):
+        actual = self.current()
+        if actual is None:
+            return
+        ruta, _ = QFileDialog.getSaveFileName(
+            self, "Export the rubric",
+            os.path.join(getattr(self.host, "export_dir", "") or str(Path.home()),
+                         safe_file_name("rubric_%s" % actual["name"]) + ".json"),
+            "Rubric (*.json)")
+        if not ruta:
+            return
+        if not ruta.lower().endswith(".json"):
+            ruta += ".json"
+        try:
+            Path(ruta).write_text(json.dumps({"rubrics": [actual]}, ensure_ascii=False, indent=1),
+                                  encoding="utf-8")
+        except OSError as e:
+            QMessageBox.warning(self, APP_NAME, "Could not save:\n%s" % e)
+
+    # --- importar -----------------------------------------------------------
+    def import_file(self):
+        ruta, _ = QFileDialog.getOpenFileName(
+            self, "Import a rubric", getattr(self.host, "export_dir", "") or str(Path.home()),
+            self.FILTER)
+        if ruta:
+            self.import_path(ruta)
+
+    def import_text(self):
+        texto, ok = QInputDialog.getMultiLineText(
+            self, "Import pasted text", "Paste the rubric here (copied from the virtual "
+            "campus, a document, an e-mail…). Claude puts it in order.")
+        if ok and texto.strip():
+            self.start_import(rubric_prompt(texto=texto), "Rubric")
+
+    def import_path(self, ruta: str, reemplazar: bool | None = None) -> bool:
+        """Empieza a importar ese archivo. Un .json de DriloBoard entra tal cual;
+        lo demas lo lee Claude y llega mas tarde (se revisa antes de guardar)."""
+        ext = os.path.splitext(ruta)[1].lower()
+        nombre = Path(ruta).stem
+        if ext == ".json":
+            return self._import_json(ruta, reemplazar)
+        if ext in RUBRIC_READ_EXTS:
+            return self.start_import(rubric_prompt(archivo="rubric" + ext), nombre, ruta)
+        if ext not in RUBRIC_TEXT_EXTS:
+            QMessageBox.information(
+                self, APP_NAME, "DriloBoard cannot open this kind of file.\n\nSave or print "
+                "the document as PDF and import the PDF, or copy the rubric and use "
+                "“Import pasted text…”.")
+            return False
+        try:
+            texto = rubric_file_text(ruta)
+        except (OSError, KeyError, ValueError, zipfile.BadZipFile, SyntaxError) as e:
+            QMessageBox.warning(self, APP_NAME, "Could not read that file:\n%s" % e)
+            return False
+        if not texto.strip():
+            QMessageBox.information(
+                self, APP_NAME, "There is no text in that file. If the rubric is a picture "
+                "inside the document, save it as PDF and import the PDF.")
+            return False
+        return self.start_import(rubric_prompt(texto=texto), nombre)
+
+    def _import_json(self, ruta: str, reemplazar: bool | None) -> bool:
+        try:
+            rubricas = read_rubric_json(json.loads(Path(ruta).read_text(encoding="utf-8")))
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, APP_NAME, "Could not read that file:\n%s" % e)
+            return False
+        if not rubricas:
+            QMessageBox.warning(self, APP_NAME, "There is no rubric in that file.")
+            return False
+        ultima = None
+        for r in rubricas:
+            if self.store.get(r["id"]) is not None:
+                pisar = reemplazar
+                if pisar is None:
+                    caja = QMessageBox(self)
+                    caja.setWindowTitle(APP_NAME)
+                    caja.setText("You already have this rubric (“%s”)."
+                                 % self.store.get(r["id"])["name"])
+                    b_rep = caja.addButton("Replace it", QMessageBox.ButtonRole.DestructiveRole)
+                    b_new = caja.addButton("Keep both", QMessageBox.ButtonRole.AcceptRole)
+                    caja.addButton(QMessageBox.StandardButton.Cancel)
+                    caja.exec()
+                    if caja.clickedButton() not in (b_rep, b_new):
+                        continue
+                    pisar = caja.clickedButton() is b_rep
+                if not pisar:
+                    r = dict(r, id=new_rubric_id())
+            ultima = self.store.put(r)
+        if ultima is None:
+            return False
+        self.fill(ultima["id"])
+        self.host.refresh_rubric_panels()
+        self.lbl_status.setText("✓ %d rubric%s imported." % (len(rubricas),
+                                                              "" if len(rubricas) == 1 else "s"))
+        return True
+
+    def start_import(self, prompt: str, nombre: str, archivo: str | None = None) -> bool:
+        if self.claude.busy():
+            return False
+        cwd, tools = None, ""
+        if archivo:
+            # una copia en una carpeta vacia: Claude solo puede leer eso
+            try:
+                self._tmp = tempfile.mkdtemp(prefix="driloboard-rubric-")
+                shutil.copy2(archivo, os.path.join(
+                    self._tmp, "rubric" + os.path.splitext(archivo)[1].lower()))
+            except OSError as e:
+                self._clean_tmp()
+                QMessageBox.warning(self, APP_NAME, "Could not read that file:\n%s" % e)
+                return False
+            cwd, tools = self._tmp, "Read"
+        self._name = nombre
+        self._busy(True, "Claude is reading the rubric… it can take a minute or two.")
+        self.claude.rewrite(prompt, rewrite_model(load_rewrite_settings()),
+                            system=RUBRIC_SYSTEM, tools=tools, cwd=cwd,
+                            timeout=RUBRIC_TIMEOUT_MS, what="read the rubric", raw=True)
+        return True
+
+    def _clean_tmp(self):
+        if self._tmp:
+            shutil.rmtree(self._tmp, ignore_errors=True)
+        self._tmp = None
+
+    def cancel_import(self):
+        self.claude.cancel()
+        self._clean_tmp()
+        self._busy(False, "Import cancelled.")
+
+    def _import_failed(self, motivo: str):
+        self._clean_tmp()
+        self._busy(False, "")
+        QMessageBox.warning(self, APP_NAME, motivo)
+
+    def _imported(self, salida: str):
+        self._clean_tmp()
+        rubrica, error = rubric_from_reply(salida)
+        if rubrica is None:
+            self._busy(False, "")
+            QMessageBox.warning(self, APP_NAME, error)
+            return
+        if rubrica["name"] == "Rubric" and self._name:
+            rubrica["name"] = self._name
+        rubrica["name"] = self.store.unique_name(rubrica["name"])
+        self._busy(False, "Check it against the original, then save it.")
+        r = self.review(rubrica, "Claude read this from your document. Check the criteria, the "
+                                 "weights and the points of each level against the original "
+                                 "before saving: you can correct anything here.")
+        if r:
+            guardada = self.store.put(dict(r, id=rubrica["id"]))
+            self.fill(guardada["id"])
+            self.host.refresh_rubric_panels()
+            self.lbl_status.setText("✓ “%s” saved, with %d criteria."
+                                    % (guardada["name"], len(guardada["criteria"])))
+        else:
+            self.lbl_status.setText("")
+
+    def done(self, r):
+        self.claude.cancel()
+        self._clean_tmp()
+        super().done(r)
+
+
+class RubricCell(QFrame):
+    """Un nivel de un criterio: se elige con un clic (otro lo quita)."""
+    clicked = Signal()
+    CSS = ("#rubricCell{border:1px solid %(border)s; border-radius:6px; background:%(raised)s;}"
+           "#rubricCell:hover{border-color:%(accent)s;}")
+    CSS_ON = ("#rubricCell{border:2px solid %(accent)s; border-radius:6px; "
+              "background:%(accent_soft)s;}")
+
+    def __init__(self, nivel: dict, numero: int, parent=None):
+        super().__init__(parent)
+        self.setObjectName("rubricCell")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.on = None
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(7, 5, 7, 6)
+        lay.setSpacing(2)
+        cab = QHBoxLayout()
+        cab.setSpacing(6)
+        titulo = QLabel(nivel["name"] or format_grade(nivel["points"]))
+        f = QFont(titulo.font())
+        f.setBold(True)
+        titulo.setFont(f)
+        titulo.setWordWrap(True)
+        puntos = QLabel(format_grade(nivel["points"]))
+        themed(puntos, css="color:%(dim)s;")
+        cab.addWidget(titulo, 1)
+        cab.addWidget(puntos, 0, Qt.AlignmentFlag.AlignTop)
+        lay.addLayout(cab)
+        if nivel["text"]:
+            texto = QLabel(nivel["text"])
+            texto.setWordWrap(True)
+            themed(texto, css="font-size:11px;")
+            lay.addWidget(texto)
+        lay.addStretch(1)
+        if numero <= 9:
+            self.setToolTip("Click to choose this level (or press %d with its criterion "
+                            "highlighted). Click it again to take it away." % numero)
+        self.set_checked(False)
+
+    def set_checked(self, on: bool):
+        if on != self.on:
+            self.on = on
+            themed(self, css=self.CSS_ON if on else self.CSS)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self.rect().contains(e.position().toPoint()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(e)
+
+
+class RubricPanel(QWidget):
+    """Puntuar con la rubrica de la carpeta: un clic por criterio y la nota sale sola.
+
+    Sigue al archivo de get_path() (el de la rejilla, o el del visor grande) y,
+    sin archivo, a la carpeta elegida. Todo pasa por la ventana principal, que
+    lleva el deshacer."""
+    ROW = "#rubricRow{border-left:3px solid %s;}"
+
+    def __init__(self, host, get_path, parent=None):
+        super().__init__(parent)
+        self.host = host
+        self.get_path = get_path
+        self.ctx: dict = {}
+        self.cells: dict[tuple, RubricCell] = {}
+        self.rows: dict[str, QFrame] = {}
+        self.current: str | None = None         # el criterio resaltado (teclado)
+        self._built = None
+        self._names = None
+        self._loading = False
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMinimumWidth(360)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 8, 8, 8)
+        self.lbl_target = QLabel()
+        f = QFont(self.lbl_target.font())
+        f.setBold(True)
+        self.lbl_target.setFont(f)
+        self.lbl_target.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lay.addWidget(self.lbl_target)
+        fila = FlowLayout()
+        self.cmb_rubric = QComboBox()
+        self.cmb_rubric.setMinimumWidth(170)
+        self.cmb_rubric.setToolTip("The rubric of this folder. It covers everything inside it.")
+        self.cmb_rubric.activated.connect(self._assign)
+        self.cmb_scope = QComboBox()
+        for clave, texto in RUBRIC_SCOPES:
+            self.cmb_scope.addItem(texto, clave)
+        self.cmb_scope.setToolTip("Each file: every file gets its own grade from the rubric.\n"
+                                  "Whole submission: one grade for the student (the folder), "
+                                  "whatever the number of files.")
+        self.cmb_scope.activated.connect(self._assign)
+        self.lbl_folder = QLabel()
+        themed(self.lbl_folder, css="color:%(dim)s;")
+        self.b_manage = QPushButton("Rubrics…")
+        self.b_manage.setToolTip("Create, import (PDF, Word, Excel, pictures, text), edit and "
+                                 "delete rubrics")
+        self.b_manage.clicked.connect(lambda: host.show_rubrics(self.window()))
+        for w in (QLabel("Rubric"), self.cmb_rubric, QLabel("scores"), self.cmb_scope,
+                  self.lbl_folder, self.b_manage):
+            fila.addWidget(w)
+        lay.addLayout(fila)
+
+        self.area = QScrollArea()
+        self.area.setWidgetResizable(True)
+        self.area.setFrameShape(QFrame.Shape.NoFrame)
+        self.area.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        lay.addWidget(self.area, 1)
+        self.lbl_empty = QLabel()
+        self.lbl_empty.setWordWrap(True)
+        self.lbl_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        themed(self.lbl_empty, css="color:%(dim)s; padding:24px;")
+        lay.addWidget(self.lbl_empty, 1)
+
+        pie = FlowLayout()
+        self.lbl_status = QLabel()
+        self.spn = QDoubleSpinBox()
+        self.spn.setRange(-0.5, GRADE_MAX)
+        self.spn.setDecimals(2)
+        self.spn.setSingleStep(0.5)
+        self.spn.setSpecialValueText("—")
+        self.spn.setKeyboardTracking(False)     # al terminar de escribir, no a cada tecla
+        self.spn.setToolTip("The grade the rubric gives. Change it here to adjust it by hand: "
+                            "the levels you chose stay.")
+        self.spn.valueChanged.connect(self._grade_typed)
+        self.b_comment = QPushButton("Add to the comment")
+        self.b_comment.setToolTip("Write the chosen level of each criterion, with its "
+                                  "descriptor, at the end of the comment")
+        self.b_comment.clicked.connect(self._to_comment)
+        self.b_clear = QPushButton("Clear")
+        self.b_clear.setToolTip("Take away the levels chosen and the grade (the comment stays)")
+        self.b_clear.clicked.connect(lambda: host.clear_rubric(self.ctx))
+        for b in (self.b_manage, self.b_comment, self.b_clear):
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        for w in (self.lbl_status, QLabel("Grade"), self.spn,
+                  QLabel("/ %s" % format_grade(GRADE_MAX)), self.b_comment, self.b_clear):
+            pie.addWidget(w)
+        lay.addLayout(pie)
+        host.rubric_panels.append(self)
+        host.rubric_store.changed.connect(self.refresh)
+        self.refresh()
+
+    # --- la rejilla ---------------------------------------------------------
+    def _build(self, rubrica: dict | None):
+        self.cells, self.rows = {}, {}
+        dentro = QWidget()
+        g = QGridLayout(dentro)
+        g.setContentsMargins(0, 0, 4, 0)
+        g.setSpacing(5)
+        cols = max((len(c["levels"]) for c in rubrica["criteria"]), default=0) if rubrica else 0
+        total = sum(c["weight"] for c in rubrica["criteria"]) or 1.0 if rubrica else 1.0
+        for fila, c in enumerate(rubrica["criteria"] if rubrica else []):
+            marco = QFrame()
+            marco.setObjectName("rubricRow")
+            lm = QVBoxLayout(marco)
+            lm.setContentsMargins(7, 2, 4, 2)
+            lm.setSpacing(1)
+            nombre = QLabel(c["name"])
+            f = QFont(nombre.font())
+            f.setBold(True)
+            nombre.setFont(f)
+            nombre.setWordWrap(True)
+            lm.addWidget(nombre)
+            peso = QLabel("%s %%" % format_grade(round(100 * c["weight"] / total, 1)))
+            themed(peso, css="color:%(dim)s; font-size:11px;")
+            lm.addWidget(peso)
+            if c["description"]:
+                desc = QLabel(c["description"])
+                desc.setWordWrap(True)
+                themed(desc, css="color:%(dim)s; font-size:11px;")
+                lm.addWidget(desc)
+            lm.addStretch(1)
+            g.addWidget(marco, fila, 0)
+            self.rows[c["id"]] = marco
+            for col, l in enumerate(c["levels"]):
+                celda = RubricCell(l, col + 1)
+                celda.clicked.connect(lambda cid=c["id"], lid=l["id"]: self._pick(cid, lid))
+                g.addWidget(celda, fila, col + 1)
+                self.cells[(c["id"], l["id"])] = celda
+        g.setColumnStretch(0, 3)
+        for col in range(cols):
+            g.setColumnStretch(col + 1, 4)
+        g.setRowStretch(len(rubrica["criteria"]) if rubrica else 0, 1)
+        self.area.setWidget(dentro)             # el anterior se destruye
+
+    def _mark_current(self):
+        for cid, marco in self.rows.items():
+            marco.setStyleSheet(self.ROW % (theme_color("accent") if cid == self.current
+                                            and self.hasFocus() else "transparent"))
+
+    def _pending(self, tras: str | None = None) -> str | None:
+        """El siguiente criterio sin puntuar (despues de 'tras', dando la vuelta)."""
+        rub = self.ctx.get("rubric")
+        if not rub:
+            return None
+        ids = [c["id"] for c in rub["criteria"] if rubric_max(c) > 0]
+        hechos = self.host.rubric_levels(self.ctx)
+        if tras in ids:
+            i = ids.index(tras)
+            ids = ids[i + 1:] + ids[:i + 1]
+        return next((c for c in ids if c not in hechos), None)
+
+    # --- lo que se ve -------------------------------------------------------
+    def refresh(self):
+        host = self.host
+        self.ctx = ctx = host.rubric_context_here(self.get_path())
+        rub = ctx["rubric"]
+        self._loading = True
+        nombres = [(r["id"], r["name"]) for r in host.rubric_store.rubrics]
+        if nombres != self._names:
+            self._names = nombres
+            self.cmb_rubric.clear()
+            self.cmb_rubric.addItem("— none —", "")
+            for rid, nombre in nombres:
+                self.cmb_rubric.addItem(nombre, rid)
+        self.cmb_rubric.setCurrentIndex(max(0, self.cmb_rubric.findData(rub["id"] if rub else "")))
+        self.cmb_scope.setCurrentIndex(max(0, self.cmb_scope.findData(ctx["scope"])))
+        casa = ctx["home"]
+        self.cmb_rubric.setEnabled(casa is not None and bool(nombres))
+        self.cmb_scope.setEnabled(casa is not None and rub is not None)
+        self.lbl_folder.setText("in “%s”" % os.path.basename(os.path.normpath(casa)) if casa else "")
+        self.lbl_folder.setToolTip(casa or "")
+
+        firma = json.dumps(rub, sort_keys=True) if rub else None
+        if firma != self._built:
+            self._built = firma
+            self._build(rub)
+            self.current = None
+        niveles = host.rubric_levels(ctx)
+        for (cid, lid), celda in self.cells.items():
+            celda.set_checked(niveles.get(cid) == lid)
+        destino = ctx["target"]
+        if casa is None:
+            titulo, vacio = "Rubric", "Choose a file or a folder on the left."
+        elif rub is None:
+            titulo = "No rubric for this folder"
+            vacio = ("Choose a rubric above for “%s”: it will cover every student in it."
+                     % os.path.basename(os.path.normpath(casa)) if nombres else
+                     "You have no rubrics yet. Press “Rubrics…” to create one or to import it "
+                     "from a PDF, a Word or Excel document, a picture or pasted text.")
+        elif ctx["scope"] == "file":
+            titulo = (shown_name(destino) or "Blind marking: name hidden") if destino \
+                else "Choose a file to score it"
+            vacio = ""
+        else:
+            titulo = "%s  ·  whole submission" % (
+                "This student" if _blind else os.path.basename(os.path.normpath(destino))) \
+                if destino else "Choose a student folder, or one of its files"
+            vacio = ""
+        self.lbl_target.setText(titulo)
+        self.lbl_target.setToolTip("" if _blind else destino or "")
+        self.lbl_empty.setText(vacio)
+        self.lbl_empty.setVisible(rub is None)
+        self.area.setVisible(rub is not None)
+        self.area.setEnabled(destino is not None)
+
+        nota = host.rubric_grade(ctx)
+        self.spn.setValue(nota if nota is not None else -0.5)
+        self.spn.setEnabled(destino is not None)
+        self._loading = False
+        st = rubric_score(rub, niveles) if rub else None
+        if st is None or destino is None:
+            self.lbl_status.setText("")
+        elif st["complete"]:
+            self.lbl_status.setText(
+                "Rubric: <b>%s</b>%s" % (format_grade(st["grade"]),
+                                         "  ·  adjusted by hand" if nota != st["grade"] else ""))
+        else:
+            self.lbl_status.setText("%d of %d criteria" % (st["chosen"], st["total"]))
+        self.b_comment.setEnabled(bool(st and st["rows"] and destino))
+        self.b_clear.setEnabled(destino is not None and (bool(niveles) or nota is not None))
+        if self.current not in self.rows:
+            self.current = self._pending()
+        self._mark_current()
+
+    # --- lo que se hace -----------------------------------------------------
+    def _assign(self, *_):
+        if self._loading or self.ctx.get("home") is None:
+            return
+        self.host.assign_rubric(self.ctx["home"], self.cmb_rubric.currentData() or None,
+                                self.cmb_scope.currentData())
+
+    def _pick(self, cid: str, lid: str, alternar: bool = True):
+        if not self.ctx.get("target"):
+            return
+        self.setFocus()
+        self.host.score_rubric(self.ctx, cid, lid, alternar)
+        self.current = self._pending(cid) or cid
+        self._mark_current()
+
+    def _grade_typed(self, v: float):
+        if not self._loading:
+            self.host.set_rubric_grade(self.ctx, round(v, 2) if v >= 0 else None)
+
+    def _to_comment(self):
+        if self.host.rubric_to_comment(self.ctx):
+            self.host.statusBar().showMessage("Rubric added to the comment (Ctrl+Z to undo).", 4000)
+
+    def focusInEvent(self, e):
+        super().focusInEvent(e)
+        self._mark_current()
+
+    def focusOutEvent(self, e):
+        super().focusOutEvent(e)
+        self._mark_current()
+
+    def keyPressEvent(self, e):
+        rub = self.ctx.get("rubric")
+        if rub and self.ctx.get("target"):
+            ids = [c["id"] for c in rub["criteria"] if rubric_max(c) > 0]
+            k = e.key()
+            if ids and k in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+                i = ids.index(self.current) if self.current in ids else -1
+                self.current = ids[(i + (1 if k == Qt.Key.Key_Down else -1)) % len(ids)] \
+                    if i >= 0 else ids[0]
+                self._mark_current()
+                self.area.ensureWidgetVisible(self.rows[self.current])
+                return
+            libres = e.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+            if ids and Qt.Key.Key_1 <= k <= Qt.Key.Key_9 and not libres:
+                cid = self.current if self.current in ids else ids[0]
+                niveles = next(c["levels"] for c in rub["criteria"] if c["id"] == cid)
+                n = k - Qt.Key.Key_1
+                if n < len(niveles):
+                    self._pick(cid, niveles[n]["id"], alternar=False)
+                    if self.current in self.rows:
+                        self.area.ensureWidgetVisible(self.rows[self.current])
+                return
+        super().keyPressEvent(e)
+
+
+class RubricWindow(QWidget):
+    """La rubrica en su propia ventana, para dejarla al lado mientras corriges."""
+
+    def __init__(self, host):
+        super().__init__(None, Qt.WindowType.Window)
+        self.host = host
+        self.setWindowTitle("Rubric — %s" % APP_NAME)
+        self.setWindowIcon(app_icon())
+        self.resize(820, 620)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.panel = RubricPanel(host, host.note_target, self)
+        lay.addWidget(self.panel, 1)
+        fila = QHBoxLayout()
+        fila.setContentsMargins(8, 0, 8, 8)
+        self.chk_top = QCheckBox("Keep on top")
+        self.chk_top.setToolTip("Keep this window above DriloBoard and other windows")
+        self.chk_top.toggled.connect(self.set_on_top)
+        fila.addWidget(self.chk_top)
+        ayuda = QLabel("↑ ↓ choose a criterion  ·  1–9 give it that level")
+        themed(ayuda, css="color:%(dim)s; font-size:11px;")
+        fila.addStretch(1)
+        fila.addWidget(ayuda)
+        lay.addLayout(fila)
+        SK.bind(self, "rubric", self.close)
+
+    def set_on_top(self, si: bool):
+        if bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint) == si:
+            return
+        visible = self.isVisible()
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, si)
+        if visible:
+            self.show()
+        self.host.touch()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.panel.refresh()
 
     def closeEvent(self, e):
         if not getattr(self.host, "_closing", False):
@@ -11462,6 +12968,13 @@ def tool_icon(kind: str, size: int = 20) -> QIcon:
         p.drawPolyline([QPointF(m, m + 3), QPointF(m, M), QPointF(M - 3, M)])
         p.drawLine(QPointF(m + 6, m + 4), QPointF(M - 3, m + 4))
         p.drawLine(QPointF(m + 6, m + 7.5), QPointF(M - 5, m + 7.5))
+    elif kind == "rubric":                      # una tabla con una casilla marcada
+        c = size / 2
+        p.drawRoundedRect(QRectF(m, m, M - m, M - m), 2, 2)
+        p.drawLine(QPointF(m, c), QPointF(M, c))
+        p.drawLine(QPointF(c, m), QPointF(c, M))
+        p.drawPolyline([QPointF(c + 1.8, c + 3.4), QPointF(c + 3.4, c + 5),
+                        QPointF(M - 1.6, c + 1.8)])
     elif kind == "rewrite":                     # un lapiz escribiendo sobre dos renglones
         p.drawLine(QPointF(m, m + 2), QPointF(m + 6, m + 2))
         p.drawLine(QPointF(m, m + 6), QPointF(m + 4, m + 6))
@@ -14520,6 +16033,44 @@ always.</li>
 every result before sending it: a dictated sentence can be ambiguous. If you
 change the comment while Claude is working, its answer is discarded.</p>
 
+<a name="rubric"></a><h3>Grading with a rubric</h3>
+<p>A rubric is a table of <b>criteria</b>, each with its weight and its <b>levels</b>
+(name, points and descriptor). You pick one level per criterion and the grade from 0 to 10
+comes out by itself: each criterion gives its weight times the share of its points.</p>
+<ol>
+<li><b>Bring your rubric in</b>: <i>Library ▸ Rubrics…</i> ▸ <b>Import from a file…</b>
+takes a PDF, a Word or Excel document, a picture or a screenshot, a text or CSV file;
+<b>Import pasted text…</b> takes what you copy from the virtual campus. Claude reads the
+document (through Claude Code and your subscription, as <i>Rewrite formally</i> does) and
+DriloBoard opens the result in the editor: <b>check the criteria, the weights and the
+points against the original</b> and correct what is needed before saving. Only the rubric
+document leaves the computer, and only when you press the button; nothing about your
+students does. Without Claude, <b>New…</b> builds one by hand in the same editor, and a
+<i>.json</i> exported from here opens as it is.</li>
+<li><b>Give it to a folder</b>: press <b>Rubric</b> under the comment (<b>[[rubric]]</b>, or
+<i>View ▸ Rubric…</i>), choose the rubric at the top and what it scores. It goes on the
+class folder and covers every student in it. <b>Each file</b> gives every file its own
+grade; <b>Whole submission</b> gives one grade to the student, however many files there
+are. It depends on the exercise: each folder has its own choice (right-click a folder ▸
+<i>Rubric</i> to set it on any folder, a single student included).</li>
+<li><b>Score</b>: click a level in each row (click it again to take it away). With the
+window in front, <b>↑ ↓</b> choose the criterion and <b>1</b>–<b>9</b> give it that
+level and move on to the next. When every criterion has a level, the grade is set: on
+the file, as if you had typed it, or on the student, where it shows next to the general
+comment and as the grade of the folder. A student with a grade for the whole submission
+counts as done.</li>
+<li><b>Adjust and explain</b>: change the <i>Grade</i> box of the window to move the
+result by hand (the levels stay). <b>Add to the comment</b> writes the level chosen in
+each criterion, with its descriptor, at the end of the comment (the general one, for a
+whole submission), ready for <i>Rewrite formally</i> or for the student's PDF.</li>
+</ol>
+<p>The window follows the file you are on; in the large viewer the rubric opens at the
+right of the image. Every click is one undo step. <i>Export grades and comments</i> adds
+the breakdown of each criterion (a column in the CSV, a few lines in the PDF and in Word)
+and a row for each whole submission. Rubrics live in <i>rubricas.json</i>, next to the
+library; editing a rubric keeps what you had already scored, and an exported library
+carries its rubrics along.</p>
+
 <h3>3 · Comparing two images</h3>
 <ul>
 <li>Pick one thumbnail and press <b>Mark A</b> (key <b>A</b>), pick another and
@@ -14950,6 +16501,7 @@ class ImageViewer(QDialog):
         self.split.setCollapsible(0, False)
         lay.addWidget(self.split)
         self.bank: CommentBank | None = None
+        self.rubric: RubricPanel | None = None
         self.host = parent
         # las ediciones tambien: sin esto la ventana grande ensenaba el archivo
         # tal cual, sin recortes, giros ni dibujos, al contrario que la vista previa
@@ -14969,6 +16521,8 @@ class ImageViewer(QDialog):
             SK.bind(self, "grade_reset", self.pane.reset_grade)
             if hasattr(parent, "bank_store"):
                 SK.bind(self, "bank", self.toggle_bank)
+            if hasattr(parent, "rubric_store"):
+                SK.bind(self, "rubric", self.toggle_rubric)
         if hasattr(parent, "tracker"):
             # el reloj tambien aqui (la ventana tapa la principal), y pasar de
             # imagen pasa el tiempo a la nueva
@@ -15018,10 +16572,32 @@ class ImageViewer(QDialog):
             if ancho < 1300 and not self.isFullScreen() and not self.isMaximized():
                 self.resize(ancho + 520, self.height())
                 ancho += 520
-            self.split.setSizes([max(400, ancho - 540), 540])
+            tam = self.split.sizes()            # la rubrica, si esta, guarda su ancho
+            tam[-1] = 540
+            tam[0] = max(400, ancho - sum(tam[1:]))
+            self.split.setSizes(tam)
             QTimer.singleShot(60, self.pane.fit)
             return
         self.bank.setVisible(not self.bank.isVisible())
+        QTimer.singleShot(60, self.pane.fit)
+
+    def toggle_rubric(self):
+        """Muestra u oculta la rubrica a la derecha de la imagen."""
+        if self.rubric is None:
+            if not hasattr(self.host, "rubric_store"):
+                return
+            self.rubric = RubricPanel(self.host, self.pane.note_path, self)
+            self.split.addWidget(self.rubric)
+            ancho = self.width()
+            if ancho < 1300 and not self.isFullScreen() and not self.isMaximized():
+                self.resize(ancho + 520, self.height())
+            tam = self.split.sizes()
+            tam[-1] = 540
+            tam[0] = max(400, self.width() - sum(tam[1:]))
+            self.split.setSizes(tam)
+            QTimer.singleShot(60, self.pane.fit)
+            return
+        self.rubric.setVisible(not self.rubric.isVisible())
         QTimer.singleShot(60, self.pane.fit)
 
     def _toggle_full(self):
@@ -15168,6 +16744,13 @@ class MainWindow(QMainWindow):
         self.bank_store = PhraseBank(BANK_FILE)      # frases hechas para comentar
         self.bank_window: BankWindow | None = None
         self._bank_state: dict = {}
+        self.rubric_store = RubricStore(RUBRIC_FILE)     # las rubricas guardadas
+        self.folder_rubrics: dict[str, dict] = {}    # carpeta -> {rubric, scope}
+        self.rubric_marks: dict[str, dict] = {}      # archivo o alumno -> {rubric, levels}
+        self.folder_grades: dict[str, float] = {}    # nota de la entrega entera del alumno
+        self.rubric_panels: list = []                # los paneles de rubrica abiertos
+        self.rubric_window: RubricWindow | None = None
+        self._rubric_state: dict = {}
         self._active_note = None                     # el editor de nota que tocaste ultimo
         self.ai_control = True                       # dejar que una IA la maneje (MCP)
         self.mcp: McpServer | None = None            # lo pone main(): las pruebas no escuchan
@@ -15747,6 +17330,7 @@ class MainWindow(QMainWindow):
         self.note_editor.set_path(self.note_target())
         for e in self.live_note_editors():
             e.sync_general()
+        self.refresh_rubric_panels()
 
     # ---------------- comentario general de cada alumno ------------------- #
     def student_of_folder(self, carpeta: str) -> str:
@@ -15781,6 +17365,309 @@ class MainWindow(QMainWindow):
             if e is not origen and e.gen_folder == carpeta:
                 e.load_general()
         self.touch()
+
+    # ---------------- rubricas -------------------------------------------- #
+    def _library_root(self, carpeta: str) -> str | None:
+        """La carpeta principal de la biblioteca de la que cuelga esta (o ella misma)."""
+        for r in sorted((os.path.normpath(f) for f in self.folders), key=len, reverse=True):
+            if carpeta == r or carpeta.startswith(r.rstrip(os.sep) + os.sep):
+                return r
+        return None
+
+    def rubric_assignment(self, carpeta: str) -> tuple[str, dict] | None:
+        """(carpeta, {rubric, scope}) de la rubrica que manda en esa carpeta: la
+        suya o la de la carpeta mas cercana por encima, dentro de la biblioteca."""
+        d = os.path.normpath(carpeta)
+        raiz = self._library_root(d)
+        while True:
+            a = self.folder_rubrics.get(d)
+            if a and self.rubric_store.get(a["rubric"]) is not None:
+                return d, a
+            arriba = os.path.dirname(d)
+            if raiz is None or d == raiz or arriba == d:
+                return None
+            d = arriba
+
+    def rubric_context(self, path: str | None, carpeta: str | None = None) -> dict:
+        """Con que rubrica se puntua ese archivo (o, sin archivo, esa carpeta) y
+        sobre que: 'target' es el archivo o la carpeta del alumno, segun el
+        ambito; 'home', la carpeta donde iria una asignacion nueva."""
+        ctx = {"path": path, "home": None, "folder": None, "rubric": None, "scope": "file",
+               "student": None, "target": None}
+        if path:
+            carpeta = os.path.normpath(os.path.dirname(path))
+            alumno = self.student_of(path)
+        elif carpeta:
+            carpeta = os.path.normpath(carpeta)
+            # la carpeta de la clase no es de ningun alumno
+            alumno = self.student_of_folder(carpeta) if self.students_of(carpeta) == [carpeta] \
+                else None
+        else:
+            return ctx
+        ctx["student"] = alumno
+        hallada = self.rubric_assignment(carpeta)
+        if hallada:
+            ctx["folder"], a = hallada
+            ctx["home"] = ctx["folder"]
+            ctx["rubric"] = self.rubric_store.get(a["rubric"])
+            ctx["scope"] = a["scope"]
+            ctx["target"] = path if a["scope"] == "file" else alumno
+        elif alumno:
+            # sin asignar: lo normal es ponerla en la carpeta de la clase
+            arriba = os.path.dirname(alumno)
+            ctx["home"] = arriba if self._library_root(arriba) is not None else alumno
+        else:
+            ctx["home"] = carpeta
+        return ctx
+
+    def rubric_context_here(self, path: str | None) -> dict:
+        """El de ese archivo o, sin archivo, el de la unica carpeta elegida."""
+        if path:
+            return self.rubric_context(path)
+        tree = getattr(self, "folder_tree", None)
+        sel = [it.data(0, Qt.ItemDataRole.UserRole)
+               for it in tree.all_items() if it.isSelected()] if tree is not None else []
+        return self.rubric_context(None, sel[0] if len(sel) == 1 else None)
+
+    def rubric_levels(self, ctx: dict) -> dict:
+        """Lo elegido en cada criterio ({criterio: nivel}), si es de esa rubrica."""
+        m = self.rubric_marks.get(ctx.get("target") or "")
+        rub = ctx.get("rubric")
+        return dict(m["levels"]) if m and rub and m["rubric"] == rub["id"] else {}
+
+    def rubric_grade(self, ctx: dict) -> float | None:
+        destino = ctx.get("target")
+        if not destino:
+            return None
+        if ctx["scope"] == "file":
+            return (self.notes.get(destino) or {}).get("grade")
+        return self.folder_grades.get(destino)
+
+    def rubric_breakdown(self, destino: str) -> str:
+        """'Criterio: Nivel (3/4)' por linea, de un archivo o de un alumno."""
+        m = self.rubric_marks.get(destino)
+        rub = self.rubric_store.get(m["rubric"]) if m else None
+        return rubric_lines(rub, m["levels"], con_texto=False) if rub else ""
+
+    def refresh_rubric_panels(self):
+        vivos = []
+        for p in self.rubric_panels:
+            try:
+                p.isVisible()
+                vivos.append(p)
+            except RuntimeError:                # el del visor grande, ya cerrado
+                pass
+        self.rubric_panels = vivos
+        for p in vivos:
+            p.refresh()
+
+    def assign_rubric(self, carpeta: str, rid: str | None, scope: str = "file") -> bool:
+        """Pone (o quita, con rid None) la rubrica de una carpeta. Lo ya puntuado
+        se queda guardado: vuelve si se la pones otra vez."""
+        nueva = {"rubric": rid, "scope": scope if scope in ("file", "student") else "file"} \
+            if rid else None
+        if nueva == self.folder_rubrics.get(carpeta):
+            return False
+        self.commit_note()
+        self.push_undo("rubric of %s" % os.path.basename(os.path.normpath(carpeta)))
+        if nueva:
+            self.folder_rubrics[carpeta] = nueva
+        else:
+            self.folder_rubrics.pop(carpeta, None)
+        self.refresh_rubric_panels()
+        self.touch()
+        return True
+
+    def _rubric_step(self, ctx: dict) -> str:
+        if ctx["scope"] == "file":
+            return with_name("rubric", ctx["target"])
+        return "rubric" if _blind else \
+            "rubric of %s" % os.path.basename(os.path.normpath(ctx["target"]))
+
+    def _set_rubric_grade(self, ctx: dict, nota: float | None):
+        destino = ctx["target"]
+        if ctx["scope"] == "file":
+            n = dict(self.notes.get(destino) or {})
+            if nota is None:
+                n.pop("grade", None)
+            else:
+                n["grade"] = nota
+            if n:
+                self.notes[destino] = n
+            else:
+                self.notes.pop(destino, None)
+        elif nota is None:
+            self.folder_grades.pop(destino, None)
+        else:
+            self.folder_grades[destino] = nota
+
+    def _after_rubric(self, ctx: dict):
+        for ed in self.live_note_editors():
+            if ctx["scope"] == "file" and ed.path == ctx["target"]:
+                ed.load(ed.path)
+            elif ctx["scope"] == "student" and ed.gen_folder == ctx["target"]:
+                ed.load_general()
+        self.refresh_note_views()
+
+    def set_rubric_levels(self, ctx: dict, niveles: dict) -> bool:
+        """Deja esos niveles elegidos (un paso de deshacer). Con todos los
+        criterios puntuados, la nota que sale pasa a ser la del archivo o la de
+        la entrega del alumno."""
+        rub, destino = ctx.get("rubric"), ctx.get("target")
+        if not rub or not destino or niveles == self.rubric_levels(ctx):
+            return False
+        self.commit_note()
+        self.push_undo(self._rubric_step(ctx))
+        if niveles:
+            self.rubric_marks[destino] = {"rubric": rub["id"], "levels": dict(niveles)}
+        else:
+            self.rubric_marks.pop(destino, None)
+        nota = rubric_score(rub, niveles)["grade"]
+        if nota is not None:
+            self._set_rubric_grade(ctx, nota)
+        self._after_rubric(ctx)
+        return True
+
+    def score_rubric(self, ctx: dict, cid: str, lid: str | None, alternar: bool = True) -> bool:
+        """Elige ese nivel en ese criterio; el mismo otra vez (o None) lo quita."""
+        niveles = self.rubric_levels(ctx)
+        if lid is None or (alternar and niveles.get(cid) == lid):
+            niveles.pop(cid, None)
+        else:
+            niveles[cid] = lid
+        return self.set_rubric_levels(ctx, niveles)
+
+    def set_rubric_grade(self, ctx: dict, nota: float | None) -> bool:
+        """La nota retocada a mano en la ventana de la rubrica."""
+        if not ctx.get("target") or nota == self.rubric_grade(ctx):
+            return False
+        self.commit_note()
+        self.push_undo(self._rubric_step(ctx))
+        self._set_rubric_grade(ctx, nota)
+        self._after_rubric(ctx)
+        return True
+
+    def clear_rubric(self, ctx: dict) -> bool:
+        """Fuera lo elegido y la nota (el comentario se queda)."""
+        destino = ctx.get("target")
+        if not destino or (destino not in self.rubric_marks and self.rubric_grade(ctx) is None):
+            return False
+        self.commit_note()
+        self.push_undo(self._rubric_step(ctx))
+        self.rubric_marks.pop(destino, None)
+        self._set_rubric_grade(ctx, None)
+        self._after_rubric(ctx)
+        return True
+
+    def rubric_to_comment(self, ctx: dict) -> bool:
+        """Lo elegido, con sus descriptores, al final del comentario: el del
+        archivo o, si la rubrica es de la entrega, el general del alumno."""
+        rub, destino = ctx.get("rubric"), ctx.get("target")
+        texto = rubric_lines(rub, self.rubric_levels(ctx)) if rub and destino else ""
+        if not texto:
+            return False
+        self.commit_note()
+        if ctx["scope"] == "student":
+            viejo = self.folder_comment_of(destino).rstrip()
+            self.store_folder_comment(destino, (viejo + "\n" + texto).strip())
+            return True
+        n = dict(self.notes.get(destino) or {})
+        n["comment"] = (n.get("comment", "").rstrip() + "\n" + texto).strip()
+        self.push_undo(with_name("comment", destino))
+        self.notes[destino] = n
+        self._after_rubric(ctx)
+        return True
+
+    def folder_grade_of(self, carpeta: str | None) -> float | None:
+        return self.folder_grades.get(carpeta) if carpeta else None
+
+    def notes_export_rows(self, paths: list[str]) -> list[dict]:
+        """Las filas del documento de notas: los archivos con nota o comentario
+        y, delante de los de cada alumno puntuado como entrega, su fila."""
+        filas = notes_rows(paths, self.notes, self.rubric_breakdown)
+        grupos = folder_groups(paths, self.folders or [])
+        if not any(al in self.folder_grades or al in self.rubric_marks for al, _ in grupos):
+            return filas
+        de = {f["path"]: f for f in filas}
+        out = []
+        for alumno, suyos in grupos:
+            nota, desglose = self.folder_grades.get(alumno), self.rubric_breakdown(alumno)
+            if nota is not None or desglose:
+                out.append({"path": alumno, "thumb": suyos[0], "name": "Whole submission",
+                            "folder": os.path.basename(os.path.normpath(alumno)),
+                            "grade": nota, "comment": self.folder_comments.get(alumno, ""),
+                            "rubric": desglose, "student": True})
+            out.extend(de[p] for p in suyos if p in de)
+        return out
+
+    def toggle_rubric(self, editor=None):
+        """El boton Rubric: en la ventana grande abre su panel; si no, la ventana."""
+        ventana = editor.window() if editor is not None else QApplication.activeWindow()
+        if isinstance(ventana, ImageViewer):
+            ventana.toggle_rubric()
+            return
+        if self.rubric_window is not None and self.rubric_window.isVisible():
+            self.rubric_window.close()
+        else:
+            self.show_rubric()
+
+    def show_rubric(self):
+        self.commit_note()
+        if self.rubric_window is None:
+            self.rubric_window = RubricWindow(self)
+            st = self._rubric_state
+            g = st.get("geometry")
+            if isinstance(g, list) and len(g) == 4:
+                self.rubric_window.setGeometry(*g)
+            else:                                    # al lado de la ventana principal
+                geo = self.frameGeometry()
+                self.rubric_window.move(max(0, geo.right() - self.rubric_window.width() - 60),
+                                        geo.top() + 90)
+            self.rubric_window.chk_top.setChecked(bool(st.get("on_top")))
+        self.rubric_window.show()
+        self.rubric_window.raise_()
+        self.rubric_window.activateWindow()
+        self.rubric_window.panel.setFocus()
+        self.touch()
+
+    def rubric_state(self) -> dict:
+        w = self.rubric_window
+        if w is None:
+            return dict(self._rubric_state)
+        g = w.geometry()
+        return {"geometry": [g.x(), g.y(), g.width(), g.height()],
+                "on_top": w.chk_top.isChecked()}
+
+    def show_rubrics(self, parent=None):
+        """Crear, importar, editar y borrar rubricas."""
+        self.commit_note()
+        RubricManager(self, parent or self).exec()
+        self.refresh_rubric_panels()
+
+    def rubric_folder_menu(self, menu: QMenu, carpeta: str):
+        """En el menu de una carpeta: que rubrica la puntua y como."""
+        sub = menu.addMenu("Rubric")
+        actual = self.folder_rubrics.get(carpeta) or {}
+        heredada = self.rubric_assignment(carpeta)
+        for r in self.rubric_store.rubrics:
+            una = sub.addMenu(r["name"])
+            for clave, texto in RUBRIC_SCOPES:
+                a = una.addAction("Scores %s" % texto.lower(),
+                                  lambda rid=r["id"], s=clave: self.assign_rubric(carpeta, rid, s))
+                a.setCheckable(True)
+                a.setChecked(actual.get("rubric") == r["id"] and actual.get("scope") == clave)
+        if self.rubric_store.rubrics:
+            sub.addSeparator()
+        a = sub.addAction("None for this folder", lambda: self.assign_rubric(carpeta, None))
+        a.setEnabled(bool(actual))
+        if heredada and heredada[0] != os.path.normpath(carpeta):
+            rub = self.rubric_store.get(heredada[1]["rubric"])
+            a = sub.addAction("(uses “%s”, from “%s”)" % (
+                rub["name"], os.path.basename(heredada[0])))
+            a.setEnabled(False)
+        sub.addSeparator()
+        sub.addAction("Score with the rubric…", self.show_rubric)
+        sub.addAction("Rubrics…", self.show_rubrics)
 
     # ---------------- tiempo de correccion -------------------------------- #
     def set_track_time(self, on: bool):
@@ -15937,6 +17824,7 @@ class MainWindow(QMainWindow):
         for e in self.live_note_editors():
             pane = getattr(e, "pane", None)
             e.load(pane.note_path() if pane is not None else self.note_target())
+        self.refresh_rubric_panels()
 
     def eventFilter(self, obj, e):
         if e.type() == QEvent.Type.Resize and getattr(self, "view", None) is not None \
@@ -16090,7 +17978,7 @@ class MainWindow(QMainWindow):
     def export_notes(self):
         """Nota y comentario de lo que se ve en la rejilla, a un documento."""
         self.commit_note()
-        filas = notes_rows([p for p in self.model.paths() if p not in self.removed], self.notes)
+        filas = self.notes_export_rows([p for p in self.model.paths() if p not in self.removed])
         if not filas:
             QMessageBox.information(
                 self, APP_NAME, "None of the files in view has a grade or a comment.\n\n"
@@ -16137,7 +18025,9 @@ class MainWindow(QMainWindow):
                                               notes_summary(filas))
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            thumbs = [report_thumb(f["path"], self.edits.get(f["path"])) for f in filas]
+            # la fila de la entrega de un alumno lleva la miniatura de su primer archivo
+            thumbs = [report_thumb(f.get("thumb", f["path"]),
+                                   self.edits.get(f.get("thumb", f["path"]))) for f in filas]
             if ext == ".docx":
                 write_notes_docx(filas, destino, titulo, subtitulo, thumbs)
             else:
@@ -16430,6 +18320,7 @@ class MainWindow(QMainWindow):
         self.update_progress()
         self.view.viewport().update()
         self.preview.refresh_note()
+        self.refresh_rubric_panels()
         self.touch()
 
     def reset_grade(self):
@@ -16614,7 +18505,8 @@ class MainWindow(QMainWindow):
                 suyos = [p for p in self.files_of(al) if p not in self.removed]
                 notas = [p for p in suyos
                          if (self.notes.get(p) or {}).get("grade") is not None]
-                if suyos and len(notas) == len(suyos):
+                # con nota de la entrega entera (rubrica), el alumno ya esta
+                if suyos and (len(notas) == len(suyos) or al in self.folder_grades):
                     hechos += 1
                 for p in suyos:
                     if p not in archivos:
@@ -16642,7 +18534,10 @@ class MainWindow(QMainWindow):
         self.lbl_progress.show()
 
     def folder_fully_graded(self, folder: str) -> bool:
-        """Todos los archivos de la carpeta (los quitados no cuentan) tienen nota."""
+        """Todos los archivos de la carpeta (los quitados no cuentan) tienen nota,
+        o la tiene la entrega entera del alumno."""
+        if folder in self.folder_grades:
+            return True
         files = [p for p in self.files_of(folder) if p not in self.removed]
         return bool(files) and all(
             (self.notes.get(p) or {}).get("grade") is not None for p in files)
@@ -16716,6 +18611,21 @@ class MainWindow(QMainWindow):
         if not self.show_notes:
             return None
         files = [p for p in self.files_of(node["path"]) if p not in self.removed]
+        if self.folder_grades:
+            # los alumnos con nota de la entrega entera cuentan por ella, no
+            # por sus archivos
+            raiz = os.path.normpath(node["path"])
+            suyas = {f: g for f, g in self.folder_grades.items()
+                     if f == raiz or f.startswith(raiz.rstrip(os.sep) + os.sep)}
+            if raiz in suyas:
+                return suyas[raiz]
+            if suyas:
+                bajo = tuple(f.rstrip(os.sep) + os.sep for f in suyas)
+                notas = list(suyas.values()) + [
+                    self.notes[p]["grade"] for p in files
+                    if (self.notes.get(p) or {}).get("grade") is not None
+                    and not os.path.normpath(p).startswith(bajo)]
+                return round(sum(notas) / len(notas), 2)
         media = grade_stats(files, self.notes)["avg"]
         return None if media is None else round(media, 2)
 
@@ -17191,6 +19101,9 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         a = m.addAction("Export grades and comments…", self.export_notes)
         a.setToolTip("PDF, spreadsheet or Word with the grades and comments of the files in view")
+        a = m.addAction("Rubrics…", self.show_rubrics)
+        a.setToolTip("Create rubrics or import them from a PDF, a Word or Excel document, "
+                     "a picture or pasted text")
         a = m.addAction("Removed files…", self.show_removed)
         a.setToolTip("Files you removed from DriloBoard (they stay on the disk): bring them back")
         a = m.addAction("Marking time…", self.show_time_report)
@@ -17262,6 +19175,8 @@ class MainWindow(QMainWindow):
         v.addSeparator()
         a = v.addAction("Comment bank (phrases)…", self.toggle_bank)
         SK.bind_action(a, "bank")
+        a = v.addAction("Rubric…", self.toggle_rubric)
+        SK.bind_action(a, "rubric")
         self.act_blind = v.addAction("Blind marking (hide file names)")
         self.act_blind.setCheckable(True)
         self.act_blind.setChecked(_blind)
@@ -17392,6 +19307,7 @@ class MainWindow(QMainWindow):
              "category_order": self.cmb_cat_order.currentData()},
             video_marks=self.video_marks, notes=self.notes,
             video_reviews=self.video_reviews)
+        datos.update(self.rubric_export(datos["raiz"]))
         try:
             with open(destino, "w", encoding="utf-8") as f:
                 json.dump(datos, f, indent=1, ensure_ascii=False)
@@ -17477,6 +19393,34 @@ class MainWindow(QMainWindow):
         aviso += keys_text("\n\nCtrl+Z undoes the import.")
         QMessageBox.information(self, APP_NAME, aviso)
 
+    def rubric_export(self, raiz: str) -> dict:
+        """Lo de las rubricas para el archivo de la biblioteca: las que se usan,
+        a que carpetas van y lo puntuado, con rutas que valen en otro equipo."""
+        usadas = {a["rubric"] for a in self.folder_rubrics.values()} \
+            | {m["rubric"] for m in self.rubric_marks.values()}
+        d = {"rubrics": [r for r in self.rubric_store.rubrics if r["id"] in usadas],
+             "folder_rubrics": {to_portable(f, raiz): a for f, a in self.folder_rubrics.items()},
+             "rubric_marks": {to_portable(p, raiz): m for p, m in self.rubric_marks.items()},
+             "folder_grades": {to_portable(f, raiz): g for f, g in self.folder_grades.items()}}
+        return {k: v for k, v in d.items() if v}
+
+    def rubric_import(self, datos: dict, raiz: str, reemplazar: bool):
+        """Lo contrario: lo tuyo no se pisa al fundir, y una rubrica que ya
+        tienes (el mismo id) se queda como la tienes."""
+        for r in read_rubric_json({"rubrics": datos.get("rubrics") or []}):
+            if self.rubric_store.get(r["id"]) is None:
+                self.rubric_store.put(r)
+        nuevos = [{from_portable(p, raiz): v for p, v in limpia(datos.get(clave)).items()}
+                  for clave, limpia in (("folder_rubrics", clean_folder_rubrics),
+                                        ("rubric_marks", clean_rubric_marks),
+                                        ("folder_grades", clean_folder_grades))]
+        for mio, nuevo in zip((self.folder_rubrics, self.rubric_marks, self.folder_grades),
+                              nuevos):
+            if reemplazar:
+                mio.clear()
+            for p, v in nuevo.items():
+                mio.setdefault(p, v)
+
     def apply_import(self, datos: dict, raiz: str, reemplazar: bool) -> dict:
         """Mete en la biblioteca lo que trae el archivo. Sin dialogos, para
         que las pruebas puedan usar exactamente este mismo camino."""
@@ -17520,6 +19464,7 @@ class MainWindow(QMainWindow):
                 if junta != mia:
                     self.notes[p] = junta
                     nuevas_notas += 1
+        self.rubric_import(datos, raiz, reemplazar)
         self._set_mode(self.cmb_folder_order,
                        datos.get("folder_order", self.cmb_folder_order.currentData()))
         self._set_mode(self.cmb_cat_order,
@@ -17552,6 +19497,9 @@ class MainWindow(QMainWindow):
             "video_reviews": copy.deepcopy(self.video_reviews),
             "notes": copy.deepcopy(self.notes),
             "folder_comments": dict(self.folder_comments),
+            "folder_rubrics": copy.deepcopy(self.folder_rubrics),
+            "rubric_marks": copy.deepcopy(self.rubric_marks),
+            "folder_grades": dict(self.folder_grades),
             "removed": set(self.removed),
             "folder_order": self.cmb_folder_order.currentData(),
             "category_order": self.cmb_cat_order.currentData(),
@@ -17580,6 +19528,9 @@ class MainWindow(QMainWindow):
         self.video_reviews = snap.get("video_reviews", {})
         self.notes = snap.get("notes", {})
         self.folder_comments = dict(snap.get("folder_comments", {}))
+        self.folder_rubrics = snap.get("folder_rubrics", {})
+        self.rubric_marks = snap.get("rubric_marks", {})
+        self.folder_grades = dict(snap.get("folder_grades", {}))
         self.removed = set(snap.get("removed", set()))
         self._set_mode(self.cmb_folder_order, snap["folder_order"])
         self._set_mode(self.cmb_cat_order, snap["category_order"])
@@ -18331,6 +20282,8 @@ class MainWindow(QMainWindow):
                         lambda: self.reset_folder(folder))
         a.setEnabled(n > 0)
         a.setToolTip("Show again every file of this folder that you removed from DriloBoard")
+        m.addSeparator()
+        self.rubric_folder_menu(m, folder)
         m.exec(self.folder_tree.viewport().mapToGlobal(pos))
 
     def image_menu(self, pos):
@@ -18438,6 +20391,10 @@ class MainWindow(QMainWindow):
             "video_reviews": self.video_reviews,
             "notes": self.notes,
             "folder_comments": self.folder_comments,
+            "folder_rubrics": self.folder_rubrics,
+            "rubric_marks": self.rubric_marks,
+            "folder_grades": self.folder_grades,
+            "rubric_window": self.rubric_state(),
             "show_notes": self.show_notes,
             "preview_notes": self.preview_notes,
             "viewer_notes": self.viewer_notes,
@@ -18512,6 +20469,11 @@ class MainWindow(QMainWindow):
         self.folder_comments = {canon_path(f): t for f, t in crudo.items()
                                 if isinstance(f, str) and isinstance(t, str) and t.strip()} \
             if isinstance(crudo, dict) else {}
+        self.folder_rubrics = canon_keys(clean_folder_rubrics(data.get("folder_rubrics")))
+        self.rubric_marks = canon_keys(clean_rubric_marks(data.get("rubric_marks")))
+        self.folder_grades = canon_keys(clean_folder_grades(data.get("folder_grades")))
+        if isinstance(data.get("rubric_window"), dict):
+            self._rubric_state = data["rubric_window"]
         for clave, destino in (("folders_done", self.folders_done),
                                ("folders_auto", self.folders_auto)):
             crudo = data.get(clave)
@@ -18660,6 +20622,9 @@ class MainWindow(QMainWindow):
         if self.bank_window is not None:        # se queda apuntado si estaba abierta
             self.bank_window.close()
             self.bank_window.deleteLater()
+        if self.rubric_window is not None:
+            self.rubric_window.close()
+            self.rubric_window.deleteLater()
         self.preview.stop_video()
         self.preview.stop_gif()
         if self.model.videos is not None:
@@ -18695,7 +20660,8 @@ MCP_INSTRUCTIONS = (
     "(each folder is a student; a class folder holds one subfolder per student), thumbnails "
     "in the middle, categories on the right. Every file can carry a grade (0 to 10) and a "
     "comment, each student a general comment, each video comments and drawings on single "
-    "frames. DriloBoard never modifies the files on disk: categories, edits and drawings "
+    "frames. A folder may have a rubric (list_rubrics): then score_rubric gives the grade, "
+    "per file or for the student's whole submission. DriloBoard never modifies the files on disk: categories, edits and drawings "
     "are instructions kept in its library, and every change you make is one step the user "
     "can undo (the undo tool, or Ctrl+Z). Only the export_* tools write files, and they "
     "never replace an existing one unless told to. Start with get_status and list_folders; "
@@ -18841,6 +20807,36 @@ def _mcp_tools() -> list[dict]:
             "folder": {"type": "string",
                        "description": "The student's folder, or any file or folder in it."},
             "comment": {"type": "string"}}, ["folder", "comment"]),
+        # ---- rubricas ------------------------------------------------------ #
+        _mcp_tool("list_rubrics", """The grading rubrics the user keeps (criteria with their
+                  weight, and the levels of each with their points and descriptor) and the
+                  folders each one is assigned to. A rubric covers everything inside its
+                  folder and scores each file (scope 'file') or the whole submission of each
+                  student (scope 'student').""", lee=True),
+        _mcp_tool("assign_rubric", """Assign a rubric to a folder (normally the class
+                  folder, so it covers every student in it), or take it away with
+                  rubric=''. One undo step.""", {
+            "folder": {"type": "string"},
+            "rubric": {"type": "string",
+                       "description": "Name or id of the rubric (list_rubrics); '' removes it."},
+            "scope": {"type": "string", "enum": ["file", "student"],
+                      "description": "'file' (default): each file gets its own grade. "
+                                     "'student': one grade for the whole submission."}},
+            ["folder", "rubric"]),
+        _mcp_tool("score_rubric", """Score with the rubric of the folder: one level per
+                  criterion. path is the file; with a rubric of scope 'student' it may be
+                  the student's folder or any file in it. Once every criterion has a level
+                  the grade (0 to 10) is worked out and set: on the file, or as the grade of
+                  the student's submission. One undo step. Look at the work first
+                  (view_file).""", {
+            "path": {"type": "string",
+                     "description": "Absolute path of the file, or of the student's folder."},
+            "levels": {"type": "object",
+                       "description": "Criterion (name or id) -> level (name, id, or its "
+                                      "position counting from 1); null clears that criterion. "
+                                      "Criteria you leave out keep what they have."},
+            "clear": {"type": "boolean",
+                      "description": "Remove every level chosen and the grade."}}, ["path"]),
         # ---- categorias ---------------------------------------------------- #
         _mcp_tool("create_category", "Create a category (names are unique in the tree).", {
             "name": {"type": "string"},
@@ -19089,7 +21085,23 @@ class McpTools:
             d["frame_comments"] = len(win.video_reviews[p])
         if p in win.removed:
             d["removed"] = True
+        if p in win.rubric_marks:
+            d["rubric"] = self._rubric_marks(p)
         return d
+
+    def _rubric_marks(self, destino: str) -> dict:
+        """Lo puntuado con la rubrica en un archivo o en la entrega de un alumno."""
+        win = self.win
+        m = win.rubric_marks[destino]
+        rub = win.rubric_store.get(m["rubric"])
+        if rub is None:
+            return {"rubric": None}
+        st = rubric_score(rub, m["levels"])
+        return {"rubric": rub["name"], "complete": st["complete"],
+                "criteria_scored": st["chosen"], "criteria": st["total"],
+                "rubric_grade": st["grade"],
+                "levels": [{"criterion": f["criterion"], "level": f["level"],
+                            "points": f["points"], "max": f["max"]} for f in st["rows"]]}
 
     def _view(self) -> dict:
         win, tree = self.win, self.win.folder_tree
@@ -19139,6 +21151,11 @@ class McpTools:
                 d["missing"] = True             # el disco sin enchufar, la nube sin bajar
             if win.folder_comments.get(f):
                 d["general_comment"] = win.folder_comments[f]
+            if f in win.folder_grades:          # la nota de la entrega entera (rubrica)
+                d["submission_grade"] = win.folder_grades[f]
+            if f in win.folder_rubrics and win.rubric_store.get(win.folder_rubrics[f]["rubric"]):
+                d["rubric"] = {"name": win.rubric_store.get(win.folder_rubrics[f]["rubric"])["name"],
+                               "scope": win.folder_rubrics[f]["scope"]}
             if win.recursive and n["children"]:
                 d["subfolders"] = [nodo(k, False) for k in n["children"]]
             return d
@@ -19553,6 +21570,104 @@ class McpTools:
         win.store_folder_comment(alumno, texto.rstrip())
         return {"student_folder": alumno, "general_comment": win.folder_comment_of(alumno)}
 
+    # ---------------- rubricas -------------------------------------------- #
+    def _rubric(self, valor) -> dict:
+        store = self.win.rubric_store
+        r = (store.get(valor) or store.by_name(valor)) if isinstance(valor, str) else None
+        if r is None:
+            raise McpError("There is no rubric named %r; list_rubrics shows them." % (valor,))
+        return r
+
+    def t_list_rubrics(self, a):
+        win = self.win
+        return {"rubrics": [
+            {"id": r["id"], "name": r["name"], "criteria": [
+                {"id": c["id"], "name": c["name"], "weight": c["weight"],
+                 **({"description": c["description"]} if c["description"] else {}),
+                 "levels": [{"id": l["id"], "name": l["name"], "points": l["points"],
+                             **({"descriptor": l["text"]} if l["text"] else {})}
+                            for l in c["levels"]]} for c in r["criteria"]]}
+            for r in win.rubric_store.rubrics],
+            "assigned": [{"folder": f, "rubric": win.rubric_store.get(x["rubric"])["name"],
+                          "scope": x["scope"]} for f, x in win.folder_rubrics.items()
+                         if win.rubric_store.get(x["rubric"]) is not None]}
+
+    def t_assign_rubric(self, a):
+        win = self.win
+        f = self._folder(a.get("folder"))
+        nombre = a.get("rubric")
+        if nombre is not None and not isinstance(nombre, str):
+            raise McpError("'rubric' must be the name or the id of a rubric ('' removes it).")
+        scope = a.get("scope") or "file"
+        if scope not in ("file", "student"):
+            raise McpError("'scope' must be 'file' or 'student'.")
+        rub = self._rubric(nombre) if nombre and nombre.strip() else None
+        cambio = win.assign_rubric(f, rub["id"] if rub else None, scope)
+        return {"folder": f, "rubric": rub["name"] if rub else None,
+                "scope": scope if rub else None, "changed": cambio}
+
+    def t_score_rubric(self, a):
+        win = self.win
+        p = self._p(a.get("path"))
+        win.commit_note()
+        if os.path.isdir(p):
+            if not self._in_library(p):
+                raise McpError("That folder is not in DriloBoard (add_folders adds it): %s" % p)
+            ctx = win.rubric_context(None, p)
+        else:
+            ctx = win.rubric_context(self._file(p))
+        rub = ctx["rubric"]
+        if rub is None:
+            raise McpError("No rubric is assigned to the folder of that path: assign_rubric "
+                           "does it (list_rubrics shows the rubrics).")
+        if ctx["target"] is None:
+            raise McpError("The rubric “%s” scores %s: give the path of %s." % (
+                rub["name"], "each file" if ctx["scope"] == "file" else "the whole submission "
+                "of a student", "a file" if ctx["scope"] == "file" else "a student's folder"))
+        if a.get("clear"):
+            cambio = win.clear_rubric(ctx)
+        else:
+            pedidos = a.get("levels")
+            if not isinstance(pedidos, dict) or not pedidos:
+                raise McpError("'levels' must map each criterion to a level, e.g. "
+                               "{\"Composition\": \"Good\"}; or pass clear=true.")
+            niveles = win.rubric_levels(ctx)
+            for clave, valor in pedidos.items():
+                k = str(clave).strip().lower()
+                c = next((c for c in rub["criteria"] if c["id"] == clave), None) or \
+                    next((c for c in rub["criteria"] if c["name"].lower() == k), None)
+                if c is None:
+                    raise McpError("The rubric “%s” has no criterion %r. It has: %s." % (
+                        rub["name"], clave, ", ".join(c["name"] for c in rub["criteria"])))
+                if valor is None:
+                    niveles.pop(c["id"], None)
+                    continue
+                if isinstance(valor, bool):
+                    l = None
+                elif isinstance(valor, (int, float)):
+                    n = int(valor)
+                    l = c["levels"][n - 1] if n == valor and 1 <= n <= len(c["levels"]) else None
+                else:
+                    v = str(valor).strip().lower()
+                    l = next((l for l in c["levels"] if l["id"] == valor), None) or \
+                        next((l for l in c["levels"] if l["name"].lower() == v), None)
+                if l is None:
+                    raise McpError("The criterion “%s” has no level %r. Its levels, in order: "
+                                   "%s." % (c["name"], valor, ", ".join(
+                                       "%d = %s" % (i, x["name"] or format_grade(x["points"]))
+                                       for i, x in enumerate(c["levels"], 1))))
+                niveles[c["id"]] = l["id"]
+            cambio = win.set_rubric_levels(ctx, niveles)
+        d = {"target": ctx["target"], "scope": ctx["scope"], "changed": cambio,
+             "grade": win.rubric_grade(ctx)}
+        if ctx["target"] in win.rubric_marks:
+            d.update(self._rubric_marks(ctx["target"]))
+        else:
+            d["rubric"] = rub["name"]
+        if cambio:
+            d["progress"] = win.marking_progress()
+        return d
+
     # ---------------- categorias ------------------------------------------ #
     def t_create_category(self, a):
         win = self.win
@@ -19836,7 +21951,7 @@ class McpTools:
         win = self.win
         destino = self._dest(a, (".pdf", ".csv", ".docx"))
         win.commit_note()
-        filas = notes_rows(self._shown_files(a), win.notes)
+        filas = win.notes_export_rows(self._shown_files(a))
         if not filas:
             raise McpError("None of those files has a grade or a comment.")
         try:

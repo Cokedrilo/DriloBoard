@@ -70,7 +70,7 @@ Several banks, import / export as .json (the files of Feedback 3000 open as they
 the English version; `Ctrl+Z` brings the Spanish back. The first time it asks for your
 **DeepL API Free** key (free, 500,000 characters a month; Free keys end in `:fx`) and warns
 you that the text leaves your computer — the Free plan does not promise DeepL won't keep it.
-Together with *Rewrite formally* (below), this is the only thing in DriloBoard that goes online, and only when you press the button.
+Together with *Rewrite formally* and importing a rubric (below), this is the only thing in DriloBoard that goes online, and only when you press the button.
 The key lives in `traduccion.json` next to the program, never in `biblioteca.json`. Right-click the button to change or forget the key.
 
 **Rewrite formally with Claude** (optional): dictate the comment as you would say it (macOS
@@ -97,6 +97,39 @@ dictated. Select part of the text first to rewrite only that part.
 A typical round: grade the first student by hand and write their comment formally; paste it as
 the style example; then for each next student dictate, press *Rewrite formally*, check, export
 the PDF as always.
+
+**Grading with rubrics**: a rubric is a table of **criteria**, each with its weight and its
+**levels** (name, points and descriptor). Pick one level per criterion and the grade from 0 to
+10 comes out by itself: each criterion gives its weight times the share of its points.
+
+- **Bring your rubric in**: *Library ▸ Rubrics…* ▸ **Import from a file…** takes PDF, Word
+  (.docx), Excel (.xlsx), pictures or screenshots, text, CSV and HTML; **Import pasted
+  text…** takes what you copy from the virtual campus. **Claude** reads it (through Claude
+  Code and your subscription, like *Rewrite formally*) and the result opens in the editor:
+  **check criteria, weights and points against the original** and correct anything before
+  saving. Only the rubric document leaves the computer, and only when you press the button;
+  nothing about your students does. Without Claude: **New…** builds one by hand in the same
+  editor, and a `.json` exported from here opens as it is. A `.doc`, a Pages file or a Google
+  Doc: save it as PDF first.
+- **Give it to a folder**: the **Rubric** button under the comment (`Ctrl+Shift+U`, or *View ▸
+  Rubric…*). Choose the rubric at the top and what it scores. It goes on the class folder and
+  covers every student in it. **Each file**: every file gets its own grade. **Whole
+  submission**: one grade for the student, however many files there are. It depends on the
+  exercise, so each folder keeps its own choice (right-click a folder ▸ *Rubric* sets it on
+  any folder, a single student included).
+- **Score**: click a level in each row (click again to take it away). With the window in
+  front, `↑` `↓` choose the criterion and `1`–`9` give it that level and move on. Once every
+  criterion has a level the grade is set: on the file, as if you had typed it, or on the
+  student, where it shows next to the general comment and as the grade of the folder. A
+  student with a grade for the whole submission counts as done.
+- **Adjust and explain**: the *Grade* box of the window moves the result by hand (the levels
+  stay). **Add to the comment** writes the level chosen in each criterion, with its
+  descriptor, at the end of the comment (the general one for a whole submission).
+- The window follows the file you are on; in the large viewer the rubric opens at the right
+  of the image. Every click is one `Ctrl+Z` step. *Export grades and comments* adds the
+  breakdown per criterion (a column in the CSV, a few lines in the PDF and in Word) and a row
+  for each whole submission. Rubrics live in `rubricas.json` next to the program; editing a
+  rubric keeps what you had scored, and an exported library carries its rubrics.
 
 **Marking time** (optional): the time you spend on each file and each student,
 counted from your click on a file and paused after 2 minutes without touching
@@ -415,9 +448,10 @@ On Windows the command is `DriloBoard.exe --mcp`; from source,
 
 - It works on the **open window** — you watch it pick folders, set grades and
   draw — and opens DriloBoard by itself if it was closed.
-- 34 tools: read the state, folders, files and categories; **look** at an image
+- 37 tools: read the state, folders, files and categories; **look** at an image
   or at the frames of a video; set grades and comments in bulk; students'
-  general comments; categories; non-destructive edits; arrows, boxes, strokes
+  general comments; rubrics (list them, assign one to a folder, score a file
+  or a student's submission); categories; non-destructive edits; arrows, boxes, strokes
   and text on images and on video frames; keyframes; A/B comparison; every
   export; undo and redo.
 - Every change is **one Ctrl+Z step**. Files are never modified, and exports
@@ -444,6 +478,7 @@ Everything sits next to the program:
 | `mcp.json` | where the open DriloBoard listens for an AI assistant; rewritten at every start |
 | `traduccion.json` | your DeepL key, if you use the translate button — private, never exported or committed |
 | `redaccion.json` | the instructions, style example and model of *Rewrite formally* — never exported or committed |
+| `rubricas.json` | your rubrics (criteria, weights and levels) — what you scored with them is in `biblioteca.json` |
 | `cache/` | thumbnails already generated — safe to delete, it rebuilds |
 
 Nothing is lost without a warning: a `biblioteca.json` that cannot be read is

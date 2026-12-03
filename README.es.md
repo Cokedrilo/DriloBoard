@@ -731,6 +731,15 @@ El botón **Light / Dark** de arriba a la derecha, el menú *View* o `Ctrl+T`
 cambian toda la aplicación, editor incluido. Se recuerda al cerrar; la
 primera vez sigue al tema del sistema.
 
+## Ajustes
+
+El botón **Settings** (junto a Light / Dark) o *View* ▸ *Settings* abre una
+ventana donde cada cambio se ve al momento: el tema, el **color de acento**, el
+**fondo de la vista previa y de las miniaturas** (negro, gris, blanco o el que
+quieras), qué casillas, botones y partes de las columnas laterales **se ven** y el
+tamaño de la interfaz. Esconder algo no borra nada, un filtro que escondes se
+apaga y *Restore defaults* devuelve los colores originales y todo a la vista.
+
 ## Deshacer
 
 `Ctrl+Z` deshace, `Ctrl+Y` (o `Ctrl+Mayús+Z`) rehace, y funciona en **toda la

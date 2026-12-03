@@ -429,6 +429,81 @@ def theme_color(clave: str) -> str:
     return THEMES[_theme][clave]
 
 
+# --- lo que se cambia en Settings: colores y que partes de la ventana se ven ---
+BASE_THEMES = {k: dict(v) for k, v in THEMES.items()}      # los de fabrica
+ACCENT_PRESETS = (("Orange", None), ("Blue", "#3b9dff"), ("Green", "#3fbf6f"),
+                  ("Pink", "#f2549b"), ("Purple", "#9b7bf0"), ("Red", "#ef5b52"),
+                  ("Teal", "#23b5b0"), ("Graphite", "#9aa0ab"))
+BACKDROP_PRESETS = (("Theme", None), ("Black", "#000000"), ("Dark grey", "#333333"),
+                    ("Mid grey", "#777777"), ("White", "#ffffff"))
+UI_COLORS = ("accent", "canvas", "grid")
+# las partes que se pueden esconder: (grupo, [(clave, como se llama)])
+UI_PARTS = (
+    ("Above the thumbnails", (("preview", "Preview below"),
+                              ("unassigned", "Uncategorised only"),
+                              ("removed", "Show removed"), ("images", "Images"),
+                              ("videos", "Videos"), ("sounds", "Sounds"),
+                              ("autoplay", "Autoplay"), ("names", "Names"),
+                              ("blind", "Blind"), ("grades", "Grades"), ("time", "Time"),
+                              ("size", "Size slider"))),
+    ("Below the thumbnails", (("select", "All and None"),
+                              ("marks", "Mark A, Mark B and Compare"),
+                              ("edit", "Edit\u2026"), ("export", "Export\u2026"),
+                              ("assign", "Assign to category"))),
+    ("Left column", (("subfolders", "Include subfolders"), ("folder_sort", "Folder order"),
+                     ("progress", "Marking progress"))),
+    ("Right column", (("search", "Search files"), ("categories", "Categories"),
+                      ("note_panel", "Grade and comment"),
+                      ("export_notes", "Export to a document\u2026"))),
+)
+UI_PART_KEYS = tuple(k for _g, partes in UI_PARTS for k, _n in partes)
+
+
+def clean_ui(crudo) -> dict:
+    """Los ajustes de la interfaz leidos de la biblioteca, sin nada raro."""
+    crudo = crudo if isinstance(crudo, dict) else {}
+    out = {}
+    for clave in UI_COLORS:
+        v = crudo.get(clave)
+        out[clave] = (v.lower() if isinstance(v, str)
+                      and re.fullmatch(r"#[0-9a-fA-F]{6}", v) else None)
+    v = crudo.get("hidden")
+    out["hidden"] = [k for k in UI_PART_KEYS if isinstance(v, list) and k in v]
+    return out
+
+
+def _mix(a: str, b: str, parte_a: float) -> str:
+    x, y = QColor(a), QColor(b)
+    return QColor(*(round(i * parte_a + j * (1 - parte_a))
+                    for i, j in ((x.red(), y.red()), (x.green(), y.green()),
+                                 (x.blue(), y.blue())))).name()
+
+
+def ink_on(color: str) -> str:
+    """Tinta oscura o clara, la que se lea sobre ese color."""
+    c = QColor(color)
+    claro = 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue() > 140
+    return "#1b1b1d" if claro else "#ffffff"
+
+
+def set_theme_colors(ui: dict):
+    """Rehace los dos temas: los de fabrica con los colores elegidos encima."""
+    for nombre, base in BASE_THEMES.items():
+        t = dict(base)
+        acento = ui.get("accent")
+        if acento:
+            t.update(accent=acento, select=acento, on_accent=ink_on(acento),
+                     accent_hover=_mix(acento, "#ffffff" if nombre == "dark" else "#000000",
+                                       0.82),
+                     accent_soft=_mix(acento, t["bg"], 0.28))
+        if ui.get("canvas"):
+            t["canvas"] = ui["canvas"]
+        if ui.get("grid"):
+            t["grid"] = ui["grid"]
+            t["grid_text"] = ink_on(ui["grid"])
+        THEMES[nombre].update(t)
+
+
 def cache_dir() -> Path:
     """Cache de miniaturas junto al programa, para que sea portable de verdad.
 
@@ -12660,7 +12735,8 @@ def ui_assets(nombre: str) -> Path:
     El QSS solo sabe de imagenes en disco, asi que se dibujan una vez por tema
     en una carpeta temporal."""
     t = THEMES[nombre]
-    carpeta = Path(tempfile.gettempdir()) / "driloboard-ui" / nombre
+    carpeta = (Path(tempfile.gettempdir()) / "driloboard-ui"
+               / ("%s-%s-%s" % (nombre, t["on_accent"][1:], t["dim"][1:])))
     carpeta.mkdir(parents=True, exist_ok=True)
     for archivo, color, forma in (("check.png", t["on_accent"], "check"),
                                   ("chevron.png", t["dim"], "chevron")):
@@ -13270,6 +13346,14 @@ def tool_icon(kind: str, size: int = 20) -> QIcon:
         for y in (m + 3.5, size / 2, M - 3.5):
             p.drawLine(QPointF(m + 0.8, y), QPointF(m + 2.4, y))
             p.drawLine(QPointF(M - 2.4, y), QPointF(M - 0.8, y))
+    elif kind == "gear":                        # una rueda dentada
+        c = size / 2
+        for i in range(8):
+            a = i * math.pi / 4
+            p.drawLine(QPointF(c + math.cos(a) * 4.6, c + math.sin(a) * 4.6),
+                       QPointF(c + math.cos(a) * 6.6, c + math.sin(a) * 6.6))
+        p.drawEllipse(QPointF(c, c), 4.6, 4.6)
+        p.drawEllipse(QPointF(c, c), 1.6, 1.6)
     elif kind == "picture":                     # un cuadro con monte y sol
         p.drawRoundedRect(QRectF(m, m + 1, M - m, M - m - 2), 1.5, 1.5)
         p.drawPolyline([QPointF(m + 1.5, M - 3), QPointF(m + 5, m + 6.5),
@@ -16487,6 +16571,20 @@ stick and your classification travels with it.</p>
 <b>[[theme]]</b> switch the whole window, editor included. DriloBoard remembers
 your choice; the first time it follows the system.</p>
 
+<h3>Settings</h3>
+<p>The <b>Settings</b> button next to Light / Dark, or <b>View ▸ Settings</b>, opens a
+window where every change shows at once:</p>
+<ul>
+<li><b>Colours</b>: the theme, the <b>accent</b> (ticks, sliders, main button and
+selection frame) and what is <b>behind the preview</b> and <b>behind the
+thumbnails</b> — black, grey, white or any colour of yours.</li>
+<li><b>Show in the window</b>: hide the ticks and buttons you do not use, parts of the
+side columns, or a whole column. Nothing is deleted, and a filter you hide is switched
+off.</li>
+<li><b>Interface size</b>, and <b>Restore defaults</b> to get the original colours with
+everything in sight.</li>
+</ul>
+
 <h3>Side panels and window size</h3>
 <p>The thin strip at the edge of the <b>Folders</b> column and of the
 <b>Search &amp; categories</b> column folds it away, and clicking it again brings
@@ -16900,6 +16998,168 @@ class ImageViewer(QDialog):
 
 
 # --------------------------------------------------------------------------- #
+#  Settings: colores, partes de la ventana y tamano
+# --------------------------------------------------------------------------- #
+class SettingsDialog(QDialog):
+    """No es modal, y cada cambio se ve al momento en la ventana."""
+
+    def __init__(self, host):
+        super().__init__(host)
+        self.host = host
+        self.setWindowTitle("%s \u2014 Settings" % APP_NAME)
+        caja = QVBoxLayout(self)
+        zona = QScrollArea()                    # en un portatil pequeno no cabe entera
+        zona.setWidgetResizable(True)
+        zona.setFrameShape(QFrame.Shape.NoFrame)
+        dentro = QWidget()
+        lay = QVBoxLayout(dentro)
+        lay.setSpacing(6)
+        zona.setWidget(dentro)
+        caja.addWidget(zona, 1)
+
+        lay.addWidget(host.section("COLOURS"))
+        colores = QGridLayout()
+        colores.setColumnStretch(1, 1)
+        lay.addLayout(colores)
+        colores.addWidget(QLabel("Theme"), 0, 0)
+        self.cmb_theme = QComboBox()
+        self.cmb_theme.addItem("Dark", "dark")
+        self.cmb_theme.addItem("Light", "light")
+        self.cmb_theme.activated.connect(
+            lambda _i: host.set_theme(self.cmb_theme.currentData()))
+        fila = QHBoxLayout()
+        fila.addWidget(self.cmb_theme)
+        fila.addStretch(1)
+        colores.addLayout(fila, 0, 1)
+        self.swatches: dict[str, list] = {}     # color -> [(boton, valor)]
+        self.custom: dict[str, QToolButton] = {}
+        for n, (clave, titulo, muestras) in enumerate((
+                ("accent", "Accent", ACCENT_PRESETS),
+                ("canvas", "Behind the preview", BACKDROP_PRESETS),
+                ("grid", "Behind the thumbnails", BACKDROP_PRESETS)), 1):
+            colores.addWidget(QLabel(titulo), n, 0)
+            fila = QHBoxLayout()
+            fila.setSpacing(2)
+            self.swatches[clave] = []
+            for nombre, color in muestras:
+                b = QToolButton()
+                b.setCheckable(True)
+                b.setToolTip(nombre)
+                b.setAccessibleName("%s: %s" % (titulo, nombre))
+                b.setIconSize(QSize(18, 18))
+                b.clicked.connect(lambda _c=False, k=clave, v=color: host.set_ui_color(k, v))
+                self.swatches[clave].append((b, color))
+                fila.addWidget(b)
+            b = QToolButton()
+            b.setCheckable(True)
+            b.setText("Custom\u2026")
+            b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            b.clicked.connect(lambda _c=False, k=clave: self.pick(k))
+            self.custom[clave] = b
+            fila.addWidget(b)
+            fila.addStretch(1)
+            colores.addLayout(fila, n, 1)
+
+        lay.addSpacing(10)
+        lay.addWidget(host.section("SHOW IN THE WINDOW"))
+        columnas = QHBoxLayout()
+        columnas.setSpacing(24)
+        lay.addLayout(columnas)
+        self.checks: dict[str, QCheckBox] = {}
+        for grupo, partes in UI_PARTS:
+            col = QVBoxLayout()
+            col.setSpacing(5)                   # son muchas: juntas, que se vean todas
+            titulo = QLabel("<b>%s</b>" % grupo)
+            col.addWidget(titulo)
+            for clave, nombre in partes:
+                c = QCheckBox(nombre)
+                c.toggled.connect(lambda on, k=clave: host.set_ui_part(k, on))
+                self.checks[clave] = c
+                col.addWidget(c)
+            col.addStretch(1)
+            columnas.addLayout(col)
+        columnas.addStretch(1)
+        lay.addSpacing(8)
+        paneles = QHBoxLayout()
+        self.chk_left = QCheckBox("Folders panel")
+        self.chk_left.toggled.connect(host.act_panel_left.setChecked)
+        self.chk_right = QCheckBox("Search and categories panel")
+        self.chk_right.toggled.connect(host.act_panel_right.setChecked)
+        paneles.addWidget(self.chk_left)
+        paneles.addWidget(self.chk_right)
+        paneles.addStretch(1)
+        lay.addLayout(paneles)
+        nota = QLabel("Hiding something deletes nothing. A filter you hide is switched off, "
+                      "so no file stays out of sight without you seeing why.")
+        nota.setWordWrap(True)
+        themed(nota, css="color:%(dim)s;")
+        lay.addWidget(nota)
+
+        lay.addSpacing(10)
+        lay.addWidget(host.section("SIZE"))
+        fila = QHBoxLayout()
+        fila.addWidget(QLabel("Interface size (restarts DriloBoard)"))
+        self.cmb_scale = QComboBox()
+        for esc in UI_SCALES:
+            self.cmb_scale.addItem(scale_label(esc), esc)
+        self.cmb_scale.activated.connect(self._on_scale)
+        fila.addWidget(self.cmb_scale)
+        fila.addStretch(1)
+        lay.addLayout(fila)
+        lay.addStretch(1)
+
+        pie = QHBoxLayout()
+        self.b_defaults = QPushButton("Restore defaults")
+        self.b_defaults.setToolTip("The original colours, with everything in sight")
+        self.b_defaults.setAutoDefault(False)
+        self.b_defaults.clicked.connect(host.reset_ui)
+        pie.addWidget(self.b_defaults)
+        pie.addStretch(1)
+        b = QPushButton("Close")
+        b.clicked.connect(self.close)
+        pie.addWidget(b)
+        caja.addLayout(pie)
+        self.sync()
+        pantalla = host.screen().availableGeometry()
+        tam = dentro.sizeHint()
+        self.resize(*fit_to_screen(max(640, tam.width() + 70), tam.height() + 90,
+                                   (pantalla.width(), pantalla.height())))
+
+    def pick(self, clave: str):
+        actual = self.host.ui[clave] or theme_color("accent" if clave == "accent" else clave)
+        color = QColorDialog.getColor(QColor(actual), self, "Choose a colour")
+        if color.isValid():
+            self.host.set_ui_color(clave, color.name())
+        else:
+            self.sync()                         # el boton no se queda hundido
+
+    def _on_scale(self, _i):
+        self.host.set_ui_scale(self.cmb_scale.currentData())
+        self.sync()                             # si se cancelo, vuelve al de antes
+
+    def sync(self):
+        """Pone los mandos como esta la ventana."""
+        ui = self.host.ui
+        self.cmb_theme.setCurrentIndex(self.cmb_theme.findData(_theme))
+        for clave, lista in self.swatches.items():
+            puesto = ui[clave]
+            for b, color in lista:
+                b.setIcon(swatch_icon(color or BASE_THEMES[_theme][
+                    "accent" if clave == "accent" else clave]))
+                b.setChecked(color == puesto)
+            propio = puesto is not None and puesto not in [c for _b, c in lista]
+            self.custom[clave].setChecked(propio)
+            self.custom[clave].setIcon(swatch_icon(puesto) if propio else QIcon())
+        for casilla, valor in ([(c, k not in ui["hidden"]) for k, c in self.checks.items()]
+                               + [(self.chk_left, self.host.side_left.abierto),
+                                  (self.chk_right, self.host.side_right.abierto)]):
+            casilla.blockSignals(True)
+            casilla.setChecked(valor)
+            casilla.blockSignals(False)
+        self.cmb_scale.setCurrentIndex(self.cmb_scale.findData(load_ui_scale()))
+
+
+# --------------------------------------------------------------------------- #
 #  Fila de botones que se parte en dos si no cabe
 # --------------------------------------------------------------------------- #
 class WrapRow(QWidget):
@@ -17050,6 +17310,9 @@ class MainWindow(QMainWindow):
         self._prune_pool.start(PruneTask(self._prune_signals))
 
         # el tema va antes de montar nada, para que los iconos nazcan ya bien
+        self.ui = clean_ui(self._saved("ui"))           # colores y partes escondidas
+        self._settings: SettingsDialog | None = None
+        set_theme_colors(self.ui)
         apply_theme(self._saved_theme() or system_theme())
         self._build_ui()
         self._build_menu()
@@ -17057,6 +17320,7 @@ class MainWindow(QMainWindow):
         self._damaged_copy: str | None = None
         self._backed_up = False                 # biblioteca.json.bak, una vez por sesion
         self.load_state()
+        self.apply_ui_parts()               # lo escondido en Settings
         self.fit_to_screen()
         self.refresh_folders(expand_roots=True)
         self.refresh_categories()
@@ -17146,7 +17410,8 @@ class MainWindow(QMainWindow):
             "Re-read the folders from disk (%s)" % SK.text("refresh"))))
 
         orden = QHBoxLayout()
-        orden.addWidget(QLabel("Sort:"))
+        self.lbl_folder_sort = QLabel("Sort:")
+        orden.addWidget(self.lbl_folder_sort)
         self.cmb_folder_order = self._order_combo(self.on_folder_order)
         orden.addWidget(self.cmb_folder_order, 1)
         lay.addLayout(orden)
@@ -17270,7 +17535,7 @@ class MainWindow(QMainWindow):
         self.chk_time.toggled.connect(self.set_track_time)
         bar.addWidget(self.chk_time)
 
-        tam = QWidget()                 # "Size" y su barra van juntas
+        tam = self.size_box = QWidget()     # "Size" y su barra van juntas
         tam_lay = QHBoxLayout(tam)
         tam_lay.setContentsMargins(0, 0, 0, 0)
         tam_lay.addWidget(QLabel("Size"))
@@ -17369,10 +17634,10 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence.StandardKey.Redo, self, self.redo)
         extra_redo_shortcut(self, self.redo)
 
-        b_all = QPushButton("  All")
+        b_all = self.b_all = QPushButton("  All")
         themed(b_all, icon="select_all")
         b_all.clicked.connect(self.view.selectAll)
-        b_none = QPushButton("  None")
+        b_none = self.b_none = QPushButton("  None")
         themed(b_none, icon="select_none")
         b_none.clicked.connect(self.view.clearSelection)
         self.b_mark_a = QPushButton("  Mark A")
@@ -17423,7 +17688,8 @@ class MainWindow(QMainWindow):
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(3, 6, 6, 6)
-        lay.addWidget(self.section("SEARCH FILES"))
+        titulo_busca = self.section("SEARCH FILES")
+        lay.addWidget(titulo_busca)
         self.search_box = QLineEdit()
         self.search_box.setClearButtonEnabled(True)
         self.search_box.setPlaceholderText("File or folder name…")
@@ -17438,13 +17704,15 @@ class MainWindow(QMainWindow):
             "Off: only filters what the grid shows now.")
         self.chk_search_all.toggled.connect(lambda _on: self.refresh_images())
         lay.addWidget(self.chk_search_all)
+        self.search_widgets = [titulo_busca, self.search_box, self.chk_search_all]
         self._search_timer = QTimer(self)               # espera a que pares de escribir
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(200)
         self._search_timer.timeout.connect(self.refresh_images)
         self.sync_search_ui()
         lay.addSpacing(6)
-        lay.addWidget(self.section("CATEGORIES"))
+        titulo_cats = self.section("CATEGORIES")
+        lay.addWidget(titulo_cats)
 
         row = FlowLayout(llenar=True)
         b_new = QPushButton("  New")
@@ -17470,7 +17738,8 @@ class MainWindow(QMainWindow):
         lay.addLayout(row)
 
         orden = QHBoxLayout()
-        orden.addWidget(QLabel("Sort:"))
+        lbl_orden_cats = QLabel("Sort:")
+        orden.addWidget(lbl_orden_cats)
         self.cmb_cat_order = self._order_combo(self.on_category_order)
         orden.addWidget(self.cmb_cat_order, 1)
         lay.addLayout(orden)
@@ -17486,9 +17755,12 @@ class MainWindow(QMainWindow):
         self.cat_tree.itemSelectionChanged.connect(self.on_category_selected)
         self.cat_tree.itemDoubleClicked.connect(lambda *_: self.chk_only_cat.setChecked(True))
         lay.addWidget(self.cat_tree, 1)
+        self.category_widgets = [titulo_cats, b_new, b_sub, b_ren, b_del, lbl_orden_cats,
+                                 self.cmb_cat_order, self.chk_only_cat, self.cat_tree]
         self.note_panel = self._build_note_panel()
         lay.addSpacing(6)
         lay.addWidget(self.note_panel)
+        lay.addStretch(0)           # sin las categorias, lo demas se queda arriba
 
         def pista():
             self.cat_tree.placeholder = ("No categories yet",
@@ -17541,7 +17813,7 @@ class MainWindow(QMainWindow):
                 w.blockSignals(True)
                 w.setChecked(on)
                 w.blockSignals(False)
-        self.note_panel.setVisible(on)
+        self.note_panel.setVisible(on and self.part_shown("note_panel"))
         self.update_average()
         foco = QApplication.focusWidget()
         if not on and foco is not None and self.note_panel.isAncestorOf(foco):
@@ -18623,6 +18895,10 @@ class MainWindow(QMainWindow):
         if self._note_path is None:
             self.statusBar().showMessage("Choose a file first.", 4000)
             return
+        if not self.part_shown("note_panel"):
+            self.statusBar().showMessage("Grade and comment is hidden in the right column: "
+                                         "View \u25b8 Settings shows it.", 5000)
+            return
         self.note_editor.focus_grade()
 
     # ---------------- orden ----------------------------------------------- #
@@ -18802,7 +19078,7 @@ class MainWindow(QMainWindow):
     def update_progress(self):
         if not hasattr(self, "lbl_progress"):
             return
-        if not self.folders:
+        if not self.folders or not self.part_shown("progress"):
             self.lbl_progress.hide()
             return
         st = self.marking_progress()
@@ -19272,6 +19548,10 @@ class MainWindow(QMainWindow):
                        % SK.text("search"))
 
     def focus_search(self):
+        if not self.part_shown("search"):
+            self.statusBar().showMessage("The search is hidden: View \u25b8 Settings "
+                                         "shows it.", 5000)
+            return
         if _blind:
             self.statusBar().showMessage("Blind marking is on: the search is off.", 4000)
             return
@@ -19452,6 +19732,9 @@ class MainWindow(QMainWindow):
         v.addSeparator()
         a = v.addAction("Switch theme", self.toggle_theme)
         SK.bind_action(a, "theme")
+        a = v.addAction("Settings\u2026", self.show_settings)
+        a.setMenuRole(QAction.MenuRole.NoRole)      # en macOS, que no se lo lleve de aqui
+        a.setToolTip("Colours, which parts of the window are shown and the interface size")
         tam = v.addMenu("Interface size")
         tam.setToolTip("Scales the window, the menus and the dialogs. "
                        "DriloBoard restarts to apply it.")
@@ -19528,6 +19811,12 @@ class MainWindow(QMainWindow):
         self.b_help.setToolTip("How DriloBoard works (F1)")
         self.b_help.setFlat(True)
         self.b_help.clicked.connect(self.show_help)
+        self.b_settings = QPushButton("  Settings  ")
+        themed(self.b_settings, icon="gear")
+        self.b_settings.setToolTip("Colours, which parts of the window are shown and the "
+                                   "interface size")
+        self.b_settings.setFlat(True)
+        self.b_settings.clicked.connect(self.show_settings)
         self.timer_chip = TimerChip(self)
         self.statusBar().addPermanentWidget(self.timer_chip)
         self.corner = QWidget()
@@ -19535,6 +19824,7 @@ class MainWindow(QMainWindow):
         fila.setContentsMargins(0, 0, 0, 0)
         fila.setSpacing(2)
         fila.addWidget(self.b_theme)
+        fila.addWidget(self.b_settings)
         fila.addWidget(self.b_help)
         if MAC and barra.isNativeMenuBar():
             # en macOS el menu va en la barra de arriba de la pantalla, que no
@@ -19547,11 +19837,93 @@ class MainWindow(QMainWindow):
 
     # ---------------- tema claro u oscuro --------------------------------- #
     @staticmethod
-    def _saved_theme() -> str | None:
+    def _saved(clave: str):
+        """Un dato de la biblioteca que hace falta antes de montar la ventana."""
         try:
-            return json.loads(STATE_FILE.read_text(encoding="utf-8")).get("theme")
+            return json.loads(STATE_FILE.read_text(encoding="utf-8")).get(clave)
         except Exception:
             return None
+
+    def _saved_theme(self) -> str | None:
+        return self._saved("theme")
+
+    # ---------------- ajustes: colores y partes de la ventana -------------- #
+    def show_settings(self):
+        if self._settings is None:
+            self._settings = SettingsDialog(self)       # no modal: se ve al momento
+        self._settings.sync()
+        self._settings.show()
+        self._settings.raise_()
+        self._settings.activateWindow()
+
+    def _sync_settings(self):
+        if self._settings is not None:
+            self._settings.sync()
+
+    def set_ui_color(self, clave: str, color: str | None):
+        """clave: accent, canvas o grid. None: el del tema."""
+        self.ui = clean_ui(dict(self.ui, **{clave: color}))
+        self._apply_colors()
+
+    def _apply_colors(self):
+        set_theme_colors(self.ui)
+        apply_theme(_theme)
+        self._sync_theme_ui()
+        self.touch()
+
+    def set_ui_part(self, clave: str, visible: bool):
+        escondidas = set(self.ui["hidden"])
+        (escondidas.discard if visible else escondidas.add)(clave)
+        self.ui = clean_ui(dict(self.ui, hidden=list(escondidas)))
+        if not visible:
+            self._drop_hidden_filter(clave)
+        self.apply_ui_parts()
+        self._sync_settings()
+        self.touch()
+
+    def reset_ui(self):
+        self.ui = clean_ui({})
+        self.apply_ui_parts()
+        self._apply_colors()
+
+    def _drop_hidden_filter(self, clave: str):
+        """Un filtro que se esconde se apaga: si no, faltarian archivos sin que
+        se viera por que."""
+        casilla = {"unassigned": self.chk_unassigned, "removed": self.chk_removed,
+                   "categories": self.chk_only_cat}.get(clave)
+        if casilla is not None:
+            casilla.setChecked(False)
+        if clave == "search":
+            self.search_box.clear()
+            self.refresh_images()
+
+    def part_shown(self, clave: str) -> bool:
+        return clave not in self.ui["hidden"]
+
+    def _part_widgets(self) -> dict:
+        return {
+            "preview": [self.chk_preview], "unassigned": [self.chk_unassigned],
+            "removed": [self.chk_removed], "images": [self.chk_images],
+            "videos": [self.chk_videos], "sounds": [self.chk_sounds],
+            "autoplay": [self.chk_autoplay], "names": [self.chk_names],
+            "blind": [self.chk_blind], "grades": [self.chk_notes], "time": [self.chk_time],
+            "size": [self.size_box],
+            "select": [self.b_all, self.b_none],
+            "marks": [self.b_mark_a, self.b_mark_b, self.b_compare, self.lbl_marks],
+            "edit": [self.b_edit], "export": [self.b_export], "assign": [self.b_assign],
+            "subfolders": [self.chk_recursive],
+            "folder_sort": [self.lbl_folder_sort, self.cmb_folder_order],
+            "search": self.search_widgets, "categories": self.category_widgets,
+            "export_notes": [self.b_export_notes],
+        }
+
+    def apply_ui_parts(self):
+        for clave, widgets in self._part_widgets().items():
+            for w in widgets:
+                w.setVisible(self.part_shown(clave))
+        # estas dos dependen ademas de otras cosas
+        self.note_panel.setVisible(self.show_notes and self.part_shown("note_panel"))
+        self.update_progress()
 
     def set_theme(self, nombre: str):
         apply_theme(nombre)
@@ -19571,6 +19943,7 @@ class MainWindow(QMainWindow):
         self.b_theme.setToolTip("Switch to the %s theme (%s)"
                                 % ("light" if oscuro else "dark", SK.text("theme")))
         self.update_progress()              # sus colores son los del tema
+        self._sync_settings()
 
     def show_shortcuts(self):
         ShortcutsDialog(self).exec()
@@ -20711,6 +21084,7 @@ class MainWindow(QMainWindow):
             "center_splitter": self.center_split.sizes(),
             "geometry": [self.x(), self.y(), self.width(), self.height()],
             "theme": _theme,
+            "ui": self.ui,
             "images": self.show_images,
             "videos": self.show_videos,
             "sounds": self.show_sounds,
@@ -20904,6 +21278,7 @@ class MainWindow(QMainWindow):
         self.splitter.setSizes(tam)
 
     def _on_side_toggled(self, _abierto):
+        self._sync_settings()
         for a, panel in ((self.act_panel_left, self.side_left),
                          (self.act_panel_right, self.side_right)):
             if a.isChecked() != panel.abierto:
@@ -20955,6 +21330,9 @@ class MainWindow(QMainWindow):
         if self.bank_window is not None:        # se queda apuntado si estaba abierta
             self.bank_window.close()
             self.bank_window.deleteLater()
+        if self._settings is not None:
+            self._settings.close()
+            self._settings.deleteLater()
         if self.rubric_window is not None:
             self.rubric_window.close()
             self.rubric_window.deleteLater()

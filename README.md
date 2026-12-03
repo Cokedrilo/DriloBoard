@@ -317,6 +317,14 @@ The **Light / Dark** button in the top-right corner, *View ▸ theme* or
 `Ctrl+T` switch the whole application, editor included. The choice is
 remembered; the first run follows the system.
 
+**Settings**
+The **Settings** button (next to Light / Dark) or *View ▸ Settings* opens a window
+where every change shows at once: the theme, the **accent colour**, what is
+**behind the preview and the thumbnails** (black, grey, white or your own), which
+ticks, buttons and parts of the side columns are **shown**, and the interface size.
+Nothing is deleted when you hide something, a filter you hide is switched off, and
+*Restore defaults* puts the original colours and everything back.
+
 **Folding the side columns and resizing**
 The thin strip at the edge of the Folders column and of the Search & categories
 column folds it away (click again to bring it back); *View* and `Ctrl+Shift+L` /

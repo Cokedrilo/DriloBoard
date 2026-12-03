@@ -116,7 +116,8 @@ the PDF as always.
   covers every student in it. **Each file**: every file gets its own grade. **Whole
   submission**: one grade for the student, however many files there are. It depends on the
   exercise, so each folder keeps its own choice (right-click a folder ▸ *Rubric* sets it on
-  any folder, a single student included).
+  any folder, a single student included). If you added a folder and also one inside it (the
+  class and its *ENTREGA*), the rubric of the outer one covers the inner one too.
 - **Score**: click a level in each row (click again to take it away). With the window in
   front, `↑` `↓` choose the criterion and `1`–`9` give it that level and move on. Once every
   criterion has a level the grade is set: on the file, as if you had typed it, or on the

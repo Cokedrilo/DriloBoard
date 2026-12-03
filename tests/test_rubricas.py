@@ -587,6 +587,24 @@ except visor.McpError as e:
     assert "list_rubrics" in str(e)
 print("   listar, asignar y puntuar por nombre, id o posicion; los errores dicen que vale")
 
+print("11b. CARPETAS DE LA BIBLIOTECA UNA DENTRO DE OTRA")
+# FISHING DAY y FISHING DAY/ENTREGA puestas las dos: la rubrica de la de fuera
+# manda tambien en los archivos que se abren desde la de dentro
+pesca = TMP / "Pesca"
+(pesca / "ENTREGA").mkdir(parents=True)
+img.save(str(pesca / "ENTREGA" / "x.png"))
+win.add_folders([str(pesca), str(pesca / "ENTREGA")])
+app.processEvents()
+fuera, dentro = visor.canon_path(str(pesca)), visor.canon_path(str(pesca / "ENTREGA"))
+assert fuera in win.folders and dentro in win.folders, win.folders
+x = visor.canon_path(str(pesca / "ENTREGA" / "x.png"))
+assert win.assign_rubric(fuera, R["id"], "file")
+ctx = win.rubric_context(x)
+assert ctx["rubric"]["id"] == R["id"] and ctx["folder"] == fuera and ctx["target"] == x, ctx
+win.undo()
+assert win.rubric_context(x)["rubric"] is None
+print("   la rubrica de la carpeta de fuera llega a la de dentro")
+
 print("12. EL BOTON, EL MENU, EL VISOR GRANDE Y LA AYUDA")
 assert ed.b_rubric.text().strip() == "Rubric" and not ed.b_rubric.icon().isNull()
 win.rubric_window.close()

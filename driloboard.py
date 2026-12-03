@@ -110,7 +110,7 @@ except ImportError:                                     # pragma: no cover
     HAS_VIDEO_EXPORT = False
 
 APP_NAME = "DriloBoard"
-VERSION = "2.12.0"
+VERSION = "2.12.1"
 
 
 def app_dir() -> Path:
@@ -9570,8 +9570,9 @@ class RubricPanel(QWidget):
     def _assign(self, *_):
         if self._loading or self.ctx.get("home") is None:
             return
-        self.host.assign_rubric(self.ctx["home"], self.cmb_rubric.currentData() or None,
-                                self.cmb_scope.currentData())
+        if not self.host.assign_rubric(self.ctx["home"], self.cmb_rubric.currentData() or None,
+                                       self.cmb_scope.currentData()):
+            self.refresh()          # nada cambio: que el menu vuelva a decir lo que hay
 
     def _pick(self, cid: str, lid: str, alternar: bool = True):
         if not self.ctx.get("target"):
@@ -16383,7 +16384,9 @@ students does. Without Claude, <b>New…</b> builds one by hand in the same edit
 class folder and covers every student in it. <b>Each file</b> gives every file its own
 grade; <b>Whole submission</b> gives one grade to the student, however many files there
 are. It depends on the exercise: each folder has its own choice (right-click a folder ▸
-<i>Rubric</i> to set it on any folder, a single student included).</li>
+<i>Rubric</i> to set it on any folder, a single student included). If you added a folder
+and also one inside it (the class and its <i>ENTREGA</i>), the rubric of the outer one
+covers the inner one too.</li>
 <li><b>Score</b>: click a level in each row (click it again to take it away). With the
 window in front, <b>↑ ↓</b> choose the criterion and <b>1</b>–<b>9</b> give it that
 level and move on to the next. When every criterion has a level, the grade is set: on
@@ -17932,9 +17935,13 @@ class MainWindow(QMainWindow):
 
     def rubric_assignment(self, carpeta: str) -> tuple[str, dict] | None:
         """(carpeta, {rubric, scope}) de la rubrica que manda en esa carpeta: la
-        suya o la de la carpeta mas cercana por encima, dentro de la biblioteca."""
+        suya o la de la carpeta mas cercana por encima, dentro de la biblioteca.
+        Sube hasta la carpeta de la biblioteca mas exterior: si estan puestas una
+        dentro de otra (FISHING DAY y FISHING DAY/ENTREGA), la de fuera tambien manda."""
         d = os.path.normpath(carpeta)
-        raiz = self._library_root(d)
+        raices = [os.path.normpath(f) for f in self.folders]
+        dentro = [r for r in raices if d == r or d.startswith(r.rstrip(os.sep) + os.sep)]
+        raiz = min(dentro, key=len) if dentro else None
         while True:
             a = self.folder_rubrics.get(d)
             if a and self.rubric_store.get(a["rubric"]) is not None:

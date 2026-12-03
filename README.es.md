@@ -450,7 +450,9 @@ lo que ya ves. `Intro` salta al primer resultado. En modo ciego se apaga.
     y vale para todos sus alumnos. **Each file**: cada archivo tiene su nota. **Whole
     submission**: una sola nota para el alumno, tenga los archivos que tenga. Depende del
     ejercicio, así que cada carpeta lleva lo suyo (clic derecho en una carpeta ▸ *Rubric*
-    para ponerla en cualquiera, también en la de un solo alumno).
+    para ponerla en cualquiera, también en la de un solo alumno). Si has añadido una
+    carpeta y también otra de dentro (la clase y su *ENTREGA*), la rúbrica de la de fuera
+    vale también para la de dentro.
   - **Puntuar**: un clic en un nivel de cada fila (otro clic lo quita). Con la ventana
     delante, `↑` `↓` eligen el criterio y `1`–`9` le dan ese nivel y pasan al siguiente.
     Con todos los criterios puntuados se pone la nota: en el archivo, como si la hubieras

@@ -186,6 +186,16 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
 
   ![Comparando dos láminas con el deslizador de opacidad](docs/compare.png)
 
+- **Qué se lista**: tres casillas sobre las miniaturas, *Images* (**puesta por
+  defecto**, con los GIF), *Videos* y *Sounds* (**apagadas por defecto**). Se
+  recuerdan al cerrar. Con *Images* quitada, las carpetas no se marcan solas como
+  corregidas.
+- **Sonidos** (casilla *Sounds*): al marcarla entran en la rejilla los mp3, wav,
+  m4a, flac, ogg, aiff… con una nota musical y su duración. La barra de debajo de
+  la vista previa y del visor grande reproduce y pausa (`Espacio`), mueve por el
+  sonido, lo repite (`L`, apagado de entrada), lo silencia y regula el volumen;
+  con **Autoplay** suena en cuanto lo pinchas. Se califican, comentan, clasifican
+  y se exportan tal cual; no se editan ni se comparan.
 - **Vídeos** (casilla *Videos*, **apagada por defecto**): al marcarla se buscan
   también mp4, mov, webm, mkv, avi… y entran en la rejilla con un distintivo
   ▶ y su duración. La casilla se recuerda al cerrar.

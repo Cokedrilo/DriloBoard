@@ -222,6 +222,9 @@ DURATION_ROLE = int(Qt.ItemDataRole.UserRole) + 2     # ms de un video, o None
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".mpg",
               ".mpeg", ".ogv", ".3gp", ".flv", ".mts", ".m2ts"}
 VIDEO_THUMB_TIMEOUT_MS = 8000        # un video que no da fotograma en este tiempo, falla
+# Solo se buscan si esta marcada la casilla "Sounds"
+AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".oga", ".opus",
+              ".aif", ".aiff", ".wma"}
 # Los GIF son imagenes (salen siempre), pero en la vista previa y en el visor
 # grande se animan, con su barra de fotogramas
 GIF_EXTS = {".gif"}
@@ -457,6 +460,49 @@ def supported_exts() -> set[str]:
 
 def is_video(path: str | None) -> bool:
     return bool(path) and os.path.splitext(path)[1].lower() in VIDEO_EXTS
+
+
+def is_audio(path: str | None) -> bool:
+    return bool(path) and os.path.splitext(path)[1].lower() in AUDIO_EXTS
+
+
+def is_image(path: str | None) -> bool:
+    """Lo que no es video ni sonido (los GIF cuentan como imagenes)."""
+    return bool(path) and not is_video(path) and not is_audio(path)
+
+
+def file_kind(path: str) -> str:
+    return "video" if is_video(path) else "audio" if is_audio(path) else "image"
+
+
+def audio_picture(path: str, w: int = 512, h: int = 384) -> QImage:
+    """El dibujo de un sonido, que no tiene imagen: una nota musical y su
+    formato. Sin el nombre, que en modo ciego no debe verse."""
+    img = QImage(w, h, QImage.Format.Format_RGB32)
+    img.fill(QColor("#3d4450"))
+    k = min(w / 512, h / 384)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.translate(w / 2, h / 2 - 46 * k)      # abajo va la etiqueta de la duracion
+    p.scale(k, k)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor("#e8eaee"))
+    # dos corcheas unidas
+    p.drawEllipse(QRectF(-92, 22, 70, 52))
+    p.drawEllipse(QRectF(40, -2, 70, 52))
+    p.drawRect(QRectF(-36, -92, 14, 142))
+    p.drawRect(QRectF(96, -116, 14, 142))
+    p.drawPolygon([QPointF(-36, -92), QPointF(110, -116), QPointF(110, -80),
+                   QPointF(-36, -56)])
+    f = p.font()
+    f.setPixelSize(44)
+    f.setBold(True)
+    p.setFont(f)
+    p.setPen(QColor("#aeb4c0"))
+    p.drawText(QRectF(-200, 100, 400, 60), Qt.AlignmentFlag.AlignCenter,
+               os.path.splitext(path)[1].lstrip(".").upper())
+    p.end()
+    return img
 
 
 def is_gif(path: str | None) -> bool:
@@ -1582,7 +1628,7 @@ def report_thumb(path: str, edit: dict | None, lado: int = NOTES_THUMB) -> QImag
     """
     cache = thumb_cache_file(path, edit_signature(edit))
     img = QImage(str(cache)) if cache.exists() else QImage()
-    if img.isNull() and not is_video(path):
+    if img.isNull() and is_image(path):
         reader = QImageReader(path)
         reader.setAutoTransform(True)
         tam = reader.size()
@@ -1592,6 +1638,8 @@ def report_thumb(path: str, edit: dict | None, lado: int = NOTES_THUMB) -> QImag
             reader.setScaledSize(menor)
             k = menor.width() / tam.width()
         img = apply_edit(reader.read(), scaled_edit(edit, k))
+    if img.isNull() and is_audio(path):
+        img = audio_picture(path, lado, lado * 3 // 4)
     if img.isNull():
         # un video aun sin miniatura, o un archivo que ya no esta: un hueco gris
         img = QImage(lado, lado * 3 // 4, QImage.Format.Format_RGB32)
@@ -1826,7 +1874,7 @@ def pdf_page_image(path: str, edit: dict | None, lado: int = PDF_IMG_MAX) -> QIm
     """La imagen de una pagina: con sus ediciones, reducida si es enorme y
     siempre sobre blanco (un giro libre deja esquinas transparentes)."""
     img = QImage()
-    if not is_video(path):
+    if is_image(path):
         reader = QImageReader(path)
         reader.setAutoTransform(True)
         tam = reader.size()
@@ -1840,7 +1888,7 @@ def pdf_page_image(path: str, edit: dict | None, lado: int = PDF_IMG_MAX) -> QIm
             img = img.scaled(lado, lado, Qt.AspectRatioMode.KeepAspectRatio,
                              Qt.TransformationMode.SmoothTransformation)
     if img.isNull():
-        return report_thumb(path, edit, lado // 2)      # un video, o un archivo que no esta
+        return report_thumb(path, edit, lado // 2)  # video, sonido o archivo que no esta
     fondo = QImage(img.size(), QImage.Format.Format_RGB32)
     fondo.fill(QColor("white"))
     pt = QPainter(fondo)
@@ -1923,7 +1971,7 @@ def write_selection_pdf(items: list[dict], destino: str, titulo: str, *,
     for n, it in enumerate(items):
         img = images[n] if images and images[n] is not None else \
             pdf_page_image(it["path"], it.get("edit"))
-        if before_after and not is_empty_edit(it.get("edit")) and not is_video(it["path"]):
+        if before_after and not is_empty_edit(it.get("edit")) and is_image(it["path"]):
             # la original al lado, para que el alumno vea el cambio
             img = before_after_image(pdf_page_image(it["path"], None), img, labels)
         horizontal = img.width() > img.height() * 1.15
@@ -3450,8 +3498,8 @@ class ThumbTask(QRunnable):
         img = QImage()
         if cache.exists():
             img.load(str(cache))
-        if img.isNull() and is_video(self.path):
-            # un video no se decodifica aqui: el reproductor de Qt necesita el
+        if img.isNull() and not is_image(self.path):
+            # un video (o un sonido, por su duracion) no se decodifica aqui: el reproductor de Qt necesita el
             # hilo grafico. Se le pasa al VideoThumbnailer, que la cachea igual
             self.signals.needVideo.emit(self.path, self.sig)
             return
@@ -3544,7 +3592,11 @@ class VideoThumbnailer(QObject):
     def _on_status(self, estado):
         if self._player is None:
             return
-        if estado == QMediaPlayer.MediaStatus.LoadedMedia and self._objetivo is None:
+        if estado == QMediaPlayer.MediaStatus.LoadedMedia and is_audio(self._actual[0]):
+            img = audio_picture(self._actual[0])        # solo hace falta cuanto dura
+            img.setText("drilo_duration", str(self._player.duration()))
+            self._terminar(img)
+        elif estado == QMediaPlayer.MediaStatus.LoadedMedia and self._objetivo is None:
             dur = self._player.duration()
             self._objetivo = min(2000, dur // 10) if dur > 1000 else 0
             if self._objetivo:
@@ -3587,6 +3639,8 @@ class VideoThumbnailer(QObject):
                 img.save(str(thumb_cache_file(path, sig)), "PNG")
             except Exception:
                 pass
+        elif is_audio(path):
+            img = audio_picture(path)       # sin duracion, y sin guardarla: se reintenta
         self.done.emit(path, sig, img)
         QTimer.singleShot(0, self._siguiente)
 
@@ -3811,7 +3865,10 @@ class ThumbModel(QAbstractListModel):
         # el hilo queda libre para otras miniaturas; el video sigue pendiente
         self._inflight = max(0, self._inflight - 1)
         self._pump()
-        if self.videos is None:
+        if self.videos is None and is_audio(path):
+            self._pending.discard(path)
+            self._accept(path, sig, audio_picture(path))
+        elif self.videos is None:
             self._pending.discard(path)
             self._failed.add(path)
         else:
@@ -4017,7 +4074,7 @@ class ThumbDelegate(QStyledItemDelegate):
             painter.drawEllipse(option.rect.right() - 16, y, 10, 10)
             y += 13
 
-        if is_video(path):
+        if is_video(path) or is_audio(path):
             self._video_badge(painter, opt, index)
         elif is_gif(path):
             self._gif_badge(painter, opt, index)
@@ -10622,6 +10679,51 @@ class PreviewPane(QWidget):
             w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.gif_bar.hide()
 
+        # barra de sonido: solo con un sonido puesto. Es un reproductor aparte,
+        # sin nada de fotogramas; se crea la primera vez que hace falta
+        self.sound = None
+        self.sound_out = None
+        self.showing_audio = False
+        self.audio_bar = QWidget()
+        au_lay = QHBoxLayout(self.audio_bar)
+        au_lay.setContentsMargins(6, 2, 6, 2)
+        self.b_au_play = QToolButton()
+        self.b_au_play.setAutoRaise(True)
+        self.b_au_play.setToolTip("Play / pause")
+        themed(self.b_au_play, icon="play")
+        self.b_au_play.clicked.connect(self.toggle_play)
+        au_lay.addWidget(self.b_au_play)
+        self.sld_audio = MarkSlider()
+        self.sld_audio.setToolTip("Click or drag to move through the sound")
+        self.sld_audio.valueChanged.connect(self._on_audio_seek)
+        self.sld_audio.jumped.connect(self._on_audio_jumped)
+        au_lay.addWidget(self.sld_audio, 1)
+        self.lbl_audio = QLabel("0:00 / 0:00")
+        themed(self.lbl_audio, css="color:%(caption)s;")
+        au_lay.addWidget(self.lbl_audio)
+        au_lay.addSpacing(8)
+        self.b_au_loop = boton("loop", lambda: None, au_lay)
+        self.b_au_loop.setCheckable(True)
+        self.b_au_loop.toggled.connect(self._on_audio_loop)
+        self.b_au_mute = QToolButton()
+        self.b_au_mute.setAutoRaise(True)
+        self.b_au_mute.setCheckable(True)
+        self.b_au_mute.setToolTip("Mute")
+        themed(self.b_au_mute, icon="volume")
+        self.b_au_mute.toggled.connect(self._on_audio_mute)
+        au_lay.addWidget(self.b_au_mute)
+        self.sld_au_vol = QSlider(Qt.Orientation.Horizontal)
+        self.sld_au_vol.setRange(0, 100)
+        self.sld_au_vol.setValue(80)
+        self.sld_au_vol.setFixedWidth(52)
+        self.sld_au_vol.setToolTip("Volume")
+        self.sld_au_vol.valueChanged.connect(self._on_audio_volume)
+        au_lay.addWidget(self.sld_au_vol)
+        for w in (self.b_au_play, self.sld_audio, self.b_au_loop, self.b_au_mute,
+                  self.sld_au_vol):
+            w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.audio_bar.hide()
+
         # el sitio de la imagen: el visor, o el editor que pone la ventana principal
         self.area = QStackedWidget()
         self.area.addWidget(self.view)
@@ -10634,6 +10736,7 @@ class PreviewPane(QWidget):
         lay.addWidget(self.review_bar)
         lay.addWidget(self.video_bar)
         lay.addWidget(self.gif_bar)
+        lay.addWidget(self.audio_bar)
         lay.addWidget(self.cmp_bar)
         lay.addLayout(bar)
         self._lay = lay
@@ -10795,8 +10898,8 @@ class PreviewPane(QWidget):
             self._paint_caption()
 
     def show_path(self, path: str | None, immediate: bool = False):
-        if (not immediate and path is not None and self.showing_video and not self.comparing
-                and path == self.path == self.loaded_path):
+        if (not immediate and path is not None and (self.showing_video or self.showing_audio)
+                and not self.comparing and path == self.path == self.loaded_path):
             # el mismo video otra vez (deshacer vuelve a elegir la fila): sin
             # recargarlo, que si no se perdia el fotograma en que estabas
             return
@@ -10816,6 +10919,7 @@ class PreviewPane(QWidget):
         if path is None:
             self.stop_video()
             self.stop_gif()
+            self.stop_audio()
             self.loaded_path = None
             self.item.setPixmap(QPixmap())
             self.caption.setText("")
@@ -10828,9 +10932,14 @@ class PreviewPane(QWidget):
         if not self.path:
             return
         if is_video(self.path) and HAS_VIDEO:
+            self.stop_audio()
             self._load_video(self.path)
             return
         self.stop_video()
+        if is_audio(self.path) and HAS_VIDEO:
+            self._load_audio(self.path)
+            return
+        self.stop_audio()
         if is_gif(self.path):
             if self.showing_gif and self.gif.path == self.path:
                 # el mismo GIF (otra edicion, o Z de antes/despues): sin
@@ -10919,6 +11028,117 @@ class PreviewPane(QWidget):
                            "GIF, %d frames%s"
                            % (self.gif.count, "   (scaled down to be able to show it)"
                               if self.gif.reduced else ""))
+
+    # --- sonido ------------------------------------------------------------
+    def _ensure_sound(self):
+        if self.sound is not None:
+            return
+        self.sound = QMediaPlayer(self)
+        self.sound_out = QAudioOutput(self)
+        self.sound.setAudioOutput(self.sound_out)
+        self.sound.durationChanged.connect(self._on_audio_duration)
+        self.sound.positionChanged.connect(self._on_audio_position)
+        self.sound.playbackStateChanged.connect(self._on_audio_state)
+        self.sound.errorOccurred.connect(self._on_audio_error)
+        self._on_audio_volume(self.sld_au_vol.value())
+        self._on_audio_mute(self.b_au_mute.isChecked())
+
+    def _load_audio(self, path: str):
+        """Abre parado, o sonando si la casilla Autoplay esta puesta."""
+        self.stop_gif()
+        self._ensure_sound()
+        qt_call(self.sound, "stop")
+        self.showing_audio = True
+        self.loaded_path = path
+        self.sld_audio.blockSignals(True)
+        self.sld_audio.setRange(0, 0)
+        self.sld_audio.blockSignals(False)
+        self.lbl_audio.setText("0:00 / 0:00")
+        self.item.setPixmap(QPixmap.fromImage(audio_picture(path)))
+        self.scene.setSceneRect(self.item.boundingRect())
+        self.audio_bar.show()
+        qt_call(self.sound, "setSource", ("QUrl", QUrl.fromLocalFile(path)))
+        self.sound.setLoops(-1 if self.b_au_loop.isChecked() else 1)
+        if PreviewPane.autoplay:
+            qt_call(self.sound, "play")
+        self._enable_shortcuts()
+        self._caption_audio()
+        self.fit()
+
+    def stop_audio(self):
+        """Para y suelta el archivo."""
+        if not self.showing_audio:
+            return
+        self.showing_audio = False
+        qt_call(self.sound, "stop")
+        qt_call(self.sound, "setSource", ("QUrl", QUrl()))
+        self.audio_bar.hide()
+        self._enable_shortcuts()
+
+    def audio_playing(self) -> bool:
+        return (self.sound is not None and self.sound.playbackState()
+                == QMediaPlayer.PlaybackState.PlayingState)
+
+    def _caption_audio(self):
+        dur = self.sound.duration()
+        self._show_caption(self.loaded_path,
+                           os.path.splitext(self.loaded_path)[1].lstrip(".").upper(),
+                           format_duration(dur) if dur > 0 else "opening…")
+
+    def _audio_label(self, ms: int):
+        formato = "%s / %s"
+        dur = format_duration(self.sound.duration())
+        self.lbl_audio.setText(formato % (format_duration(ms), dur))
+        steady_width(self.lbl_audio, formato % (dur, dur))
+
+    def _on_audio_duration(self, ms: int):
+        if not self.showing_audio:
+            return
+        self.sld_audio.blockSignals(True)
+        self.sld_audio.setRange(0, max(0, ms))
+        self.sld_audio.blockSignals(False)
+        self._audio_label(self.sound.position())
+        self._caption_audio()
+
+    def _on_audio_position(self, ms: int):
+        if not self.showing_audio or self.sld_audio.isSliderDown():
+            return
+        self.sld_audio.blockSignals(True)
+        self.sld_audio.setValue(ms)
+        self.sld_audio.blockSignals(False)
+        self._audio_label(ms)
+
+    def _on_audio_seek(self, ms: int):
+        if self.showing_audio:
+            qt_call(self.sound, "setPosition", ("qint64", int(ms)))
+            self._audio_label(ms)
+
+    def _on_audio_jumped(self):
+        """Clic en la barra, lejos del tirador: va alli y suena desde ahi."""
+        if self.showing_audio and not self.audio_playing():
+            qt_call(self.sound, "play")
+
+    def _on_audio_state(self, _estado):
+        themed(self.b_au_play, icon="pause" if self.audio_playing() else "play")
+
+    def _on_audio_loop(self, on: bool):
+        if self.sound is not None:
+            self.sound.setLoops(-1 if on else 1)
+
+    def _on_audio_mute(self, silencio: bool):
+        if self.sound_out is not None:
+            qt_call(self.sound_out, "setMuted", ("bool", bool(silencio)))
+        themed(self.b_au_mute, icon="mute" if silencio else "volume")
+
+    def _on_audio_volume(self, v: int):
+        if self.sound_out is not None:
+            qt_call(self.sound_out, "setVolume", ("float", float(v / 100.0)))
+
+    def _on_audio_error(self, _error, texto: str):
+        if self.showing_audio:
+            path = self.loaded_path
+            self.say_caption(lambda: "%sCould not play %s: %s" % (
+                self.prefix, shown_name(path) or "this file", scrub_name(texto, path)))
 
     # --- video -------------------------------------------------------------
     def _ensure_player(self):
@@ -11324,9 +11544,10 @@ class PreviewPane(QWidget):
         fotograma y los de bucle (los fotogramas clave son solo de video)."""
         for id, atajo in zip(self._shortcut_ids, self._video_shortcuts):
             atajo.setEnabled(self.showing_video
-                             or (self.showing_gif and id in self.GIF_SHORTCUTS))
-        self.space_shortcut.setEnabled(bool(self.own_space
-                                            and (self.showing_video or self.showing_gif)))
+                             or (self.showing_gif and id in self.GIF_SHORTCUTS)
+                             or (self.showing_audio and id == "loop"))
+        self.space_shortcut.setEnabled(bool(self.own_space and (
+            self.showing_video or self.showing_gif or self.showing_audio)))
 
     # --- anotar: comentarios y dibujos sobre un fotograma --------------------
     #  Cada anotacion es del fotograma en que se hizo (su ms, como un fotograma
@@ -11807,6 +12028,8 @@ class PreviewPane(QWidget):
             self.b_gif_loop.toggle()
         elif self.showing_video:
             self.b_loop.toggle()
+        elif self.showing_audio:
+            self.b_au_loop.toggle()
 
     def set_gif_loop(self, on: bool):
         self.gif_loop_on = bool(on)
@@ -11972,7 +12195,7 @@ class PreviewPane(QWidget):
         """Clic en el video: el foco sale de las cajas de texto y se reproduce
         / pausa. Con una herramienta de anotar puesta, el clic es de la
         herramienta (el overlay lo recoge antes, y tambien suelta el foco)."""
-        if not (self.showing_video or self.showing_gif):
+        if not (self.showing_video or self.showing_gif or self.showing_audio):
             return
         if self.showing_video and self.overlay is not None and self.overlay.tool:
             return
@@ -11983,6 +12206,14 @@ class PreviewPane(QWidget):
         if self.showing_gif:
             self.gif.toggle()
             self._gif_state()
+            return
+        if self.showing_audio:
+            if self.audio_playing():
+                qt_call(self.sound, "pause")
+                return
+            if self.sound.mediaStatus() == QMediaPlayer.MediaStatus.EndOfMedia:
+                qt_call(self.sound, "setPosition", ("qint64", 0))
+            qt_call(self.sound, "play")
             return
         if not self.showing_video or self.player is None:
             return
@@ -12131,6 +12362,8 @@ class PreviewPane(QWidget):
         self.cache.hold(True)                   # oculto no hace falta seguir leyendo
         if self.is_playing():
             qt_call(self.player, "pause")                 # oculto no deberia seguir sonando
+        if self.audio_playing():
+            qt_call(self.sound, "pause")
         if self.showing_gif and self.gif.playing:
             self.gif.pause()                    # ni gastando en fotogramas que no se ven
             self._gif_resume = True
@@ -12148,6 +12381,7 @@ class PreviewPane(QWidget):
     def compare(self, path_a: str, path_b: str, opacity: int | None = None):
         self._timer.stop()
         self.stop_video()
+        self.stop_audio()
         self.stop_gif()                         # se compara su primer fotograma
         if self.notes_box is not None:
             self.notes_box.set_path(None)       # dos archivos: la nota no es de ninguno
@@ -13036,6 +13270,19 @@ def tool_icon(kind: str, size: int = 20) -> QIcon:
         for y in (m + 3.5, size / 2, M - 3.5):
             p.drawLine(QPointF(m + 0.8, y), QPointF(m + 2.4, y))
             p.drawLine(QPointF(M - 2.4, y), QPointF(M - 0.8, y))
+    elif kind == "picture":                     # un cuadro con monte y sol
+        p.drawRoundedRect(QRectF(m, m + 1, M - m, M - m - 2), 1.5, 1.5)
+        p.drawPolyline([QPointF(m + 1.5, M - 3), QPointF(m + 5, m + 6.5),
+                        QPointF(m + 7.5, M - 5), QPointF(m + 9.5, m + 7.5),
+                        QPointF(M - 1.5, M - 3)])
+        p.drawEllipse(QPointF(M - 4, m + 4.5), 1.1, 1.1)
+    elif kind == "sound":                       # dos corcheas unidas
+        p.drawLine(QPointF(m + 3.5, M - 2.5), QPointF(m + 3.5, m + 2))
+        p.drawLine(QPointF(M - 1, M - 4.5), QPointF(M - 1, m))
+        p.drawLine(QPointF(m + 3.5, m + 2), QPointF(M - 1, m))
+        p.setBrush(tinta)
+        p.drawEllipse(QPointF(m + 1.6, M - 2.2), 1.9, 1.5)
+        p.drawEllipse(QPointF(M - 2.9, M - 4.2), 1.9, 1.5)
     elif kind == "grade":                       # una estrella
         estrella = []
         for i in range(10):
@@ -16254,6 +16501,20 @@ buttons wrap onto another line, and the side columns scroll if they do not fit.<
 it, after saving your library, and remembers the size. The window never opens
 larger than your screen.</p>
 
+<h3>Images, Videos and Sounds</h3>
+<ul>
+<li>The three ticks above the thumbnails choose <b>what is listed</b>: <b>Images</b>
+(on by default, GIFs included), <b>Videos</b> and <b>Sounds</b> (off by default). Each
+is remembered. While <i>Images</i> is off, folders are not ticked as done on their
+own.</li>
+<li><b>Sounds</b> (mp3, wav, m4a, flac, ogg, aiff…) show a musical note with their
+duration. The bar under the preview and the large window plays and pauses
+(<b>Space</b>), moves through the sound, loops it (<b>[[loop]]</b>, off by default),
+mutes and sets the volume; <b>Autoplay</b> starts a sound as soon as you click it.</li>
+<li>Sounds take grades, comments and categories, and <i>Export…</i> copies them as
+they are. They cannot be edited or compared.</li>
+</ul>
+
 <h3>Videos</h3>
 <ul>
 <li>Tick <b>Videos</b> above the thumbnails to also list video files (mp4,
@@ -16550,6 +16811,7 @@ class ImageViewer(QDialog):
         QShortcut(QKeySequence(Qt.Key.Key_Space), self,
                   lambda: self.pane.toggle_play()
                   if self.pane.showing_video or self.pane.showing_gif
+                  or self.pane.showing_audio
                   else self.step(1))
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.close)
         QShortcut(QKeySequence("F"), self, self._toggle_full)
@@ -16612,6 +16874,7 @@ class ImageViewer(QDialog):
 
     def done(self, r):
         self.pane.stop_video()                  # que no siga sonando al cerrar
+        self.pane.stop_audio()
         self.pane.stop_gif()
         if self.pane.notes_box is not None:     # lo escrito se guarda, y el editor se va
             self.pane.notes_box.commit()
@@ -16718,7 +16981,9 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("%s %s" % (APP_NAME, VERSION))
         self.resize(1500, 900)
         self.image_exts = supported_exts()
+        self.show_images = True                      # la casilla "Images", puesta
         self.show_videos = False                     # la casilla "Videos", apagada
+        self.show_sounds = False                     # la casilla "Sounds", apagada
         self.exts = set(self.image_exts)
 
         self.folders: list[str] = []
@@ -16941,6 +17206,13 @@ class MainWindow(QMainWindow):
         self.chk_removed.toggled.connect(self.refresh_images)
         bar.addWidget(self.chk_removed)
 
+        self.chk_images = QCheckBox("Images")
+        themed(self.chk_images, icon="picture")
+        self.chk_images.setChecked(True)
+        self.chk_images.setToolTip("List the image files (GIFs included)")
+        self.chk_images.toggled.connect(self.on_images)
+        bar.addWidget(self.chk_images)
+
         self.chk_videos = QCheckBox("Videos")
         themed(self.chk_videos, icon="film")
         if HAS_VIDEO:
@@ -16953,9 +17225,21 @@ class MainWindow(QMainWindow):
         self.chk_videos.toggled.connect(self.on_videos)
         bar.addWidget(self.chk_videos)
 
+        self.chk_sounds = QCheckBox("Sounds")
+        themed(self.chk_sounds, icon="sound")
+        if HAS_VIDEO:
+            self.chk_sounds.setToolTip("Also look for sound files (mp3, wav, m4a, flac, "
+                                       "ogg\u2026) and play them in the preview")
+        else:
+            self.chk_sounds.setEnabled(False)
+            self.chk_sounds.setToolTip("Sound needs Qt's multimedia module:\n"
+                                       "pip install PySide6-Addons")
+        self.chk_sounds.toggled.connect(self.on_sounds)
+        bar.addWidget(self.chk_sounds)
+
         self.chk_autoplay = QCheckBox("Autoplay")
         themed(self.chk_autoplay, icon="autoplay")
-        self.chk_autoplay.setToolTip("Play a video as soon as you click it")
+        self.chk_autoplay.setToolTip("Play a video or a sound as soon as you click it")
         self.chk_autoplay.setEnabled(HAS_VIDEO)
         self.chk_autoplay.toggled.connect(self.set_autoplay)
         bar.addWidget(self.chk_autoplay)
@@ -18545,6 +18829,8 @@ class MainWindow(QMainWindow):
     def auto_check_folders(self) -> bool:
         """Marca sola cada carpeta la PRIMERA vez que todos sus archivos tienen
         nota. Despues manda el usuario: si la desmarca, no se vuelve a marcar."""
+        if not self.show_images:
+            return False        # solo se ve una parte: no da la carpeta por corregida
         cambio = False
 
         def visita(node):
@@ -18896,10 +19182,9 @@ class MainWindow(QMainWindow):
                     if p not in seen:
                         seen.add(p)
                         paths.append(p)
-        if not self.show_videos:
-            # un video clasificado cuando la casilla estaba puesta no asoma
-            # por una categoria al quitarla
-            paths = [p for p in paths if not is_video(p)]
+        # un archivo clasificado cuando su casilla estaba puesta no asoma
+        # por una categoria al quitarla
+        paths = [p for p in paths if self.kind_shown(p)]
         if self.removed and not self.chk_removed.isChecked():   # lo quitado no se ve
             paths = [p for p in paths if p not in self.removed]
         if self.chk_unassigned.isChecked():
@@ -18913,7 +19198,7 @@ class MainWindow(QMainWindow):
                         if p not in vistos:
                             vistos.add(p)
                             todo.append(p)
-                paths = [p for p in todo if (self.show_videos or not is_video(p))
+                paths = [p for p in todo if self.kind_shown(p)
                          and (p not in self.removed or self.chk_removed.isChecked())]
             paths = [p for p in paths if matches_search(p, terms)]
         self.model.set_paths(paths)
@@ -18923,15 +19208,20 @@ class MainWindow(QMainWindow):
             self.preview.show_path(None)
         self.sync_note_panel()
         videos = sum(1 for p in paths if is_video(p))
-        texto = "%d images" % (len(paths) - videos)
+        sonidos = sum(1 for p in paths if is_audio(p))
+        partes = []
+        if self.show_images:
+            partes.append("%d images" % (len(paths) - videos - sonidos))
         quitados = sum(1 for p in paths if p in self.removed)
         if quitados:
-            texto += "  \u00b7  %d removed" % quitados
+            partes.append("%d removed" % quitados)
         if videos:
-            texto += "  ·  %d video%s" % (videos, "" if videos == 1 else "s")
+            partes.append("%d video%s" % (videos, "" if videos == 1 else "s"))
+        if sonidos:
+            partes.append("%d sound%s" % (sonidos, "" if sonidos == 1 else "s"))
         if terms:
-            texto += "  ·  search"
-        self.lbl_count.setText(texto)
+            partes.append("search")
+        self.lbl_count.setText("  \u00b7  ".join(partes) or "0 files")
         self.update_progress()
         if hasattr(self, "_panel_timer"):
             self._panel_timer.start()
@@ -19003,19 +19293,52 @@ class MainWindow(QMainWindow):
         PreviewPane.autoplay = bool(on) and HAS_VIDEO
         self.touch()
 
+    def on_images(self, on: bool):
+        self.set_show_images(on)
+        self.refresh_folders()
+        self.refresh_images()
+        self.touch()
+
     def on_videos(self, on: bool):
         self.set_show_videos(on)
         self.refresh_folders()
         self.refresh_images()
         self.touch()
 
+    def on_sounds(self, on: bool):
+        self.set_show_sounds(on)
+        self.refresh_folders()
+        self.refresh_images()
+        self.touch()
+
+    def set_show_images(self, on: bool):
+        self.show_images = bool(on)
+        self._kinds_changed()
+
     def set_show_videos(self, on: bool):
-        """Cambia lo que se busca en disco; los recuentos se rehacen."""
         self.show_videos = bool(on) and HAS_VIDEO
-        self.exts = set(self.image_exts) | (VIDEO_EXTS if self.show_videos else set())
+        self._kinds_changed()
+
+    def set_show_sounds(self, on: bool):
+        self.show_sounds = bool(on) and HAS_VIDEO
+        self._kinds_changed()
+
+    def kind_shown(self, path: str) -> bool:
+        """Si la casilla de su tipo (Images, Videos, Sounds) esta puesta."""
+        if is_video(path):
+            return self.show_videos
+        if is_audio(path):
+            return self.show_sounds
+        return self.show_images
+
+    def _kinds_changed(self):
+        """Cambia lo que se busca en disco; los recuentos se rehacen."""
+        self.exts = ((set(self.image_exts) if self.show_images else set())
+                     | (VIDEO_EXTS if self.show_videos else set())
+                     | (AUDIO_EXTS if self.show_sounds else set()))
         self._tree_cache.clear()
         self._files_cache.clear()
-        if not self.show_videos and is_video(self.preview.path):
+        if self.preview.path and not self.kind_shown(self.preview.path):
             self.preview.show_path(None)
 
     def on_icon_size(self, px: int):
@@ -19549,6 +19872,9 @@ class MainWindow(QMainWindow):
             # el mismo video: se repintan las marcas sin recargarlo, que si no
             # deshacer un fotograma clave te devolveria al principio
             self.preview.refresh_marks()
+        elif (self.preview.showing_audio and self.preview.loaded_path == self.preview.path
+              and self.preview.path in self.model.paths()):
+            self.preview.refresh_note()             # que siga sonando por donde iba
         elif self.preview.path:
             self.preview.show_path(self.preview.path, immediate=True)
         self._reload_panel_if_stale()
@@ -19804,7 +20130,7 @@ class MainWindow(QMainWindow):
         pv = self.preview
         if pv.comparing:
             pv.compare(pv.path, pv.path_b, pv.sld_opacity.value())
-        elif pv.path and not is_video(pv.path):
+        elif is_image(pv.path):
             pv.show_path(pv.path, immediate=True)
         self.statusBar().showMessage("BEFORE \u2014 original, no edits (release Z)"
                                      if activo else "", 0)
@@ -19839,9 +20165,9 @@ class MainWindow(QMainWindow):
         if not path:
             self.statusBar().showMessage("Pick an image first.", 4000)
             return
-        if is_video(path):
+        if not is_image(path):
             self.statusBar().showMessage(
-                "Videos can be played, sorted and exported, but not edited.", 5000)
+                "Videos and sounds can be played, sorted and exported, but not edited.", 5000)
             return
         self.edit_somewhere(path)
 
@@ -19881,7 +20207,7 @@ class MainWindow(QMainWindow):
         if not self.chk_preview.isChecked() or self.preview.comparing or self._closing:
             return None
         path = self.current_image_path()
-        if not path or is_video(path) or is_gif(path) or path in self._editors:
+        if not is_image(path) or is_gif(path) or path in self._editors:
             return None
         return path if os.path.isfile(path) else None
 
@@ -20050,7 +20376,7 @@ class MainWindow(QMainWindow):
             self._sync_panel()
 
     def open_adjust(self):
-        sel = [p for p in self.selected_images() if not is_video(p)]
+        sel = [p for p in self.selected_images() if is_image(p)]
         if not sel:
             self.statusBar().showMessage("Pick an image first.", 4000)
             return
@@ -20073,10 +20399,10 @@ class MainWindow(QMainWindow):
 
     def quick_edit(self, cambio: str):
         """Rotar o voltear de golpe todo lo seleccionado, sin abrir el editor."""
-        sel = [p for p in self.selected_images() if not is_video(p)]
+        sel = [p for p in self.selected_images() if is_image(p)]
         if not sel:
             if self.selected_images():
-                self.statusBar().showMessage("Videos cannot be edited.", 4000)
+                self.statusBar().showMessage("Videos and sounds cannot be edited.", 4000)
             return
         nombres = {"izquierda": "rotate left", "derecha": "rotate right",
                    "flip_h": "flip horizontally", "flip_v": "flip vertically",
@@ -20114,7 +20440,7 @@ class MainWindow(QMainWindow):
         hechas, fallos = 0, []
         for n, p in enumerate(sel, 1):
             destino = unique_path(os.path.join(carpeta, os.path.basename(p)))
-            if is_video(p) or (is_gif(p) and not self.is_edited(p)):
+            if not is_image(p) or (is_gif(p) and not self.is_edited(p)):
                 # un video no tiene ediciones: se copia tal cual. Un GIF sin
                 # editar, tambien: reescrito saldria un PNG sin la animacion
                 try:
@@ -20155,7 +20481,7 @@ class MainWindow(QMainWindow):
         if not path:
             self.statusBar().showMessage("Pick an image first.", 4000)
             return
-        if is_video(path):
+        if not is_image(path):
             self.statusBar().showMessage("A/B comparison works with images only.", 5000)
             return
         otro = "B" if slot == "A" else "A"
@@ -20224,7 +20550,7 @@ class MainWindow(QMainWindow):
                     "Mark one image as A and another as B, or select two.", 6000)
                 return
             a, b = sel
-        if is_video(a) or is_video(b):
+        if not (is_image(a) and is_image(b)):
             self.statusBar().showMessage("A/B comparison works with images only.", 5000)
             return
         if not self.chk_preview.isChecked():
@@ -20247,7 +20573,7 @@ class MainWindow(QMainWindow):
         """Doble clic: una imagen se abre en el editor; un video o un GIF, que
         el editor no admite, en la ventana grande."""
         path = index.data(PATH_ROLE) if index.isValid() else None
-        if not path or is_video(path) or is_gif(path):
+        if not is_image(path) or is_gif(path):
             self.open_viewer(index)
             return
         self.edit_somewhere(path)
@@ -20309,21 +20635,21 @@ class MainWindow(QMainWindow):
                 return
             sel = [p for p in sel if p not in self.removed]
         # marcar, comparar y editar son cosa de imagenes
-        solo_videos = all(is_video(p) for p in sel)
+        sin_imagenes = not any(is_image(p) for p in sel)
         m.addSeparator()
-        if not is_video(path):
+        if is_image(path):
             m.addAction("Mark as image A", lambda: self.mark_image("A", path))
             m.addAction("Mark as image B", lambda: self.mark_image("B", path))
         if self.mark_a or self.mark_b:
             m.addAction("Clear the A/B marks", self.clear_marks)
         if self.mark_a and self.mark_b:
             m.addAction("Compare A and B (opacity)", self.compare_selected)
-        elif len(sel) == 2 and not any(is_video(p) for p in sel):
+        elif len(sel) == 2 and all(is_image(p) for p in sel):
             m.addAction("Compare the 2 selected (opacity)", self.compare_selected)
         m.addSeparator()
-        if not solo_videos:
+        if not sin_imagenes:
             ed = m.addMenu("Edit")
-            if not is_video(path):
+            if is_image(path):
                 ed.addAction("Open the editor\u2026", self.edit_current)
                 ed.addSeparator()
             ed.addAction("Rotate 90 left", lambda: self.quick_edit("izquierda"))
@@ -20385,7 +20711,9 @@ class MainWindow(QMainWindow):
             "center_splitter": self.center_split.sizes(),
             "geometry": [self.x(), self.y(), self.width(), self.height()],
             "theme": _theme,
+            "images": self.show_images,
             "videos": self.show_videos,
+            "sounds": self.show_sounds,
             "autoplay": PreviewPane.autoplay,
             "video_marks": self.video_marks,
             "video_reviews": self.video_reviews,
@@ -20484,10 +20812,15 @@ class MainWindow(QMainWindow):
         self._set_mode(self.cmb_cat_order, data.get("category_order", "manual"))
         self.recursive = bool(data.get("recursive", False))
         self.chk_recursive.setChecked(self.recursive)
-        self.chk_videos.blockSignals(True)          # el refresco viene despues
-        self.chk_videos.setChecked(bool(data.get("videos", False)) and HAS_VIDEO)
-        self.chk_videos.blockSignals(False)
+        for casilla, valor in ((self.chk_images, data.get("images", True)),
+                               (self.chk_videos, data.get("videos", False) and HAS_VIDEO),
+                               (self.chk_sounds, data.get("sounds", False) and HAS_VIDEO)):
+            casilla.blockSignals(True)              # el refresco viene despues
+            casilla.setChecked(bool(valor))
+            casilla.blockSignals(False)
+        self.set_show_images(self.chk_images.isChecked())
         self.set_show_videos(self.chk_videos.isChecked())
+        self.set_show_sounds(self.chk_sounds.isChecked())
         self.chk_autoplay.setChecked(bool(data.get("autoplay", False)) and HAS_VIDEO)
         self.chk_names.setChecked(bool(data.get("show_names", True)))
         self.set_blind(bool(data.get("blind", False)))
@@ -20627,6 +20960,7 @@ class MainWindow(QMainWindow):
             self.rubric_window.deleteLater()
         self.preview.stop_video()
         self.preview.stop_gif()
+        self.preview.stop_audio()
         if self.model.videos is not None:
             self.model.videos.clear()
         # sin esto, una miniatura a medio cargar emite sobre un objeto ya muerto
@@ -20656,7 +20990,7 @@ MCP_FRAMES_MAX = 8                          # fotogramas de un video por llamada
 MCP_SHAPES = {"arrow": "flecha", "line": "linea", "rect": "rect", "ellipse": "elipse",
               "stroke": "trazo", "text": "texto"}
 MCP_INSTRUCTIONS = (
-    "DriloBoard is a teacher's board for reviewing images and videos: folders on the left "
+    "DriloBoard is a teacher's board for reviewing images, videos and sounds: folders on the left "
     "(each folder is a student; a class folder holds one subfolder per student), thumbnails "
     "in the middle, categories on the right. Every file can carry a grade (0 to 10) and a "
     "comment, each student a general comment, each video comments and drawings on single "
@@ -20720,7 +21054,7 @@ def _mcp_tools() -> list[dict]:
             "search": {"type": "string",
                        "description": "Words that the file or folder name must contain."},
             "graded": {"type": "string", "enum": ["any", "graded", "ungraded"]},
-            "kind": {"type": "string", "enum": ["any", "image", "video"]},
+            "kind": {"type": "string", "enum": ["any", "image", "video", "audio"]},
             "include_removed": {"type": "boolean",
                                 "description": "Also the files removed from DriloBoard."},
             "limit": {"type": "integer", "description": "Default 200."},
@@ -20772,8 +21106,12 @@ def _mcp_tools() -> list[dict]:
         _mcp_tool("set_options", """Switch options of the window. Only the keys you give
                   change.""", {
             "include_subfolders": {"type": "boolean"},
+            "show_images": {"type": "boolean",
+                            "description": "Off hides the image files."},
             "show_videos": {"type": "boolean",
                             "description": "Videos are only listed when this is on."},
+            "show_sounds": {"type": "boolean",
+                            "description": "Sound files are only listed when this is on."},
             "show_grades": {"type": "boolean",
                             "description": "Off hides grades and comments everywhere."},
             "blind_marking": {"type": "boolean", "description": "Hide the file names."},
@@ -20997,8 +21335,8 @@ class McpTools:
     def _file(self, valor, que: str = "path") -> str:
         """Un archivo que DriloBoard sabe ensenar y que existe (o del que ya guarda algo)."""
         win, p = self.win, self._p(valor, que)
-        if os.path.splitext(p)[1].lower() not in (win.image_exts | VIDEO_EXTS):
-            raise McpError("Not an image or a video DriloBoard can show: %s" % p)
+        if os.path.splitext(p)[1].lower() not in (win.image_exts | VIDEO_EXTS | AUDIO_EXTS):
+            raise McpError("Not an image, video or sound DriloBoard can show: %s" % p)
         if not os.path.isfile(p) and p not in win.notes and p not in win.edits \
                 and p not in win.video_reviews:
             raise McpError("No such file: %s" % p)
@@ -21014,8 +21352,9 @@ class McpTools:
 
     def _image(self, valor, que: str = "path") -> str:
         p = self._file(valor, que)
-        if is_video(p):
-            raise McpError("That is a video; this works with images: %s" % p)
+        if not is_image(p):
+            raise McpError("That is a %s; this works with images: %s"
+                           % ("video" if is_video(p) else "sound", p))
         return p
 
     def _video(self, valor) -> str:
@@ -21070,7 +21409,7 @@ class McpTools:
     def _entry(self, p: str) -> dict:
         win = self.win
         d = {"path": p, "name": os.path.basename(p),
-             "kind": "video" if is_video(p) else "image"}
+             "kind": file_kind(p)}
         n = win.notes.get(p) or {}
         if n.get("grade") is not None:
             d["grade"] = n["grade"]
@@ -21120,7 +21459,8 @@ class McpTools:
 
     def _options(self) -> dict:
         win = self.win
-        return {"include_subfolders": win.recursive, "show_videos": win.show_videos,
+        return {"include_subfolders": win.recursive, "show_images": win.show_images,
+                "show_videos": win.show_videos, "show_sounds": win.show_sounds,
                 "video_support": HAS_VIDEO, "show_grades": win.show_notes,
                 "blind_marking": _blind, "preview": win.chk_preview.isChecked(),
                 "track_time": win.tracker.enabled, "theme": _theme}
@@ -21168,8 +21508,7 @@ class McpTools:
             paths = scan_folder(self._folder(a["folder"]), True, win.exts)
         elif a.get("category"):
             paths = subtree_images(self._cat(a["category"]))
-            if not win.show_videos:
-                paths = [p for p in paths if not is_video(p)]
+            paths = [p for p in paths if win.kind_shown(p)]
         else:
             paths = list(win.model.paths())
         if not a.get("include_removed"):
@@ -21181,8 +21520,8 @@ class McpTools:
             quiero = a["graded"] == "graded"
             paths = [p for p in paths
                      if ((win.notes.get(p) or {}).get("grade") is not None) == quiero]
-        if a.get("kind") in ("image", "video"):
-            paths = [p for p in paths if is_video(p) == (a["kind"] == "video")]
+        if a.get("kind") in ("image", "video", "audio"):
+            paths = [p for p in paths if file_kind(p) == a["kind"]]
         desde = max(0, int(a.get("offset") or 0))
         cuantos = max(1, min(2000, int(a.get("limit") or 200)))
         trozo = paths[desde:desde + cuantos]
@@ -21190,8 +21529,13 @@ class McpTools:
                "files": [self._entry(p) for p in trozo]}
         if desde + len(trozo) < len(paths):
             out["next_offset"] = desde + len(trozo)
-        if not win.show_videos:
-            out["note"] = "Videos are not listed: set_options show_videos=true lists them."
+        notas = [texto for visto, texto in (
+            (win.show_images, "Images are not listed: set_options show_images=true lists them."),
+            (win.show_videos, "Videos are not listed: set_options show_videos=true lists them."),
+            (win.show_sounds, "Sounds are not listed: set_options show_sounds=true lists them."))
+            if not visto]
+        if notas:
+            out["note"] = " ".join(notas)
         return out
 
     def _source_size(self, path: str) -> tuple[int, int]:
@@ -21228,7 +21572,7 @@ class McpTools:
                       "comment": x.get("comment", ""), "drawings": len(x.get("draw") or [])},
                      **({"hold": x["hold"]} if x.get("hold") else {}))
                 for x in win.reviews_of(p)]
-        elif d["exists"]:
+        elif d["exists"] and is_image(p):
             w, h = self._source_size(p)
             d["size"] = [w, h]
             edit = win.edits.get(p)
@@ -21289,6 +21633,9 @@ class McpTools:
         lado = max(MCP_VIEW_SIDE[0], min(MCP_VIEW_SIDE[2], lado))
         original = bool(a.get("original"))
         info = self._entry(p)
+        if is_audio(p):
+            info["note"] = "A sound: there is nothing to look at; the user plays it in the window."
+            return info
         if not is_video(p):
             img = pdf_page_image(p, None if original else win.edits.get(p), lado)
             if img.isNull():
@@ -21440,10 +21787,16 @@ class McpTools:
         win.commit_note()
         if "include_subfolders" in a:
             win.chk_recursive.setChecked(bool(a["include_subfolders"]))
+        if "show_images" in a:
+            win.chk_images.setChecked(bool(a["show_images"]))
         if "show_videos" in a:
             if a["show_videos"] and not HAS_VIDEO:
                 raise McpError("This copy of DriloBoard has no video support.")
             win.chk_videos.setChecked(bool(a["show_videos"]))
+        if "show_sounds" in a:
+            if a["show_sounds"] and not HAS_VIDEO:
+                raise McpError("This copy of DriloBoard has no sound support.")
+            win.chk_sounds.setChecked(bool(a["show_sounds"]))
         if "show_grades" in a:
             win.set_show_notes(bool(a["show_grades"]))
         if "blind_marking" in a:

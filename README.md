@@ -242,6 +242,19 @@ flips every selected image at once.
 
 ![The editor, with a plate straightened by a few degrees and annotated](docs/editor.png)
 
+**Choose what is listed**
+Three ticks above the thumbnails: *Images* (on by default, GIFs included),
+*Videos* and *Sounds* (off by default). Each is remembered. While *Images* is off,
+folders are not ticked as done on their own.
+
+**Sounds**
+Tick *Sounds* and mp3, wav, m4a, flac, ogg, aiff… files join the grid with a
+musical note and their duration. The bar under the preview and the large window
+plays and pauses (`Space`), moves through the sound, loops it (`L`, off by
+default), mutes and sets the volume; *Autoplay* starts a sound as soon as you
+click it. They take grades, comments and categories and export as they are; they
+cannot be edited or compared.
+
 **Videos too, if you want them**
 Tick *Videos* above the thumbnails (off by default) and video files — mp4, mov,
 webm, mkv, avi… — join the grid with a ▶ badge and their duration. They play

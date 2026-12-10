@@ -113,7 +113,7 @@ except ImportError:                                     # pragma: no cover
     HAS_VIDEO_EXPORT = False
 
 APP_NAME = "DriloBoard"
-VERSION = "2.15.1"
+VERSION = "2.16.0"
 
 
 def app_dir() -> Path:

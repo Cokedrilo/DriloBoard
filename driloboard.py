@@ -110,7 +110,7 @@ except ImportError:                                     # pragma: no cover
     HAS_VIDEO_EXPORT = False
 
 APP_NAME = "DriloBoard"
-VERSION = "2.12.1"
+VERSION = "2.13.0"
 
 
 def app_dir() -> Path:
@@ -533,6 +533,34 @@ def supported_exts() -> set[str]:
     return exts
 
 
+# Un archivo vacio: lo que un alumno no entrego. No esta en el disco; es un
+# hueco que guarda la biblioteca dentro de su carpeta, con su nota, para que la
+# media del alumno cuente el trabajo que falta. Va como un archivo mas con esta
+# extension, que no sale de ninguna carpeta porque no se busca en el disco.
+EMPTY_EXT = ".missing"
+EMPTY_LABEL = "Not submitted"
+
+
+def is_empty_file(path: str | None) -> bool:
+    return bool(path) and os.path.splitext(path)[1].lower() == EMPTY_EXT
+
+
+def file_name(path: str) -> str:
+    """El nombre del archivo; el de un archivo vacio, sin su extension."""
+    n = os.path.basename(path)
+    return n[:-len(EMPTY_EXT)] if is_empty_file(path) else n
+
+
+def empty_name_error(name) -> str:
+    """Por que no vale ese nombre para un archivo vacio ('' si vale)."""
+    if not isinstance(name, str) or not name.strip():
+        return "Give the empty file a name."
+    n = name.strip()
+    if any(c in n for c in '/\\:') or n.startswith(".") or len(n) > 120:
+        return "That name cannot be used: no slashes or colons, not starting with a dot."
+    return ""
+
+
 def is_video(path: str | None) -> bool:
     return bool(path) and os.path.splitext(path)[1].lower() in VIDEO_EXTS
 
@@ -542,12 +570,15 @@ def is_audio(path: str | None) -> bool:
 
 
 def is_image(path: str | None) -> bool:
-    """Lo que no es video ni sonido (los GIF cuentan como imagenes)."""
-    return bool(path) and not is_video(path) and not is_audio(path)
+    """Lo que no es video ni sonido (los GIF cuentan como imagenes). Un
+    archivo vacio tampoco: no hay nada que ensenar ni que editar."""
+    return bool(path) and not is_video(path) and not is_audio(path) \
+        and not is_empty_file(path)
 
 
 def file_kind(path: str) -> str:
-    return "video" if is_video(path) else "audio" if is_audio(path) else "image"
+    return "empty" if is_empty_file(path) else "video" if is_video(path) \
+        else "audio" if is_audio(path) else "image"
 
 
 def audio_picture(path: str, w: int = 512, h: int = 384) -> QImage:
@@ -580,6 +611,35 @@ def audio_picture(path: str, w: int = 512, h: int = 384) -> QImage:
     return img
 
 
+def empty_file_picture(w: int = 512, h: int = 384) -> QImage:
+    """El dibujo de un archivo vacio (no entregado): una hoja en blanco con
+    el borde a trazos y el aviso. Sin el nombre, como los sonidos."""
+    img = QImage(w, h, QImage.Format.Format_RGB32)
+    img.fill(QColor("#45403f"))
+    k = min(w / 512, h / 384)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.translate(w / 2, h / 2 - 40 * k)
+    p.scale(k, k)
+    # la hoja, a trazos: el sitio de lo que no llego
+    pen = QPen(QColor("#d8d2cf"), 6)
+    pen.setStyle(Qt.PenStyle.DashLine)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(QRectF(-62, -100, 124, 160), 10, 10)
+    p.setPen(QPen(QColor("#d64541"), 10, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.drawLine(QPointF(-28, -50), QPointF(28, 10))
+    p.drawLine(QPointF(28, -50), QPointF(-28, 10))
+    f = p.font()
+    f.setPixelSize(40)
+    f.setBold(True)
+    p.setFont(f)
+    p.setPen(QColor("#d8d2cf"))
+    p.drawText(QRectF(-250, 86, 500, 60), Qt.AlignmentFlag.AlignCenter, EMPTY_LABEL.upper())
+    p.end()
+    return img
+
+
 def is_gif(path: str | None) -> bool:
     return bool(path) and os.path.splitext(path)[1].lower() in GIF_EXTS
 
@@ -597,7 +657,7 @@ def apply_blind(on: bool):
 
 def shown_name(path: str | None) -> str:
     """El nombre del archivo tal como se ensena: vacio en modo ciego."""
-    return "" if _blind or not path else os.path.basename(path)
+    return "" if _blind or not path else file_name(path)
 
 
 def scrub_name(texto: str, path: str | None) -> str:
@@ -1672,7 +1732,7 @@ def notes_rows(paths: list[str], notes: dict, rubric=None) -> list[dict]:
     for p in paths:
         n = notes.get(p)
         if n:
-            filas.append({"path": p, "name": os.path.basename(p),
+            filas.append({"path": p, "name": file_name(p),
                           "folder": os.path.basename(os.path.dirname(p)),
                           "grade": n.get("grade"), "comment": n.get("comment", ""),
                           "rubric": rubric(p) if rubric else ""})
@@ -1701,6 +1761,8 @@ def report_thumb(path: str, edit: dict | None, lado: int = NOTES_THUMB) -> QImag
     reducida. Siempre sobre blanco: las esquinas que deja un giro libre no
     deben salir negras en el PDF.
     """
+    if is_empty_file(path):
+        return empty_file_picture(lado, lado * 3 // 4)
     cache = thumb_cache_file(path, edit_signature(edit))
     img = QImage(str(cache)) if cache.exists() else QImage()
     if img.isNull() and is_image(path):
@@ -1948,6 +2010,8 @@ PDF_IMG_MAX = 2400                   # lado mayor de la imagen en el PDF, en px
 def pdf_page_image(path: str, edit: dict | None, lado: int = PDF_IMG_MAX) -> QImage:
     """La imagen de una pagina: con sus ediciones, reducida si es enorme y
     siempre sobre blanco (un giro libre deja esquinas transparentes)."""
+    if is_empty_file(path):                 # lo no entregado: su hoja
+        return empty_file_picture(1024, 768)
     img = QImage()
     if is_image(path):
         reader = QImageReader(path)
@@ -3569,6 +3633,10 @@ class ThumbTask(QRunnable):
 
     @Slot()
     def run(self):
+        if is_empty_file(self.path):            # no hay archivo: su dibujo
+            self.signals.done.emit(self.path, self.sig,
+                                   empty_file_picture(THUMB_BOX, THUMB_BOX * 3 // 4))
+            return
         cache = self._cache_file()
         img = QImage()
         if cache.exists():
@@ -3834,7 +3902,7 @@ class ThumbModel(QAbstractListModel):
             return None
         path = self._paths[index.row()]
         if role == Qt.ItemDataRole.DisplayRole:
-            return os.path.basename(path) if self.names_visible else ""
+            return file_name(path) if self.names_visible else ""
         if role == Qt.ItemDataRole.ToolTipRole:
             nota = self.note_for(path)
             if not nota:
@@ -4505,6 +4573,10 @@ class PreviewTask(QRunnable):
 
     @Slot()
     def run(self):
+        if is_empty_file(self.path):
+            img = empty_file_picture(1200, 900)
+            self.signals.done.emit(self.slot, self.token, self.path, img, img.size(), False)
+            return
         reader = QImageReader(self.path)
         reader.setAutoTransform(True)
         full = reader.size()
@@ -4859,6 +4931,8 @@ class ReviewTrack(QWidget):
     siguiente"). Mide lo mismo que la barra de tiempo y usa sus cuentas."""
     jumpTo = Signal(int)                    # ms de la anotacion pinchada
     holdEdited = Signal(int, object)        # ms de la anotacion y su aguante nuevo
+    deleteOne = Signal(int)                 # ms de la anotacion a borrar
+    deleteMany = Signal()                   # abrir la lista para borrar varias
 
     EDGE = 5                                # cuanto se puede fallar al coger el borde
 
@@ -4876,7 +4950,8 @@ class ReviewTrack(QWidget):
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setToolTip("Drawings and comments of this video, each as long as it stays on "
-                        "screen. Click one to go to its frame; drag its right edge to choose "
+                        "screen. Click one to go to its frame; right-click to delete drawn "
+                        "frames; drag its right edge to choose "
                         "how many frames it lasts (all the way to the next one: until then).")
 
     def set_items(self, lista: list[dict], frame_ms: float, total_ms: float, shown):
@@ -4928,6 +5003,21 @@ class ReviewTrack(QWidget):
         if f_x + 1 >= tope and tope - f_ini > 1:
             return HOLD_NEXT
         return max(1, min(HOLD_MAX, f_x - f_ini + 1))
+
+    def contextMenuEvent(self, e):
+        """Boton derecho: borrar la anotacion pinchada, o elegir cuales."""
+        if not self.spans:
+            e.ignore()
+            return
+        i = self._bar_at(e.pos().x())
+        m = QMenu(self)
+        if i is not None:
+            a = self.lista[i]
+            m.addAction("Delete this drawn frame (frame %d)" % (a.get("frame", 0) or 0),
+                        lambda ms=a["ms"]: self.deleteOne.emit(ms))
+        m.addAction("Delete drawn frames\u2026 (%d)" % len(self.lista), self.deleteMany.emit)
+        m.exec(e.globalPos())
+        e.accept()
 
     def mousePressEvent(self, e):
         if e.button() != Qt.MouseButton.LeftButton or not self.spans:
@@ -5436,6 +5526,75 @@ class ReviewText(QPlainTextEdit):
         super().focusOutEvent(e)
 
 
+class DeleteReviewsDialog(QDialog):
+    """Elegir que fotogramas dibujados o comentados de un video se borran.
+    Sale marcado el del fotograma en que estas, si tiene."""
+
+    def __init__(self, lista: list[dict], actual_ms, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Delete drawn frames")
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("Click the frames whose drawing and comment you want to delete.\n"
+                             "%s brings them back." % keys_text("Ctrl+Z")))
+        self.lista = QListWidget()
+        for a in lista:
+            partes = [review_stamp(a["ms"], a.get("frame", 0))]
+            if a.get("draw"):
+                partes.append("\u270e drawing (%d)" % len(a["draw"]))
+            texto = (a.get("comment") or "").strip().replace("\n", " ")
+            if texto:
+                partes.append(texto if len(texto) <= 70 else texto[:69].rstrip() + "\u2026")
+            it = QListWidgetItem("   \u00b7   ".join(partes))
+            it.setData(Qt.ItemDataRole.UserRole, a["ms"])
+            # sin casilla propia: un clic en cualquier sitio de la fila la marca
+            # (con el tema, la casilla vacia apenas se ve)
+            it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+            it.setCheckState(Qt.CheckState.Checked if a["ms"] == actual_ms
+                             else Qt.CheckState.Unchecked)
+            self.lista.addItem(it)
+        self.lista.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.lista.itemChanged.connect(lambda _it: self._update())
+        self.lista.itemClicked.connect(lambda it: it.setCheckState(
+            Qt.CheckState.Unchecked if it.checkState() == Qt.CheckState.Checked
+            else Qt.CheckState.Checked))
+        lay.addWidget(self.lista, 1)
+        fila = QHBoxLayout()
+        b_todo = QPushButton("All")
+        b_todo.clicked.connect(lambda: self._mark_all(True))
+        b_nada = QPushButton("None")
+        b_nada.clicked.connect(lambda: self._mark_all(False))
+        fila.addWidget(b_todo)
+        fila.addWidget(b_nada)
+        fila.addStretch(1)
+        self.b_ok = QPushButton("Delete")
+        self.b_ok.clicked.connect(self.accept)
+        b_no = QPushButton("Cancel")
+        b_no.clicked.connect(self.reject)
+        fila.addWidget(b_no)
+        fila.addWidget(self.b_ok)
+        lay.addLayout(fila)
+        self.resize(560, min(520, 160 + 26 * len(lista)))
+        self._update()
+
+    def _mark_all(self, on: bool):
+        self.lista.blockSignals(True)
+        for i in range(self.lista.count()):
+            self.lista.item(i).setCheckState(Qt.CheckState.Checked if on
+                                             else Qt.CheckState.Unchecked)
+        self.lista.blockSignals(False)
+        self._update()
+
+    def chosen(self) -> list[int]:
+        return [self.lista.item(i).data(Qt.ItemDataRole.UserRole)
+                for i in range(self.lista.count())
+                if self.lista.item(i).checkState() == Qt.CheckState.Checked]
+
+    def _update(self):
+        n = len(self.chosen())
+        self.b_ok.setText("Delete %d" % n if n else "Delete")
+        self.b_ok.setEnabled(n > 0)
+
+
 class ReviewBar(QWidget):
     """La barra del modo anotar: herramientas de dibujo, color, grosor y
     estabilizacion; y la marca de tiempo del fotograma con su comentario. Todo
@@ -5453,6 +5612,7 @@ class ReviewBar(QWidget):
     commentTyped = Signal()                 # cada tecla; PreviewPane lo guarda con calma
     commentSubmitted = Signal()             # Intro o salir de la caja
     deleteHere = Signal()
+    deleteMany = Signal()                   # la lista para borrar varios fotogramas
     exportPdf = Signal()
     jumpTo = Signal(int)                    # ms de un comentario de la lista
 
@@ -5684,6 +5844,9 @@ class ReviewBar(QWidget):
                 texto = texto[:89].rstrip() + "…"
             act = self.menu_list.addAction(texto)
             act.triggered.connect(lambda _=False, ms=a["ms"]: self.jumpTo.emit(ms))
+        if lista:
+            self.menu_list.addSeparator()
+            self.menu_list.addAction("Delete drawn frames\u2026", self.deleteMany.emit)
 
     def set_tool(self, tool):
         b = self.tool_buttons.get(tool)
@@ -10551,6 +10714,8 @@ class PreviewPane(QWidget):
         self.rv_track = ReviewTrack(self.sld_pos)
         self.rv_track.jumpTo.connect(self._on_review_jump)
         self.rv_track.holdEdited.connect(self._on_track_hold)
+        self.rv_track.deleteOne.connect(lambda ms: self.delete_reviews([ms]))
+        self.rv_track.deleteMany.connect(self.choose_reviews_to_delete)
         self.rv_track.hide()
         vid_col.addWidget(self.rv_track)
         vid_col.addWidget(self.sld_pos)
@@ -10700,6 +10865,7 @@ class PreviewPane(QWidget):
         rb.commentTyped.connect(self._on_review_typed)
         rb.commentSubmitted.connect(self.flush_review)
         rb.deleteHere.connect(self.delete_review)
+        rb.deleteMany.connect(self.choose_reviews_to_delete)
         rb.exportPdf.connect(self._on_review_export)
         rb.exportVideo.connect(self._on_review_export_video)
         rb.holdChanged.connect(self._on_review_hold)
@@ -11826,6 +11992,47 @@ class PreviewPane(QWidget):
         self._rv_list_sig = None
         self._sync_review(force=True)
 
+    def delete_reviews(self, ms_list) -> int:
+        """Borra de golpe las anotaciones (dibujo y comentario) de esos
+        fotogramas: un solo paso de deshacer. Devuelve cuantas borro."""
+        if not self.showing_video or not self.loaded_path:
+            return 0
+        self.flush_review()
+        fuera = {int(ms) for ms in ms_list}
+        lista = self.reviews()
+        queda = [x for x in lista if x["ms"] not in fuera]
+        n = len(lista) - len(queda)
+        if not n:
+            return 0
+        if n == 1:
+            borrada = next(x for x in lista if x["ms"] in fuera)
+            desc = self._review_desc("delete drawn frame", borrada["ms"])
+        else:
+            desc = "delete %d drawn frames" % n
+        self._rv_dirty = False
+        self.on_reviews_changed(self.loaded_path, queda, desc)
+        self._rv_list_sig = None
+        self.review_bar.set_comment((self._review_here(queda) or {}).get("comment", ""))
+        self._sync_review(force=True)
+        self.flash("%d drawn frame%s deleted  \u00b7  %s brings %s back" % (
+            n, "" if n == 1 else "s", keys_text("Ctrl+Z"), "it" if n == 1 else "them"))
+        return n
+
+    def choose_reviews_to_delete(self):
+        """La lista de los fotogramas dibujados o comentados del video, para
+        borrar los que se marquen (o todos)."""
+        if not self.showing_video:
+            return
+        self.flush_review()
+        lista = self.reviews()
+        if not lista:
+            self.flash("This video has no drawn frames")
+            return
+        aqui = self._review_here(lista)
+        dlg = DeleteReviewsDialog(lista, aqui["ms"] if aqui else None, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.chosen():
+            self.delete_reviews(dlg.chosen())
+
     def jump_review(self, sentido: int):
         if not self.showing_video:
             return
@@ -12541,6 +12748,9 @@ class PreviewPane(QWidget):
             return
         self.scene.setSceneRect(self.item.boundingRect())
         self.fit()
+        if is_empty_file(path):             # un hueco, no una imagen: sin medidas
+            self._show_caption(path, "empty file \u2014 not submitted")
+            return
         self._show_caption(path, "%d x %d%s"
                            % (size.width(), size.height(),
                               "   (scaled down to be able to show it)" if reduced else ""))
@@ -16308,6 +16518,10 @@ day, per file, with the grades) or all the data (JSON).</li>
 <li>Select two or more files and the <b>average grade</b> of the selection appears next to
 the buttons under the grid, with how many of them are graded (hover it for the lowest and
 the highest).</li>
+<li><b>Work not handed in</b>: right-click a student's folder (or one of their files) \u25b8
+<i>Add empty file (not submitted)\u2026</i>. It shows as a <i>Not submitted</i> sheet in the
+folder; grade it (a 0, say) and the folder's average counts it. Nothing is written to the
+disk, and <code>Delete</code> takes it away again.</li>
 <li>The grade shows on the thumbnail, red below 5, amber up to 7, green from
 there; a speech bubble means there is a comment. Hover over the thumbnail to
 read it. The preview and the large window show both under the image.</li>
@@ -16673,7 +16887,10 @@ only that frame (1), a number of frames, or &mdash; with the arrow button next t
 plays. New drawings start with whatever Hold says. The pink <b>strip above the time bar</b>
 shows each annotation as long as it lasts: click one to go to its frame, and drag its
 right edge to choose how many frames it lasts (all the way to the next one means
-&ldquo;until then&rdquo;). A new drawing always ends the one before it. The time stamp and frame number stay in front of the comment:
+&ldquo;until then&rdquo;). A new drawing always ends the one before it. To <b>delete drawn
+frames</b>: the bin of the annotation bar deletes the one you are on; right-click the strip
+(or <i>Comments &#9656; Delete drawn frames&hellip;</i>) to tick several, or all, and delete
+them at once; on the grid, right-click videos &#9656; <i>Delete all drawn frames</i>. The time stamp and frame number stay in front of the comment:
 <i>[0:03.3 &middot; frame 50] Check the arc</i>. A pink bubble on the time bar marks each
 commented frame; the &#9664; and &#9654; buttons jump between them, and when you stop on
 one the drawing and the comment show up over the video, so a student can follow them
@@ -17269,6 +17486,7 @@ class MainWindow(QMainWindow):
         self.pdf_before_after = {"on": False, "labels": list(BEFORE_AFTER_LABELS)}
         self.pdf_affixes = ["", ""]                  # prefijo y sufijo de los PDF por alumno
         self.removed: set[str] = set()               # quitados de DriloBoard (no del disco)
+        self.empties: set[str] = set()               # archivos vacios: lo no entregado
         self.bank_store = PhraseBank(BANK_FILE)      # frases hechas para comentar
         self.bank_window: BankWindow | None = None
         self._bank_state: dict = {}
@@ -18411,6 +18629,10 @@ class MainWindow(QMainWindow):
         self.commit_note()
         paths = [p for p in (paths if paths is not None else self.selected_images())
                  if p not in self.removed]
+        vacios = [p for p in paths if p in self.empties]
+        if vacios:                      # no estan en el disco: se borran sin mas
+            self.delete_empty_files(vacios)
+            paths = [p for p in paths if not is_empty_file(p)]
         if not paths:
             return
         self.push_undo(with_name("remove", paths[0]) if len(paths) == 1
@@ -19169,6 +19391,7 @@ class MainWindow(QMainWindow):
         if not node["total"] and not os.path.isdir(node["path"]):
             return "%s   (not found)" % node["name"]
         count = node["total"] if self.recursive else node["own"]
+        count += len(self.empties_in(node["path"], self.recursive))
         if self.removed:
             raiz = os.path.normpath(node["path"])
             dentro = (lambda d: d == raiz or d.startswith(raiz + os.sep)) if self.recursive \
@@ -19450,14 +19673,118 @@ class MainWindow(QMainWindow):
         files = self._files_cache.get(key)
         if files is None:
             files = scan_folder(folder, self.recursive, self.exts)
+            vacios = self.empties_in(folder, self.recursive)
+            if vacios:                          # en su sitio, por orden de nombre
+                files = sorted(files + vacios, key=lambda p: (
+                    natural_key(os.path.dirname(p)), natural_key(file_name(p))))
             self._files_cache[key] = files
         return files
+
+    def empties_in(self, folder: str, recursive: bool = True) -> list[str]:
+        """Los archivos vacios de esa carpeta (y de las de debajo, con recursive)."""
+        raiz = os.path.normpath(folder)
+        return [p for p in self.empties
+                if os.path.normpath(os.path.dirname(p)) == raiz
+                or (recursive and os.path.normpath(os.path.dirname(p)).startswith(
+                    raiz.rstrip(os.sep) + os.sep))]
+
+    def add_empty_file(self, folder: str, name: str | None = None,
+                       select: bool = True) -> str | None:
+        """Un archivo vacio en la carpeta de un alumno: el trabajo que no
+        entrego. No se escribe nada en el disco; se califica como los demas
+        y cuenta en su media. Sin nombre, se pregunta."""
+        folder = canon_path(os.path.normpath(folder))
+        if not os.path.isdir(folder):
+            self.statusBar().showMessage("That folder is not on the disk.", 5000)
+            return None
+        if name is None:
+            n = 1
+            while os.path.join(folder, "%s %d%s" % (EMPTY_LABEL, n, EMPTY_EXT)) in self.empties:
+                n += 1
+            name, ok = QInputDialog.getText(
+                self, "Add empty file",
+                "An empty file stands for work the student did not hand in.\n"
+                "Grade it (a 0, for instance) and the folder's average counts it.\n"
+                "Nothing is written to the disk.\n\nName (e.g. the missing exercise):",
+                QLineEdit.EchoMode.Normal, "%s %d" % (EMPTY_LABEL, n))
+            if not ok:
+                return None
+        error = empty_name_error(name)
+        if error:
+            self.statusBar().showMessage(error, 6000)
+            return None
+        path = canon_path(os.path.join(folder, name.strip() + EMPTY_EXT))
+        if path in self.empties:
+            self.statusBar().showMessage(
+                "This folder already has an empty file called '%s'." % name.strip(), 6000)
+            return None
+        self.commit_note()
+        self.push_undo(with_name("add empty file", path))
+        self.empties.add(path)
+        self.removed.discard(path)
+        self._files_cache.clear()
+        self.refresh_folders()
+        self.refresh_images()
+        if select and path in self.model._row:
+            idx = self.model.index(self.model._row[path])
+            self.view.selectionModel().setCurrentIndex(
+                idx, self.view.selectionModel().SelectionFlag.ClearAndSelect)
+            self.view.scrollTo(idx)
+            if self.show_notes:
+                self.note_from_menu(idx)        # a escribir su nota
+        elif select:
+            self.statusBar().showMessage(
+                "Empty file added to %s; select that folder to see and grade it."
+                % os.path.basename(folder), 6000)
+        self.touch()
+        return path
+
+    def delete_empty_files(self, paths: list[str]):
+        """Borra archivos vacios con su nota, su rubrica y sus categorias.
+        Como no estan en el disco, no se quitan: desaparecen (Ctrl+Z los trae)."""
+        paths = [p for p in paths if p in self.empties]
+        if not paths:
+            return
+        self.commit_note()
+        self.push_undo(with_name("delete empty file", paths[0]) if len(paths) == 1
+                       else "delete %d empty files" % len(paths))
+        # el panel de notas lo suelta antes: si no, al cambiar de archivo
+        # guardaria su nota otra vez encima del archivo borrado
+        self.detach_note_editors()
+        fuera = set(paths)
+        self.empties -= fuera
+        self.removed -= fuera
+        for p in paths:
+            self.notes.pop(p, None)
+            self.rubric_marks.pop(p, None)
+        for c, _ in iter_cats(self.categories):
+            if fuera & set(c["images"]):
+                c["images"] = [p for p in c["images"] if p not in fuera]
+        for p in (self.mark_a, self.mark_b):
+            if p in fuera:
+                self.clear_marks()
+                break
+        self._files_cache.clear()
+        fila = self.view.currentIndex().row()
+        self.refresh_categories()
+        self.refresh_folders()
+        self.refresh_images()
+        if self.model.rowCount():
+            self.view.setCurrentIndex(self.model.index(min(max(fila, 0),
+                                                           self.model.rowCount() - 1)))
+        self.reload_note_editors()
+        self.touch()
+        self.statusBar().showMessage(
+            "%s deleted. %s brings it back." % (
+                (shown_name(paths[0]) or "Empty file") if len(paths) == 1
+                else "%d empty files" % len(paths), keys_text("Ctrl+Z")), 6000)
 
     def refresh_images(self):
         if self.chk_only_cat.isChecked():
             c = self.current_category()
             # una categoria ensena tambien lo que hay en sus subcategorias
-            paths = [p for p in subtree_images(c) if os.path.exists(p)] if c else []
+            paths = [p for p in subtree_images(c)
+                     if p in self.empties or os.path.exists(p)] if c else []
         else:
             seen, paths = set(), []
             for f in self.selected_folders():
@@ -19492,9 +19819,12 @@ class MainWindow(QMainWindow):
         self.sync_note_panel()
         videos = sum(1 for p in paths if is_video(p))
         sonidos = sum(1 for p in paths if is_audio(p))
+        vacios = sum(1 for p in paths if is_empty_file(p))
         partes = []
         if self.show_images:
-            partes.append("%d images" % (len(paths) - videos - sonidos))
+            partes.append("%d images" % (len(paths) - videos - sonidos - vacios))
+        if vacios:
+            partes.append("%d empty" % vacios)
         quitados = sum(1 for p in paths if p in self.removed)
         if quitados:
             partes.append("%d removed" % quitados)
@@ -19611,7 +19941,10 @@ class MainWindow(QMainWindow):
         self._kinds_changed()
 
     def kind_shown(self, path: str) -> bool:
-        """Si la casilla de su tipo (Images, Videos, Sounds) esta puesta."""
+        """Si la casilla de su tipo (Images, Videos, Sounds) esta puesta.
+        Los archivos vacios se ven siempre: cuentan en la media."""
+        if is_empty_file(path):
+            return True
         if is_video(path):
             return self.show_videos
         if is_audio(path):
@@ -20204,6 +20537,7 @@ class MainWindow(QMainWindow):
             "rubric_marks": copy.deepcopy(self.rubric_marks),
             "folder_grades": dict(self.folder_grades),
             "removed": set(self.removed),
+            "empties": set(self.empties),
             "folder_order": self.cmb_folder_order.currentData(),
             "category_order": self.cmb_cat_order.currentData(),
         }
@@ -20235,6 +20569,9 @@ class MainWindow(QMainWindow):
         self.rubric_marks = snap.get("rubric_marks", {})
         self.folder_grades = dict(snap.get("folder_grades", {}))
         self.removed = set(snap.get("removed", set()))
+        if self.empties != snap.get("empties", set()):
+            self.empties = set(snap.get("empties", set()))
+            self._files_cache.clear()
         self._set_mode(self.cmb_folder_order, snap["folder_order"])
         self._set_mode(self.cmb_cat_order, snap["category_order"])
         self.refresh_folders()
@@ -20313,6 +20650,27 @@ class MainWindow(QMainWindow):
     # ---------------- comentarios y dibujos sobre los videos --------------- #
     def reviews_of(self, path: str | None) -> list[dict]:
         return list(self.video_reviews.get(path, [])) if path else []
+
+    def delete_all_reviews(self, paths: list[str]):
+        """Borra todos los fotogramas dibujados o comentados de esos videos,
+        en un solo paso de deshacer."""
+        paths = [p for p in paths if self.video_reviews.get(p)]
+        if not paths:
+            return
+        self.commit_note()
+        self.preview.flush_review()
+        n = sum(len(self.video_reviews[p]) for p in paths)
+        self.push_undo(with_name("delete the %d drawn frames" % n, paths[0]) if len(paths) == 1
+                       else "delete the drawn frames of %d videos" % len(paths))
+        for p in paths:
+            self.video_reviews.pop(p, None)
+        pv = self.preview
+        if pv.showing_video and pv.loaded_path in paths:
+            pv.refresh_marks()
+        self.view.viewport().update()
+        self.touch()
+        self.statusBar().showMessage("%d drawn frame%s deleted. %s brings %s back." % (
+            n, "" if n == 1 else "s", keys_text("Ctrl+Z"), "it" if n == 1 else "them"), 6000)
 
     def set_video_reviews(self, path: str, items: list[dict], descripcion: str):
         """Como los fotogramas clave: a la biblioteca, y se deshace."""
@@ -20807,7 +21165,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("%d image(s) changed" % len(sel), 4000)
 
     def export_selected(self):
-        sel = self.selected_images()
+        sel = [p for p in self.selected_images() if not is_empty_file(p)]  # no hay que copiar
         if not sel:
             self.statusBar().showMessage("Select the images to export first.",
                                          5000)
@@ -20989,6 +21347,11 @@ class MainWindow(QMainWindow):
         a.setEnabled(n > 0)
         a.setToolTip("Show again every file of this folder that you removed from DriloBoard")
         m.addSeparator()
+        a = m.addAction("Add empty file (not submitted)\u2026",
+                        lambda: self.add_empty_file(folder))
+        a.setToolTip("A placeholder for work the student did not hand in. Grade it and the "
+                     "folder's average counts it. Nothing is written to the disk.")
+        m.addSeparator()
         self.rubric_folder_menu(m, folder)
         m.exec(self.folder_tree.viewport().mapToGlobal(pos))
 
@@ -20999,8 +21362,12 @@ class MainWindow(QMainWindow):
         sel = self.selected_images() or [idx.data(PATH_ROLE)]
         m = QMenu(self)
         m.addAction("Open", lambda: self.open_viewer(idx))
-        m.addAction("Show in Finder" if MAC else "Show in file manager",
-                    lambda: reveal_in_file_manager(idx.data(PATH_ROLE)))
+        if is_empty_file(idx.data(PATH_ROLE)):      # no esta en el disco: su carpeta
+            m.addAction("Show folder in Finder" if MAC else "Show folder in file manager",
+                        lambda: open_folder_in_file_manager(os.path.dirname(idx.data(PATH_ROLE))))
+        else:
+            m.addAction("Show in Finder" if MAC else "Show in file manager",
+                        lambda: reveal_in_file_manager(idx.data(PATH_ROLE)))
         m.addAction("Copy path",
                     lambda: QApplication.clipboard().setText("\n".join(sel)))
         path = idx.data(PATH_ROLE)
@@ -21041,9 +21408,22 @@ class MainWindow(QMainWindow):
             if any(self.is_edited(p) for p in sel):
                 ed.addSeparator()
                 ed.addAction("Remove the edits", lambda: self.quick_edit("reset"))
-        m.addAction("Remove from DriloBoard (%d)  \u2014  not from the disk" % len(sel)
-                    if len(sel) > 1 else "Remove from DriloBoard  \u2014  not from the disk",
-                    lambda: self.remove_selected(sel))
+        vacios = [p for p in sel if is_empty_file(p)]
+        if len(vacios) < len(sel):
+            m.addAction("Remove from DriloBoard (%d)  \u2014  not from the disk" % len(sel)
+                        if len(sel) > 1 else "Remove from DriloBoard  \u2014  not from the disk",
+                        lambda: self.remove_selected(sel))
+        else:
+            m.addAction("Delete empty file%s" % (" (%d)" % len(sel) if len(sel) > 1 else ""),
+                        lambda: self.delete_empty_files(vacios))
+        con_dibujos = [p for p in sel if is_video(p) and self.video_reviews.get(p)]
+        if con_dibujos:
+            n = sum(len(self.video_reviews[p]) for p in con_dibujos)
+            m.addAction("Delete all drawn frames (%d)" % n if len(con_dibujos) == 1
+                        else "Delete all drawn frames of %d videos (%d)" % (len(con_dibujos), n),
+                        lambda: self.delete_all_reviews(con_dibujos))
+        m.addAction("Add empty file to this folder (not submitted)\u2026",
+                    lambda: self.add_empty_file(os.path.dirname(path)))
         m.addSeparator()
         m.addAction("Export images with the edits applied\u2026", self.export_selected)
         m.addAction("Export to PDF\u2026", self.export_selected_pdf)
@@ -21114,6 +21494,7 @@ class MainWindow(QMainWindow):
             "pdf_before_after": self.pdf_before_after,
             "pdf_name_affixes": self.pdf_affixes,
             "removed": sorted(self.removed),
+            "empties": sorted(self.empties),
             "folders_done": sorted(self.folders_done),
             "folders_auto": sorted(self.folders_auto),
             "track_time": self.tracker.enabled,
@@ -21212,6 +21593,11 @@ class MainWindow(QMainWindow):
         quitados = data.get("removed")
         self.removed = {canon_path(p) for p in quitados if isinstance(p, str)} \
             if isinstance(quitados, list) else set()
+        vacios = data.get("empties")
+        self.empties = {canon_path(p) for p in vacios
+                        if isinstance(p, str) and is_empty_file(p)} \
+            if isinstance(vacios, list) else set()
+        self._files_cache.clear()
         ba = data.get("pdf_before_after")
         if isinstance(ba, dict) and isinstance(ba.get("labels"), list) and len(ba["labels"]) == 2:
             rotulos = [str(x) for x in ba["labels"]]
@@ -21439,7 +21825,8 @@ def _mcp_tools() -> list[dict]:
             "search": {"type": "string",
                        "description": "Words that the file or folder name must contain."},
             "graded": {"type": "string", "enum": ["any", "graded", "ungraded"]},
-            "kind": {"type": "string", "enum": ["any", "image", "video", "audio"]},
+            "kind": {"type": "string", "enum": ["any", "image", "video", "audio", "empty"],
+                     "description": "'empty': the empty files (work not handed in)."},
             "include_removed": {"type": "boolean",
                                 "description": "Also the files removed from DriloBoard."},
             "limit": {"type": "integer", "description": "Default 200."},
@@ -21575,8 +21962,18 @@ def _mcp_tools() -> list[dict]:
             "category": {"type": "string"}, "paths": rutas,
             "remove": {"type": "boolean"}}, ["category", "paths"]),
         _mcp_tool("remove_files", """Hide files from DriloBoard (they stay on the disk),
-                  or bring them back with restore=true.""", {
+                  or bring them back with restore=true. An empty file is deleted
+                  instead, with its grade (undo brings it back).""", {
             "paths": rutas, "restore": {"type": "boolean"}}, ["paths"]),
+        _mcp_tool("add_empty_file", """Add an empty file to a student's folder: a
+                  placeholder for work the student did not hand in (kind 'empty'). It
+                  is graded like any file (set_notes, or 'grade' here) and counts in the
+                  folder's average, so that average is the real one. Nothing is written
+                  to the disk. Name it after the missing work, e.g. 'Exercise 3'.""", {
+            "folder": {"type": "string", "description": "The student's folder."},
+            "name": {"type": "string", "description": "Default 'Not submitted N'."},
+            "grade": {"type": "number", "description": "0 to 10, two decimals at most."},
+            "comment": {"type": "string"}}, ["folder"]),
         # ---- editar y anotar ----------------------------------------------- #
         _mcp_tool("edit_image", """Change the non-destructive edit of an image. Only the
                   keys you give change; reset=true starts from the untouched image.""", {
@@ -21619,6 +22016,13 @@ def _mcp_tools() -> list[dict]:
                                     "(default 1) or 'next' (until the next annotation).",
                      "anyOf": [{"type": "integer"}, {"type": "string", "enum": ["next"]}]},
             "delete": {"type": "boolean"}}, ["path", "time_ms"]),
+        _mcp_tool("delete_video_annotations", """Delete the drawn or commented frames of
+                  a video in one undo step: the ones in 'frames' (their frame numbers,
+                  as list_files or get_file give them), or all of them without it.""", {
+            "path": ruta,
+            "frames": {"type": "array", "items": {"type": "integer"},
+                       "description": "Frame numbers; leave it out to delete them all."}},
+                  ["path"]),
         _mcp_tool("set_keyframes", """Set the keyframes of a video (the marks on its time
                   bar), replacing the ones it has. An empty list clears them.""", {
             "path": ruta,
@@ -21720,6 +22124,10 @@ class McpTools:
     def _file(self, valor, que: str = "path") -> str:
         """Un archivo que DriloBoard sabe ensenar y que existe (o del que ya guarda algo)."""
         win, p = self.win, self._p(valor, que)
+        if is_empty_file(p):
+            if p not in win.empties:
+                raise McpError("No such empty file: %s" % p)
+            return p
         if os.path.splitext(p)[1].lower() not in (win.image_exts | VIDEO_EXTS | AUDIO_EXTS):
             raise McpError("Not an image, video or sound DriloBoard can show: %s" % p)
         if not os.path.isfile(p) and p not in win.notes and p not in win.edits \
@@ -21793,8 +22201,10 @@ class McpTools:
     # ---------------- lo que sale ----------------------------------------- #
     def _entry(self, p: str) -> dict:
         win = self.win
-        d = {"path": p, "name": os.path.basename(p),
+        d = {"path": p, "name": file_name(p),
              "kind": file_kind(p)}
+        if is_empty_file(p):
+            d["empty"] = True                   # no entregado: no esta en el disco
         n = win.notes.get(p) or {}
         if n.get("grade") is not None:
             d["grade"] = n["grade"]
@@ -21890,7 +22300,9 @@ class McpTools:
     def t_list_files(self, a):
         win = self.win
         if a.get("folder"):
-            paths = scan_folder(self._folder(a["folder"]), True, win.exts)
+            f = self._folder(a["folder"])
+            paths = sorted(scan_folder(f, True, win.exts) + win.empties_in(f), key=lambda p: (
+                natural_key(os.path.dirname(p)), natural_key(file_name(p))))
         elif a.get("category"):
             paths = subtree_images(self._cat(a["category"]))
             paths = [p for p in paths if win.kind_shown(p)]
@@ -21905,7 +22317,7 @@ class McpTools:
             quiero = a["graded"] == "graded"
             paths = [p for p in paths
                      if ((win.notes.get(p) or {}).get("grade") is not None) == quiero]
-        if a.get("kind") in ("image", "video", "audio"):
+        if a.get("kind") in ("image", "video", "audio", "empty"):
             paths = [p for p in paths if file_kind(p) == a["kind"]]
         desde = max(0, int(a.get("offset") or 0))
         cuantos = max(1, min(2000, int(a.get("limit") or 200)))
@@ -22012,6 +22424,9 @@ class McpTools:
     def t_view_file(self, a):
         win = self.win
         p = self._file(a.get("path"))
+        if is_empty_file(p):
+            raise McpError("That is an empty file (work not handed in): there is nothing "
+                           "to look at. Its grade still counts in the average.")
         if not os.path.isfile(p):
             raise McpError("No such file: %s" % p)
         lado = int(a.get("max_side") or MCP_VIEW_SIDE[1])
@@ -22479,6 +22894,45 @@ class McpTools:
             win.remove_selected(paths)
         return {"changed": abs(len(win.removed) - antes), "removed_files": len(win.removed)}
 
+    def t_add_empty_file(self, a):
+        win = self.win
+        f = self._folder(a.get("folder"))
+        if not os.path.isdir(f):
+            raise McpError("That folder is not on the disk: %s" % f)
+        nombre = a.get("name")
+        if nombre is None:
+            n = 1
+            while os.path.join(f, "%s %d%s" % (EMPTY_LABEL, n, EMPTY_EXT)) in win.empties:
+                n += 1
+            nombre = "%s %d" % (EMPTY_LABEL, n)
+        error = empty_name_error(nombre)
+        if error:
+            raise McpError(error)
+        p = canon_path(os.path.join(f, nombre.strip() + EMPTY_EXT))
+        if p in win.empties:
+            raise McpError("That folder already has an empty file called '%s'." % nombre.strip())
+        nota = {}
+        if a.get("grade") is not None:
+            g = self._number(a["grade"], "grade", 0, GRADE_MAX)
+            nota["grade"] = round(g, 2)
+        if isinstance(a.get("comment"), str) and a["comment"].strip():
+            nota["comment"] = a["comment"].rstrip()
+        win.commit_note()
+        if win.add_empty_file(f, nombre.strip(), select=False) != p:
+            raise McpError("Could not add the empty file.")
+        if nota:
+            # el mismo paso de deshacer que al anadirlo: no hay estado intermedio que valga
+            win.notes[p] = nota
+            win.refresh_folders()
+            win.view.viewport().update()
+            win.sync_note_panel()
+            win.touch()
+        st = grade_stats([x for x in win.files_of(f) if x not in win.removed], win.notes)
+        out = {"added": self._entry(p), "folder": f}
+        if st["avg"] is not None:
+            out["folder_average"] = round(st["avg"], 2)
+        return out
+
     # ---------------- editar y anotar ------------------------------------- #
     def _shapes(self, crudo, mapa, alto: float) -> list[dict]:
         """Los dibujos que manda la IA, al formato de la biblioteca. mapa lleva
@@ -22595,6 +23049,34 @@ class McpTools:
             pv.refresh_marks()
         self.win.view.viewport().update()
 
+    def t_delete_video_annotations(self, a):
+        win = self.win
+        p = self._file(a.get("path"))
+        if not is_video(p):
+            raise McpError("That is not a video: %s" % p)
+        lista = win.reviews_of(p)
+        if not lista:
+            raise McpError("That video has no drawn or commented frames.")
+        frames = a.get("frames")
+        if frames is None:
+            queda = []
+        else:
+            if not isinstance(frames, list) or not all(
+                    isinstance(x, int) and not isinstance(x, bool) for x in frames):
+                raise McpError("'frames' must be a list of frame numbers.")
+            hay = {x.get("frame") for x in lista}
+            faltan = sorted(set(frames) - hay)
+            if faltan:
+                raise McpError("No annotation on frame(s) %s. Annotated: %s" % (
+                    ", ".join(map(str, faltan)), ", ".join(str(x.get("frame")) for x in lista)))
+            queda = [x for x in lista if x.get("frame") not in set(frames)]
+        n = len(lista) - len(queda)
+        win.commit_note()
+        win.preview.flush_review()
+        win.set_video_reviews(p, queda, "delete %d drawn frame%s" % (n, "" if n == 1 else "s"))
+        self._video_changed(p)
+        return {"deleted": n, "frame_comments": len(queda)}
+
     def t_annotate_video(self, a):
         win = self.win
         p = self._video(a.get("path"))
@@ -22702,7 +23184,7 @@ class McpTools:
         win = self.win
         destino = self._dest(a, (".pdf",))
         win.commit_note()
-        paths = [p for p in self._files(a) if os.path.isfile(p)]
+        paths = [p for p in self._files(a) if os.path.isfile(p) or p in win.empties]
         if not paths:
             raise McpError("None of those files is on the disk.")
         try:
@@ -22721,7 +23203,7 @@ class McpTools:
         if not os.path.isdir(carpeta):
             raise McpError("That folder does not exist: %s" % carpeta)
         win.commit_note()
-        paths = [p for p in self._shown_files(a) if os.path.isfile(p)]
+        paths = [p for p in self._shown_files(a) if os.path.isfile(p) or p in win.empties]
         plan = win.folder_pdf_plan(paths, str(a.get("prefix") or ""), str(a.get("suffix") or ""))
         if not plan:
             raise McpError("There are no files to export.")

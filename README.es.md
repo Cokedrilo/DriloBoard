@@ -261,6 +261,14 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
     fotograma y arrastrando su borde derecho eliges cuántos fotogramas
     aguanta (llevarlo hasta la siguiente es «hasta la siguiente»). Un dibujo
     nuevo siempre corta al anterior. Se deshace con `Ctrl+Z`.
+  - **Borrar fotogramas dibujados**: la papelera de la barra de anotar borra
+    el del fotograma en que estás. Para borrar varios: botón derecho en la
+    pista rosa (*Delete this drawn frame* o *Delete drawn frames…*) o, en el
+    menú *Comments*, *Delete drawn frames…*: sale la lista de los fotogramas
+    con dibujo o comentario, con el actual ya marcado; marca los que quieras
+    (o *All*) y *Delete*. En la rejilla, botón derecho en uno o varios vídeos ▸
+    *Delete all drawn frames* los borra todos. Siempre es un solo paso de
+    `Ctrl+Z`. Por MCP: `delete_video_annotations`.
   - **Exportar el vídeo con las anotaciones**: el botón **Video** de la
     barra de anotar escribe una copia en MP4 con tus dibujos y comentarios
     encima, cada uno mientras aguanta, y con su sonido. El archivo original
@@ -494,6 +502,14 @@ lo que ya ves. `Intro` salta al primer resultado. En modo ciego se apaga.
 - **Nota media de la selección**: elige dos o más archivos y abajo, junto a
   los botones, sale la media y cuántos tienen nota (los que no, no cuentan);
   con el ratón encima, la más baja y la más alta.
+- **Lo que no se entregó: archivos vacíos**. Si un alumno no entregó todo,
+  botón derecho en su carpeta (o en uno de sus archivos) ▸ *Add empty file
+  (not submitted)…* y ponle el nombre del trabajo que falta. Sale en su carpeta
+  como una hoja *Not submitted*, lista para calificar: ponle un 0 (o lo que
+  decidas) y la media de la carpeta lo cuenta, así que es la media real. No se
+  escribe nada en el disco: el archivo vacío vive en la biblioteca, sale en los
+  documentos de notas y en los PDF, y `Supr` (o *Delete empty file*) lo borra;
+  `Ctrl+Z` lo trae de vuelta. Por MCP: `add_empty_file`.
 - Sin nota se ve una raya: baja con la flecha por debajo de 0, o pulsa *Reset grade*
   (la flecha circular junto a la nota, bajo un visor) o la tecla `º`, que quitan la nota y dejan el
   comentario. *Clear* borra nota y comentario.

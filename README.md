@@ -180,6 +180,15 @@ or a **Word document**.
 Untick *Grades* (or `Ctrl+G`) to hide them all — handy before projecting in
 class; nothing is deleted.
 
+**Work not handed in: empty files**
+When a student did not hand in everything, right-click their folder (or one of
+their files) ▸ *Add empty file (not submitted)…* and name it after the missing
+work. It shows as a *Not submitted* sheet in their folder, ready to grade:
+give it a 0 (or whatever you decide) and the folder's average counts it, so it
+is the real one. Nothing is written to the disk; the empty file lives in the
+library, goes into the grade documents and the PDFs, and `Delete`
+(or *Delete empty file*) takes it away again — `Ctrl+Z` brings it back.
+
 **Blind marking**
 Tick *Blind* (or `Ctrl+B`, *View ▸ Blind marking*) and no file name shows
 anywhere — thumbnails, captions, the grade panel, the large window, editor
@@ -296,7 +305,10 @@ keeps the height.
 frame, a number of frames, or — with the arrow button — until the next drawing
 (or the end of the video); they stay there while the video plays, too. A pink
 strip above the time bar shows every annotation as long as it lasts: click one
-to go to its frame and drag its right edge to set how many frames it lasts. The time stamp stays in front of
+to go to its frame and drag its right edge to set how many frames it lasts; right-click
+it to **delete that drawn frame or choose several to delete** (also *Comments ▸ Delete
+drawn frames…*, and *Delete all drawn frames* on the videos in the grid — always one
+`Ctrl+Z` step). The time stamp stays in front of
 the comment, `[0:03.3 · frame 50] Check the arc`. A pink bubble on the time bar
 marks every commented frame and the ◀ ▶ buttons jump between them; when you stop
 on one, the drawing and the comment appear over the video, so a student can follow

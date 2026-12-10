@@ -16,6 +16,7 @@ biblioteca.json.*
 cache/
 tests/_tmp/
 atajos.json
+interfaz.json
 mcp.json
 traduccion.json
 traduccion.json.tmp

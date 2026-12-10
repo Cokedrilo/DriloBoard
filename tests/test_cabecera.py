@@ -69,16 +69,20 @@ assert espera(lambda: p.loaded_path is not None)
 assert p.notes_box is None and not p.b_notes.isVisible()
 ed = w.note_editor
 lay = ed.layout()
-# los botones del comentario, entre su caja y la general
+# las pestanas (archivo / general) sobre su caja, y los botones justo debajo
 orden = [lay.itemAt(i) for i in range(lay.count())]
-pos_txt = [i for i, it in enumerate(orden) if it.widget() is ed.txt][0]
-pos_gen = [i for i, it in enumerate(orden) if it.layout() is not None
-           and any(it.layout().itemAt(j).widget() is ed.gen
-                   for j in range(it.layout().count()))][0]
-botones = [i for i, it in enumerate(orden) if it.layout() is not None
-           and any(it.layout().itemAt(j).widget() is ed.b_bank
-                   for j in range(it.layout().count()))][0]
-assert pos_txt < botones < pos_gen, (pos_txt, botones, pos_gen)
+
+
+def lleva(it, w):
+    return it.layout() is not None and any(it.layout().itemAt(j).widget() is w
+                                           for j in range(it.layout().count()))
+
+
+pos_caja = [i for i, it in enumerate(orden) if lleva(it, ed.stack)][0]
+assert lleva(orden[pos_caja], ed.tabs) and ed.stack.indexOf(ed.txt) == 0 \
+    and ed.stack.indexOf(ed.gen) == 1, "una sola caja para los dos comentarios"
+botones = [i for i, it in enumerate(orden) if lleva(it, ed.b_bank)][0]
+assert pos_caja < botones, (pos_caja, botones)
 print("   la nota se escribe en la columna derecha, con sus botones bajo la caja")
 
 print("3. ZOOM EN LA CABECERA DEL VISOR")

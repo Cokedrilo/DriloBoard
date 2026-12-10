@@ -44,6 +44,7 @@ from PySide6.QtCore import (QAbstractListModel, QBuffer, QByteArray, QEvent, QEv
                             QRect, QRectF, QRunnable, QSize, QSizeF,
                             Qt, QThreadPool, QTimer, QUrl, Signal, Slot)
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFont, QGuiApplication, QIcon,
+                           QContextMenuEvent, QInputDevice, QMouseEvent, QPointingDevice,
                            QImage, QImageReader, QPageLayout, QPageSize, QPdfWriter,
                            QTextDocument,
                            QImageWriter, QKeySequence, QPainter, QPainterPath,
@@ -58,7 +59,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication
                                QGraphicsView, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
                                QLineEdit, QListView, QListWidget, QListWidgetItem, QMainWindow,
                                QMenu, QMessageBox, QPlainTextEdit, QProgressDialog, QPushButton,
-                               QScrollArea, QSizePolicy, QSlider, QSplitter, QStackedWidget,
+                               QScrollArea, QSizePolicy, QSlider, QSplitter, QSplitterHandle,
+                               QStackedWidget, QAbstractSlider, QTabBar,
                                QButtonGroup, QColorDialog, QGraphicsPathItem, QWidgetAction,
                                QSpinBox, QStyle, QStyledItemDelegate, QStyleOptionSlider,
                                QTextBrowser, QTableWidget, QTableWidgetItem, QHeaderView, QKeySequenceEdit,
@@ -184,16 +186,121 @@ UI_SCALES = (0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0)
 _restart_requested = False
 
 
+def _read_ui_file() -> dict:
+    try:
+        d = json.loads(UI_SCALE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
 def load_ui_scale() -> float:
     try:
-        v = float(json.loads(UI_SCALE_FILE.read_text(encoding="utf-8")).get("scale", 1.0))
-    except (OSError, ValueError, TypeError, AttributeError):
+        v = float(_read_ui_file().get("scale", 1.0))
+    except (ValueError, TypeError):
         return 1.0
     return v if UI_SCALES[0] <= v <= UI_SCALES[-1] else 1.0
 
 
 def save_ui_scale(v: float):
-    UI_SCALE_FILE.write_text(json.dumps({"scale": v}), encoding="utf-8")
+    UI_SCALE_FILE.write_text(json.dumps(dict(_read_ui_file(), scale=v)), encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- #
+#  iPad y Apple Pencil (el iPad como pantalla del Mac, por Sidecar)
+#
+#  Tambien son preferencias de este ordenador y van en interfaz.json:
+#    touch     mandos grandes, para el dedo: "auto" (solo en las ventanas que
+#              estan en el iPad), "on" (siempre) u "off"
+#    palm      la palma de la mano: "auto" (no cuenta mientras se usa el
+#              Pencil), "pencil" (en esa pantalla solo toca el Pencil) u "off"
+#    pressure  la presion del Pencil cambia el grosor del trazo
+#    hold      mantener el Pencil quieto hace de clic derecho
+# --------------------------------------------------------------------------- #
+IPAD_CHOICES = {"touch": ("auto", "on", "off"), "palm": ("auto", "pencil", "off")}
+IPAD_DEFAULTS = {"touch": "auto", "palm": "auto", "pressure": True, "hold": True}
+_ipad_prefs: dict | None = None
+
+
+def ipad_prefs() -> dict:
+    """Las preferencias del iPad, leidas una vez (se consultan en cada clic)."""
+    global _ipad_prefs
+    if _ipad_prefs is None:
+        crudo = _read_ui_file()
+        out = dict(IPAD_DEFAULTS)
+        for clave, validos in IPAD_CHOICES.items():
+            if crudo.get(clave) in validos:
+                out[clave] = crudo[clave]
+        for clave in ("pressure", "hold"):
+            if isinstance(crudo.get(clave), bool):
+                out[clave] = crudo[clave]
+        _ipad_prefs = out
+    return _ipad_prefs
+
+
+def save_ipad_pref(clave: str, valor) -> bool:
+    """Guarda una y la aplica ya. False si no se pudo escribir (vale igual
+    hasta cerrar)."""
+    global _ipad_prefs
+    if clave in IPAD_CHOICES:
+        if valor not in IPAD_CHOICES[clave]:
+            return False
+    elif clave in IPAD_DEFAULTS:
+        valor = bool(valor)
+    else:
+        return False
+    _ipad_prefs = dict(ipad_prefs(), **{clave: valor})
+    try:
+        UI_SCALE_FILE.write_text(json.dumps(dict(_read_ui_file(), **{clave: valor})),
+                                 encoding="utf-8")
+    except OSError:
+        return False
+    return True
+
+
+def forget_ipad_prefs():
+    """Que se vuelvan a leer del disco (las pruebas cambian el archivo)."""
+    global _ipad_prefs
+    _ipad_prefs = None
+
+
+def is_ipad_screen(pantalla) -> bool:
+    """Si esa pantalla es un iPad puesto de pantalla del Mac (Sidecar)."""
+    if pantalla is None:
+        return False
+    nombre = " ".join((pantalla.name() or "", pantalla.model() or "",
+                       pantalla.manufacturer() or "")).lower()
+    return "sidecar" in nombre or "ipad" in nombre
+
+
+def touch_window(w) -> bool:
+    """Si a esa ventana le tocan los mandos grandes y los gestos del iPad."""
+    modo = ipad_prefs()["touch"]
+    if modo != "auto":
+        return modo == "on"
+    try:
+        return is_ipad_screen(w.screen())
+    except RuntimeError:                    # una ventana a medio destruir
+        return False
+
+
+def ipad_status_text() -> str:
+    """Lo que DriloBoard ve ahora mismo: para saber si reconoce el iPad."""
+    ipads = [p.name() for p in QGuiApplication.screens() if is_ipad_screen(p)]
+    if ipads:
+        return ("iPad screen found: %s. Windows you move onto it get the touch-size "
+                "controls." % ", ".join(ipads))
+    return ("No iPad screen connected right now. Connect it as a display of the Mac "
+            "(Sidecar) and move a DriloBoard window onto it; if it is not recognised, "
+            "choose Always.")
+
+
+def touch_on(widget) -> bool:
+    """Si la ventana de ese widget esta en modo iPad (lo marca IPadInput)."""
+    try:
+        return bool(widget.window().property("drilo_touch"))
+    except RuntimeError:
+        return False
 
 
 def scale_label(v: float) -> str:
@@ -1047,6 +1154,88 @@ def shape_path(forma: dict) -> QPainterPath:
     return path
 
 
+# --------------------------------------------------------------------------- #
+#  Trazos con presion (Apple Pencil, tabletas)
+#
+#  Un trazo hecho con un lapiz que mide la presion guarda "presion": un valor
+#  de 0 a 1 por punto. El grosor elegido es el de apretar a medias; apretando
+#  poco la linea adelgaza y apretando mucho engorda. Sin la clave (raton, o
+#  bibliotecas de antes) el trazo es el de siempre, de grosor fijo.
+# --------------------------------------------------------------------------- #
+PRESSURE_RANGE = (0.35, 1.6)         # grosor al apretar nada y al apretar del todo
+_outline_cache: "OrderedDict[tuple, QPainterPath]" = OrderedDict()
+OUTLINE_CACHE_MAX = 300
+
+
+def shape_pressure(forma: dict) -> list | None:
+    """La presion de cada punto de un trazo, o None si no la lleva (o no vale)."""
+    pr = forma.get("presion")
+    if forma.get("tipo") != "trazo" or not isinstance(pr, list) or not pr \
+            or len(pr) != len(forma.get("puntos") or ()):
+        return None
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 1
+               for v in pr):
+        return None
+    return pr
+
+
+def pressure_width(grosor: float, presion: float) -> float:
+    lo, hi = PRESSURE_RANGE
+    return grosor * (lo + (hi - lo) * max(0.0, min(1.0, presion)))
+
+
+def _stroke_piece(path: QPainterPath, a: QPointF, ra: float, b: QPointF, rb: float):
+    """Anade el tramo de a a b de un trazo de grosor variable: el circulo de b
+    y el trapecio que lo une con el de a. Todo en el mismo sentido que
+    addEllipse (el de las agujas del reloj): con el relleno Winding las piezas
+    se suman y no dejan huecos donde se pisan."""
+    path.addEllipse(b, rb, rb)
+    dx, dy = b.x() - a.x(), b.y() - a.y()
+    largo = math.hypot(dx, dy)
+    if largo < 1e-6:
+        return
+    nx, ny = -dy / largo, dx / largo
+    path.moveTo(a.x() - nx * ra, a.y() - ny * ra)
+    path.lineTo(b.x() - nx * rb, b.y() - ny * rb)
+    path.lineTo(b.x() + nx * rb, b.y() + ny * rb)
+    path.lineTo(a.x() + nx * ra, a.y() + ny * ra)
+    path.closeSubpath()
+
+
+def new_stroke_outline() -> QPainterPath:
+    path = QPainterPath()
+    path.setFillRule(Qt.FillRule.WindingFill)
+    return path
+
+
+def pressure_outline(forma: dict, grosor: float | None = None) -> QPainterPath:
+    """El contorno relleno de un trazo con presion (shape_pressure no es None).
+    grosor: otro grosor de base que el suyo (las pasadas del borde blando)."""
+    pts, pr = forma["puntos"], forma["presion"]
+    g = max(0.1, float(forma.get("grosor", 4) if grosor is None else grosor))
+    clave = (g, len(pts), tuple(pts[0]), tuple(pts[-1]), tuple(pr))
+    hecho = _outline_cache.get(clave)
+    if hecho is not None and hecho[0] == pts:
+        _outline_cache.move_to_end(clave)
+        return hecho[1]
+    path = new_stroke_outline()
+    n = len(pr)
+    # la presion llega con ruido: cada punto, la media con sus dos vecinos
+    suave = [(pr[max(0, i - 1)] + pr[i] + pr[min(n - 1, i + 1)]) / 3 for i in range(n)]
+    a = QPointF(pts[0][0], pts[0][1])
+    ra = pressure_width(g, suave[0]) / 2
+    path.addEllipse(a, ra, ra)
+    for i in range(1, n):
+        b = QPointF(pts[i][0], pts[i][1])
+        rb = pressure_width(g, suave[i]) / 2
+        _stroke_piece(path, a, ra, b, rb)
+        a, ra = b, rb
+    _outline_cache[clave] = ([list(p) for p in pts], path)
+    while len(_outline_cache) > OUTLINE_CACHE_MAX:
+        _outline_cache.popitem(last=False)
+    return path
+
+
 def shape_opacity(forma: dict) -> int:
     """La opacidad de la capa, de 0 a 100 (sin la clave, 100)."""
     try:
@@ -1106,22 +1295,25 @@ def soft_layer(forma: dict, t: QTransform, area: QRect):
         q.fillPath(path, relleno)
     q.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
     q.setBrush(Qt.BrushStyle.NoBrush)
+    con_presion = shape_pressure(forma) is not None
+
+    def pasada(c: QColor, ancho: float):
+        if con_presion:                     # grosor variable: se rellena su contorno
+            q.fillPath(pressure_outline(forma, ancho), c)
+            return
+        pen = QPen(c, ancho)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        q.setPen(pen)
+        q.drawPath(path)
+
     for k in range(1, pasos + 1):
         ancho = g - (g - nucleo) * (k - 1) / pasos
         c = QColor(color)
         c.setAlpha(round(255 * k / pasos))
-        pen = QPen(c, max(0.1, ancho))
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        q.setPen(pen)
-        q.drawPath(path)
+        pasada(c, max(0.1, ancho))
     if nucleo >= 0.5:
-        c = QColor(color)
-        pen = QPen(c, nucleo)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        q.setPen(pen)
-        q.drawPath(path)
+        pasada(QColor(color), nucleo)
     q.end()
     return capa, caja.topLeft()
 
@@ -1139,6 +1331,9 @@ def paint_shape(p: QPainter, forma: dict):
         p.setPen(color)
         pts = forma.get("puntos") or [[0, 0]]
         p.drawText(QPointF(pts[0][0], pts[0][1]), forma.get("texto", ""))
+        return
+    if shape_pressure(forma) is not None:       # hecho con el Pencil: grosor variable
+        p.fillPath(pressure_outline(forma), color)
         return
     pen = QPen(color, max(0.1, float(forma.get("grosor", 4))))
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -3220,6 +3415,8 @@ def clean_review_shape(d) -> dict | None:
     g = d.get("grosor")
     f["grosor"] = (float(g) if isinstance(g, (int, float)) and not isinstance(g, bool)
                    and 0 < g < 1000 else 4.0)
+    if len(pts) == len(d.get("puntos") or []) and shape_pressure(d) is not None:
+        f["presion"] = [round(float(v), 2) for v in d["presion"][:20000]]   # trazo del Pencil
     if d["tipo"] == "texto":
         texto = d.get("texto")
         if not isinstance(texto, str) or not texto.strip():
@@ -4486,6 +4683,441 @@ class CategoryTree(EmptyHint, QTreeWidget):
 
 
 # --------------------------------------------------------------------------- #
+#  iPad: mandos grandes, la palma de la mano y el Apple Pencil
+#
+#  Con el iPad de pantalla del Mac (Sidecar), macOS convierte el dedo en
+#  raton: un toque es un clic, arrastrar un dedo es desplazar (como el
+#  trackpad), mantenerlo es el clic derecho y pellizcar es el zoom. El Pencil
+#  llega como una tableta, con su presion. De ahi sale todo lo de aqui:
+#    - lo que no viene del Pencil mientras el Pencil trabaja es la palma, y
+#      se descarta (o siempre, con "solo el Pencil");
+#    - el Pencil no tiene boton derecho: mantenerlo quieto abre el menu;
+#    - en las ventanas que estan en el iPad los mandos crecen para el dedo.
+# --------------------------------------------------------------------------- #
+TOUCH_QSS = """
+QPushButton { padding:9px 14px; min-height:20px; }
+QToolButton { padding:8px; }
+QToolButton[role="filters"] { padding:8px 26px 8px 12px; }
+QPlainTextEdit > QToolButton { padding:2px; }
+#viewerHeader QToolButton { padding:7px 8px; }
+QCheckBox { spacing:10px; min-height:34px; }
+QCheckBox::indicator { width:22px; height:22px; border-radius:4px; }
+QRadioButton { spacing:10px; min-height:34px; }
+QRadioButton::indicator { width:22px; height:22px; }
+QSlider:horizontal { min-height:34px; }
+QSlider::groove:horizontal { height:6px; border-radius:3px; }
+QSlider::sub-page:horizontal { border-radius:3px; }
+QSlider::handle:horizontal { width:26px; height:26px; margin:-10px 0; border-radius:13px; }
+QScrollBar:vertical { width:18px; }
+QScrollBar:horizontal { height:18px; }
+QScrollBar::handle:vertical { border-radius:7px; min-height:48px; }
+QScrollBar::handle:horizontal { border-radius:7px; min-width:48px; }
+QComboBox { padding:8px 12px; min-height:20px; }
+QComboBox::drop-down { width:34px; }
+QComboBox QAbstractItemView::item { min-height:38px; }
+QLineEdit { padding:9px 10px; }
+QAbstractSpinBox { min-height:34px; }
+QAbstractSpinBox::up-button, QAbstractSpinBox::down-button { width:30px; }
+QTreeView::item { padding:9px 4px; }
+QHeaderView::section { padding:10px 8px; }
+QMenu::item { padding:11px 28px 11px 16px; }
+QMenuBar::item { padding:9px 12px; }
+QSplitter::handle:horizontal { width:14px; }
+QSplitter::handle:vertical { height:14px; }
+QTabBar::tab { min-height:34px; padding:4px 16px; }
+"""
+TOUCH_SCALE = 1.4                    # lo que crecen las piezas pintadas a mano
+
+
+def tpx(widget, px: int) -> int:
+    """Esa medida, agrandada si la ventana del widget esta en modo iPad."""
+    return int(round(px * TOUCH_SCALE)) if touch_on(widget) else px
+
+
+def finger_scroll(e) -> bool:
+    """Si esa rueda es un desplazamiento de dedo o de trackpad (va poco a
+    poco y con fases), y no la rueda de un raton."""
+    return e.phase() != Qt.ScrollPhase.NoScrollPhase or not e.pixelDelta().isNull()
+
+
+class IPadInput(QObject):
+    """Filtro de toda la aplicacion: sabe cuando trabaja el Pencil, descarta
+    la palma, convierte el Pencil quieto en clic derecho y pone los mandos
+    grandes a las ventanas que estan en el iPad."""
+
+    PALM_GRACE = 1.0                 # s sin contar otros toques tras usar el Pencil
+    NEAR_GRACE = 4.0                 # lo mismo, si el Pencil sigue cerca de la pantalla
+    HOLD_MS = 650                    # Pencil quieto este rato: clic derecho
+    HOLD_SLOP = 8                    # lo que puede moverse sin dejar de estar quieto
+    NOTICE_EVERY = 6.0               # el aviso de "solo el Pencil", como mucho cada tanto
+
+    _T = QEvent.Type
+    TABLET = frozenset((_T.TabletPress, _T.TabletMove, _T.TabletRelease,
+                        _T.TabletEnterProximity, _T.TabletLeaveProximity))
+    MOUSE = frozenset((_T.MouseButtonPress, _T.MouseButtonRelease,
+                       _T.MouseButtonDblClick, _T.MouseMove))
+    REST = frozenset((_T.Wheel, _T.ContextMenu, _T.NativeGesture, _T.Show,
+                      _T.ScreenChangeInternal))
+    ALL = TABLET | MOUSE | REST
+    NO_HOLD = (QAbstractSlider, QAbstractSpinBox, QSplitterHandle)
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.clock = time.monotonic
+        self.pen_down = False
+        self.pen_near = False
+        self.last_pen = -1e9                 # cuando llego lo ultimo del Pencil
+        self.pen_screen = None               # la pantalla en la que trabaja
+        self.pressure = 0.0
+        self.mouse_from_pen = False          # el clic que se esta atendiendo es suyo
+        self.rejected = 0                    # toques descartados (para las pruebas)
+        self.notice = lambda texto: None     # la ventana principal lo ensena abajo
+        self._stamp = 0                      # hora del ultimo evento de tableta
+        self._blocked: set = set()           # botones cuyo clic se descarto
+        self._blocked_right = -1e9
+        self._last_notice = -1e9
+        self._own = None                     # un evento que fabrica el propio filtro
+        self._own_menu = False
+        self._eat_release = False            # tras el clic derecho: hasta que se levante
+        self._hold = None                    # (ventana, punto, punto global, teclas)
+        self._hold_timer = QTimer(self)
+        self._hold_timer.setSingleShot(True)
+        self._hold_timer.setInterval(self.HOLD_MS)
+        self._hold_timer.timeout.connect(self._hold_fire)
+        self._pending: list = []             # ventanas por revisar en cuanto se pueda
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.setInterval(0)
+        self._refresh_timer.timeout.connect(self._refresh_pending)
+        app.installEventFilter(self)
+        app.screenAdded.connect(lambda _s: self.refresh_all())
+        app.screenRemoved.connect(self._screen_gone)
+
+    # --- el Pencil ---------------------------------------------------------
+    def pen_active(self, ahora: float | None = None) -> bool:
+        """Si el Pencil esta trabajando: apoyado, recien usado o rondando."""
+        ahora = self.clock() if ahora is None else ahora
+        quieto = ahora - self.last_pen
+        return (self.pen_down or quieto < self.PALM_GRACE
+                or (self.pen_near and quieto < self.NEAR_GRACE))
+
+    def _tablet(self, e, t):
+        T = self._T
+        self.last_pen = self.clock()
+        if t == T.TabletEnterProximity:
+            self.pen_near = True
+            return
+        if t == T.TabletLeaveProximity:
+            self.pen_near = self.pen_down = False
+            return
+        self.pressure = e.pressure()
+        self._stamp = e.timestamp()
+        if t == T.TabletPress:
+            self.pen_down = True
+        elif t == T.TabletRelease:
+            self.pen_down = False
+        if t == T.TabletPress or self.pen_screen is None:
+            pantalla = QGuiApplication.screenAt(e.globalPosition().toPoint())
+            if pantalla is not None:
+                self.pen_screen = pantalla
+
+    def _from_pen(self, e) -> bool:
+        """Si ese evento de raton lo fabrico Qt a partir del Pencil."""
+        try:
+            if e.pointerType() in (QPointingDevice.PointerType.Pen,
+                                   QPointingDevice.PointerType.Eraser):
+                return True
+            if e.device().type() == QInputDevice.DeviceType.Stylus:
+                return True
+        except (AttributeError, RuntimeError):
+            pass
+        # por si el sistema no dice de que aparato viene: lleva la misma hora
+        return bool(self._stamp) and e.timestamp() == self._stamp \
+            and self.clock() - self.last_pen < 0.25
+
+    def _screen_gone(self, pantalla):
+        if self.pen_screen is pantalla:
+            self.pen_screen = None
+        self.refresh_all()
+
+    # --- la palma ----------------------------------------------------------
+    def _palm_mode(self, e) -> str | None:
+        """Como se trata ahi un toque que no es del Pencil: "auto", "pencil" o
+        None (se deja pasar siempre)."""
+        modo = ipad_prefs()["palm"]
+        if modo == "off" or self.pen_screen is None:
+            return None
+        if len(QGuiApplication.screens()) > 1:
+            aqui = QGuiApplication.screenAt(e.globalPosition().toPoint())
+            if aqui is not None and aqui is not self.pen_screen \
+                    and aqui.geometry() != self.pen_screen.geometry():
+                return None                 # el raton, en la otra pantalla: siempre vale
+        if modo == "auto" and not (is_ipad_screen(self.pen_screen)
+                                   or ipad_prefs()["touch"] == "on"):
+            return None                     # una tableta de dibujo: ahi no hay palma
+        return modo
+
+    def _palm(self, e, t) -> bool:
+        T = self._T
+        if t == T.MouseMove:
+            if self._blocked and e.buttons() == Qt.MouseButton.NoButton:
+                self._blocked.clear()       # se solto sin que llegara el aviso
+            return bool(self._blocked)
+        boton = e.button()
+        if t == T.MouseButtonRelease:
+            if boton in self._blocked:
+                self._blocked.discard(boton)
+                return True
+            return False
+        modo = self._palm_mode(e)
+        if modo is None:
+            return False
+        ahora = self.clock()
+        activo = self.pen_active(ahora)
+        if not activo and modo != "pencil":
+            return False
+        self._blocked.add(boton)
+        self.rejected += 1
+        if boton == Qt.MouseButton.RightButton:
+            self._blocked_right = ahora
+        if not activo and ahora - self._last_notice > self.NOTICE_EVERY:
+            self._last_notice = ahora       # un clic a proposito que no hizo nada: se explica
+            self.notice("Only the Pencil taps on this screen. To use a finger or the mouse "
+                        "here, change Palm rejection in View ▸ Settings.")
+        return True
+
+    # --- mantener el Pencil quieto: clic derecho ---------------------------
+    def _pen_mouse(self, ventana, e, t) -> bool:
+        T = self._T
+        if self._eat_release:
+            if t != T.MouseButtonPress:
+                if t == T.MouseButtonRelease and e.button() == Qt.MouseButton.LeftButton:
+                    self._eat_release = False
+                return True
+            self._eat_release = False       # otro toque: el de antes ya se levanto
+        if t == T.MouseButtonPress and e.button() == Qt.MouseButton.LeftButton:
+            self._hold = None
+            if ipad_prefs()["hold"] and ventana.property("drilo_touch"):
+                # la ventana, tal cual: su envoltorio de Python es de usar y tirar
+                # y una referencia debil se quedaria sin ella al momento
+                self._hold = (ventana, QPointF(e.position()),
+                              QPointF(e.globalPosition()), e.modifiers())
+                self._hold_timer.start()
+        elif self._hold is not None:
+            if t != T.MouseMove or (e.globalPosition() - self._hold[2]).manhattanLength() \
+                    > self.HOLD_SLOP:
+                self._hold = None
+                self._hold_timer.stop()
+        return False
+
+    def _send(self, ventana, evento):
+        self._own = evento
+        try:
+            QCoreApplication.sendEvent(ventana, evento)
+        finally:
+            self._own = None
+
+    def _hold_fire(self):
+        datos, self._hold = self._hold, None
+        if datos is None:
+            return
+        ventana, pos, gpos, teclas = datos
+        try:
+            arriba = next((x for x in QApplication.topLevelWidgets()
+                           if x.windowHandle() is ventana), None)
+            padre = None if arriba is None else (arriba.childAt(pos.toPoint()) or arriba)
+        except RuntimeError:                # la ventana se cerro mientras tanto
+            return
+        if padre is None:
+            return
+        destino = padre
+        while padre is not None:            # donde mantener quieto ya quiere decir otra cosa
+            permiso = getattr(padre, "pen_hold_ok", None)
+            if isinstance(padre, self.NO_HOLD) or (permiso is not None and not permiso()):
+                return
+            if padre.isWindow():
+                break
+            padre = padre.parentWidget()
+        M, B, T = QMouseEvent, Qt.MouseButton, self._T
+        lejos = QPointF(-20000, -20000)
+        self._eat_release = True            # lo que quede de este toque ya no cuenta
+        self._own_menu = True
+        try:
+            # el clic izquierdo se suelta lejos: asi un boton no se da por pulsado
+            self._send(ventana, M(T.MouseButtonRelease, lejos, lejos, B.LeftButton,
+                                  B.NoButton, teclas))
+            self._send(ventana, M(T.MouseButtonPress, pos, gpos, B.RightButton,
+                                  B.RightButton, teclas))
+            self._send(ventana, M(T.MouseButtonRelease, pos, gpos, B.RightButton,
+                                  B.NoButton, teclas))
+            # el menu, derecho a lo que hay bajo el Pencil. El que Qt saca por su
+            # cuenta con el clic derecho se descarta (mientras _own_menu): segun
+            # la version va, o no, a lo ultimo por donde paso el raton
+            self._send(destino, QContextMenuEvent(
+                QContextMenuEvent.Reason.Mouse, destino.mapFrom(arriba, pos.toPoint()),
+                gpos.toPoint(), teclas))
+        except RuntimeError:                # la ventana se cerro con el menu abierto
+            pass
+        finally:
+            self._own_menu = False
+
+    # --- mandos grandes en las ventanas del iPad ---------------------------
+    def _queue(self, ventana):
+        if ventana.windowType() in (Qt.WindowType.Popup, Qt.WindowType.ToolTip,
+                                    Qt.WindowType.SplashScreen):
+            return
+        # la ventana tal cual, un instante: de un dialogo que crea Qt (un aviso,
+        # una pregunta) Python solo tiene un envoltorio de usar y tirar
+        self._pending.append(ventana)
+        self._refresh_timer.start()
+
+    def _refresh_pending(self):
+        lista, self._pending = self._pending, []
+        for w in lista:
+            self.refresh_window(w)
+
+    def refresh_all(self):
+        """Cambio una preferencia o una pantalla: se revisan todas las ventanas."""
+        for w in QApplication.topLevelWidgets():
+            self._queue(w)
+
+    def refresh_window(self, w):
+        try:
+            on = touch_window(w)
+            asa = w.windowHandle()
+            if asa is not None:
+                asa.setProperty("drilo_touch", on)
+            if bool(w.property("drilo_touch")) == on:
+                return
+            if on and w.property("drilo_sheet0") is None:
+                w.setProperty("drilo_sheet0", w.styleSheet())
+            propia = w.property("drilo_sheet0") or ""
+            if propia.strip() and "{" not in propia:
+                return                      # una hoja sin selectores: no se le puede anadir
+            w.setProperty("drilo_touch", on)
+            w.setStyleSheet(propia + (TOUCH_QSS if on else ""))
+            for hijo in [w] + w.findChildren(QWidget):
+                aviso = getattr(hijo, "touch_changed", None)
+                if aviso is not None:
+                    aviso(on)
+        except RuntimeError:                # una ventana a medio destruir
+            pass
+
+    def _slider_jump(self, sld, e):
+        """Un toque en la barra lleva el mando ahi (y se puede seguir arrastrando):
+        con el dedo o el Pencil, ir a saltos de pagina no sirve."""
+        opt = QStyleOptionSlider()
+        sld.initStyleOption(opt)
+        estilo = sld.style()
+        mando = estilo.subControlRect(QStyle.ComplexControl.CC_Slider, opt,
+                                      QStyle.SubControl.SC_SliderHandle, sld)
+        punto = e.position().toPoint()
+        if mando.contains(punto):
+            return
+        carril = estilo.subControlRect(QStyle.ComplexControl.CC_Slider, opt,
+                                       QStyle.SubControl.SC_SliderGroove, sld)
+        if sld.orientation() == Qt.Orientation.Horizontal:
+            hueco = carril.width() - mando.width()
+            donde = punto.x() - carril.x() - mando.width() // 2
+        else:
+            hueco = carril.height() - mando.height()
+            donde = punto.y() - carril.y() - mando.height() // 2
+        sld.setValue(QStyle.sliderValueFromPosition(sld.minimum(), sld.maximum(), donde,
+                                                    max(1, hueco), opt.upsideDown))
+
+    # --- el filtro ---------------------------------------------------------
+    def eventFilter(self, obj, e):
+        t = e.type()
+        if t not in self.ALL:
+            return False
+        T = self._T
+        if t in self.MOUSE:
+            if e is self._own:
+                self.mouse_from_pen = False
+                return False
+            lapiz = self._from_pen(e)
+            self.mouse_from_pen = lapiz
+            if obj.isWindowType():
+                return self._pen_mouse(obj, e, t) if lapiz else self._palm(e, t)
+            if (t == T.MouseButtonPress and e.button() == Qt.MouseButton.LeftButton
+                    and isinstance(obj, QSlider)
+                    and not isinstance(obj, (MarkSlider, BarSlider))
+                    and (lapiz or touch_on(obj))):
+                self._slider_jump(obj, e)
+            return False
+        if t in self.TABLET:
+            self._tablet(e, t)
+            return False
+        if t == T.Wheel:
+            if obj.isWindowType():
+                if self._palm_mode(e) is not None and self.pen_active():
+                    self.rejected += 1
+                    return True             # la palma arrastrandose: no desplaza nada
+                return False
+            # un dedo que desplaza la pagina no debe cambiar el valor de lo que pisa
+            if (isinstance(obj, (QComboBox, QAbstractSpinBox, QSlider))
+                    and not isinstance(obj, MarkSlider) and finger_scroll(e)
+                    and touch_on(obj)):
+                e.ignore()
+                return True
+            return False
+        if t == T.ContextMenu:
+            if self._own_menu:
+                return e is not self._own
+            return (e.reason() == QContextMenuEvent.Reason.Mouse
+                    and self.clock() - self._blocked_right < 0.6)
+        if t == T.NativeGesture:
+            if obj.isWindowType() and self.pen_active() \
+                    and self._palm_mode(e) is not None:
+                return True
+            return False
+        # Show y ScreenChangeInternal
+        if obj.isWidgetType():
+            if obj.isWindow():
+                self._queue(obj)
+            elif t == T.Show:
+                aviso = getattr(obj, "touch_changed", None)
+                if aviso is not None:
+                    aviso(touch_on(obj))
+        return False
+
+
+def status_notice(ventana):
+    """Una funcion que ensena un aviso en la barra de abajo de esa ventana,
+    sin impedir que la ventana se cierre y desaparezca."""
+    ref = weakref.ref(ventana)
+
+    def decir(texto: str):
+        w = ref()
+        try:
+            if w is not None:
+                w.statusBar().showMessage(texto, 6000)
+        except RuntimeError:
+            pass
+    return decir
+
+
+_ipad_input: IPadInput | None = None
+
+
+def ipad_input() -> IPadInput:
+    """El filtro del iPad: uno para toda la aplicacion, la primera vez que se pide."""
+    global _ipad_input
+    if _ipad_input is None:
+        _ipad_input = IPadInput(QApplication.instance())
+    return _ipad_input
+
+
+def pen_pressure() -> float | None:
+    """La presion del Pencil si el clic que se atiende es suyo (y se quiere
+    que cuente); None con el raton o el dedo."""
+    f = _ipad_input
+    if f is None or not f.mouse_from_pen or not ipad_prefs()["pressure"]:
+        return None
+    return max(0.0, min(1.0, float(f.pressure)))
+
+
+# --------------------------------------------------------------------------- #
 #  Visor a pantalla grande
 # --------------------------------------------------------------------------- #
 def _pan_press(view, e) -> bool:
@@ -4520,6 +5152,27 @@ def _pan_release(view, e) -> bool:
     return True
 
 
+def _finger_pan(view, e) -> bool:
+    """En el iPad, un dedo que se arrastra sobre la imagen la mueve (el zoom es
+    el pellizco). Con un raton, o fuera del modo iPad, la rueda sigue siendo zoom."""
+    if not (touch_on(view) and finger_scroll(e)):
+        return False
+    d = e.pixelDelta() if not e.pixelDelta().isNull() else e.angleDelta() / 2
+    h, v = view.horizontalScrollBar(), view.verticalScrollBar()
+    h.setValue(h.value() - d.x())
+    v.setValue(v.value() - d.y())
+    e.accept()
+    return True
+
+
+def _pinch_factor(e) -> float | None:
+    """Cuanto amplia ese evento si es un pellizco; None si es otra cosa."""
+    if e.type() != QEvent.Type.NativeGesture \
+            or e.gestureType() != Qt.NativeGestureType.ZoomNativeGesture:
+        return None
+    return max(0.5, min(2.0, 1.0 + e.value()))
+
+
 class ZoomView(QGraphicsView):
     """QGraphicsView con zoom de rueda; el boton central arrastra."""
     zoomed = Signal()
@@ -4546,9 +5199,19 @@ class ZoomView(QGraphicsView):
                 self.clicked.emit()
 
     def wheelEvent(self, e):
+        if _finger_pan(self, e):
+            return
         f = 1.15 if e.angleDelta().y() > 0 else 1 / 1.15
         self.scale(f, f)
         self.zoomed.emit()
+
+    def viewportEvent(self, e):
+        f = _pinch_factor(e)
+        if f is not None:                   # pellizco (trackpad, o dos dedos en el iPad)
+            self.scale(f, f)
+            self.zoomed.emit()
+            return True
+        return super().viewportEvent(e)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -4642,14 +5305,21 @@ class MarkSlider(QSlider):
         self.cells = True                   # cada fotograma ocupa un tramo (video); False: un punto (GIF)
         self.first_label = 0                # el numero del primer fotograma en la regla
         self.cached: list[tuple[float, float]] = []    # tramos ya en memoria
+        self._alto = TIMELINE_H
         self.setMinimumHeight(TIMELINE_H)
         self.setMouseTracking(True)
 
+    def touch_changed(self, on: bool):
+        """En el iPad la barra de tiempo es mas alta: se acierta con el dedo."""
+        self._alto = 44 if on else TIMELINE_H
+        self.setMinimumHeight(self._alto)
+        self.updateGeometry()
+
     def sizeHint(self) -> QSize:
-        return QSize(240, TIMELINE_H)
+        return QSize(240, self._alto)
 
     def minimumSizeHint(self) -> QSize:
-        return QSize(60, TIMELINE_H)
+        return QSize(60, self._alto)
 
     def set_marks(self, marks: list[int]):
         self.marks = list(marks)
@@ -5426,6 +6096,9 @@ class ReviewOverlay(QGraphicsItem):
             return
         self.live = {"tipo": self.tool, "puntos": [[p.x(), p.y()]],
                      "color": self.color, "grosor": self.pen()}
+        presion = pen_pressure() if self.tool == "trazo" else None
+        if presion is not None:             # con el Pencil: grosor segun se aprieta
+            self.live["presion"] = [round(presion, 2)]
         self._stab = StrokeStabilizer(self.smooth) if self.tool == "trazo" else None
         if self._stab is not None:
             self._stab.start(p.x(), p.y())
@@ -5442,8 +6115,14 @@ class ReviewOverlay(QGraphicsItem):
                 # el lapiz va detras del raton: el temblor no llega a la linea
                 self._cursor = p
                 p = QPointF(*self._stab.move(p.x(), p.y()))
+            pr = self.live.get("presion")
+            presion = pen_pressure() if pr is not None else None
             if math.hypot(p.x() - pts[-1][0], p.y() - pts[-1][1]) >= max(1.0, self.pen() / 3):
                 pts.append([p.x(), p.y()])
+                if pr is not None:
+                    pr.append(pr[-1] if presion is None else round(presion, 2))
+            elif presion is not None and presion > pr[-1]:
+                pr[-1] = round(presion, 2)  # sin avanzar: cuenta lo mas apretado
         else:
             if (self.live["tipo"] in ("linea", "flecha")
                     and e.modifiers() & Qt.KeyboardModifier.ShiftModifier):
@@ -5463,6 +6142,8 @@ class ReviewOverlay(QGraphicsItem):
             for x, y in stab.finish():
                 if math.hypot(x - pts[-1][0], y - pts[-1][1]) >= 0.5:
                     pts.append([x, y])
+                    if "presion" in forma:
+                        forma["presion"].append(forma["presion"][-1])
         if forma["tipo"] in ("flecha", "rect", "elipse", "linea"):
             if len(pts) < 2 or math.hypot(pts[-1][0] - pts[0][0],
                                           pts[-1][1] - pts[0][1]) < 3:
@@ -6059,6 +6740,9 @@ class GripBar(QWidget):
         self.setCursor(Qt.CursorShape.SizeVerCursor)
         self.setToolTip("Drag to make the comment box taller or shorter")
         self._inicio = None
+
+    def touch_changed(self, on: bool):
+        self.setFixedHeight(18 if on else 9)
 
     def paintEvent(self, _e):
         p = QPainter(self)
@@ -6822,24 +7506,42 @@ class NoteEditor(QWidget):
         for w in (self.txt, self.spn):          # el banco escribe en el ultimo que tocaste
             w.installEventFilter(self)
 
-        # el comentario general del alumno: de su carpeta, no de un archivo
+        # el comentario general del alumno: de su carpeta, no de un archivo.
+        # Va en el mismo sitio que el del archivo: una pestana elige cual se ve
         self.gen_folder: str | None = None
         self._gen_loading = False
         self.gen = QPlainTextEdit()
         self.gen.setTabChangesFocus(True)
-        self.gen.setToolTip("General comment for the whole student (the folder), not for "
-                            "one file. Click a folder without choosing a file to write only here.")
         self.gen.textChanged.connect(self._gen_typed)
         self.gen.textChanged.connect(self._sync_copy)
+        self.gen.textChanged.connect(self._sync_translate)
+        self.gen.textChanged.connect(self._sync_rewrite)
         self.b_copy_gen = corner_copy_button(self.gen,
                                              "Copy the general comment to the clipboard")
         self.b_copy_gen.clicked.connect(self.copy_general)
         self.gen.installEventFilter(self)
         self.gen.viewport().installEventFilter(self)
-        self.lbl_gen = QLabel("General comment")
-        self.lbl_gen.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        themed(self.lbl_gen, css="color:%(dim)s; font-size:11px;")
-        self._box = self.txt                    # la caja que tocaste ultimo: ahi escribe el banco
+        self.tabs = QTabBar()
+        self.tabs.setDrawBase(False)
+        self.tabs.setExpanding(False)
+        self.tabs.setUsesScrollButtons(False)       # un nombre largo se recorta: no ensancha
+        self.tabs.setElideMode(Qt.TextElideMode.ElideRight)
+        self.tabs.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.tabs.setFocusPolicy(Qt.FocusPolicy.NoFocus)    # Tab va de la nota a la caja
+        self.tabs.setIconSize(QSize(8, 8))
+        self.tabs.addTab("File")
+        self.tabs.addTab("General")
+        self.tabs.setTabToolTip(0, "The comment of the file you have chosen")
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.txt)
+        self.stack.addWidget(self.gen)
+        self._tab_auto = False                  # la general se abrio sola, por no haber archivo
+        self._tab_focus = False
+        self._marks = None                      # que pestanas llevan el punto de "hay texto"
+        self.tabs.currentChanged.connect(self._tab_changed)
+        self.tabs.tabBarClicked.connect(self._tab_clicked)
+        for caja in (self.txt, self.gen):
+            caja.textChanged.connect(self._sync_tabs)
 
         self.lbl_file = QLabel("")
         # un nombre largo no debe ensanchar la columna: se recorta (el
@@ -6848,15 +7550,15 @@ class NoteEditor(QWidget):
         themed(self.lbl_file, css="color:%(dim)s; font-size:11px;")
         # el alto de la caja lo elige el usuario con el tirador, y vale para
         # todos los editores del mismo tipo
-        self.grip = GripBar(self.txt)
+        self.grip = GripBar(self.stack)
         self.grip.moved.connect(lambda h: host.set_note_height(compact, h, guardar=False))
         self.grip.released.connect(lambda h: host.set_note_height(compact, h))
-        self.txt.setFixedHeight(host.note_height(compact))
-        self.size_general(host.note_height(compact))
-        general = QVBoxLayout()
-        general.setSpacing(1)
-        general.addWidget(self.lbl_gen)
-        general.addWidget(self.gen)
+        self.set_box_height(host.note_height(compact))
+        caja = QVBoxLayout()                # las pestanas, pegadas a su caja
+        caja.setSpacing(0)
+        caja.addWidget(self.tabs)
+        caja.addWidget(self.stack)
+        caja.addWidget(self.grip)
         if compact:
             # debajo de un visor: todo en una fila, el comentario en dos lineas
             lay = QHBoxLayout(self)
@@ -6866,13 +7568,7 @@ class NoteEditor(QWidget):
             lay.addWidget(QLabel("/ %s" % format_grade(GRADE_MAX)))
             lay.addWidget(self.b_reset)
             lay.addSpacing(6)
-            caja = QVBoxLayout()
-            caja.setSpacing(0)
-            caja.addWidget(self.txt)
-            caja.addWidget(self.grip)
             lay.addLayout(caja, 1)
-            lay.addSpacing(4)
-            lay.addLayout(general, 1)
             col = QGridLayout()             # 2 x 2: cuatro en columna harian la fila mas alta
             col.setSpacing(2)
             col.addWidget(self.b_bank, 0, 0)
@@ -6899,8 +7595,7 @@ class NoteEditor(QWidget):
             row.addStretch(1)
             row.addWidget(self.b_clear)
             lay.addLayout(row)
-            lay.addWidget(self.txt)
-            lay.addWidget(self.grip)
+            lay.addLayout(caja)
             # los botones del comentario, justo debajo de su caja (aqui se
             # escribe todo desde que no hay barra de notas bajo la vista previa)
             fila = FlowLayout(llenar=True, hspace=4)
@@ -6920,8 +7615,6 @@ class NoteEditor(QWidget):
             texto.addWidget(self.b_font_down)
             texto.addWidget(self.b_font_up)
             lay.addLayout(texto)
-            lay.addSpacing(4)
-            lay.addLayout(general)
 
         # se guarda al dejar de escribir un momento: un paso de deshacer por
         # pausa, no uno por letra
@@ -6944,18 +7637,80 @@ class NoteEditor(QWidget):
                 f.setPointSize(pt)
                 caja.setFont(f)
 
-    def size_general(self, h: int):
-        """La caja general, a la altura de la del archivo (menos su rotulo)."""
-        self.gen.setFixedHeight(max(28, h - self.lbl_gen.sizeHint().height() + 6))
+    def touch_changed(self, on: bool):
+        """En el iPad el boton de copiar de la esquina crece, para acertarle."""
+        lado = 34 if on else CORNER_BUTTON
+        for caja, b in ((self.txt, self.b_copy), (self.gen, self.b_copy_gen)):
+            b.setFixedSize(lado, lado)
+            caja.setViewportMargins(0, 0, lado + 2, 0)
+            place_corner_button(caja, b)
+
+    def set_box_height(self, h: int):
+        """El alto de la caja: el mismo con cualquiera de las dos pestanas."""
+        for w in (self.stack, self.txt, self.gen):
+            w.setFixedHeight(h)
 
     def active_box(self) -> QPlainTextEdit:
-        """Donde escriben el banco y el boton de parrafo: la caja que tocaste
-        ultimo, o la que se puede usar si la otra esta apagada."""
-        if self._box is self.gen and self.gen.isEnabled():
-            return self.gen
-        if not self.txt.isEnabled() and self.gen.isEnabled():
-            return self.gen
-        return self.txt
+        """La caja de la pestana que se ve: ahi escriben el banco, el parrafo,
+        traducir y redactar, y eso es lo que quita Clear."""
+        return self.gen if self.tabs.currentIndex() == 1 else self.txt
+
+    def _owner(self, caja) -> str | None:
+        """De quien es lo que hay en la caja: el archivo, o la carpeta del alumno."""
+        return self.gen_folder if caja is self.gen else self.path
+
+    def show_general(self, si: bool = True):
+        """Pasa a la pestana del comentario general (o a la del archivo)."""
+        self._tab_auto = False
+        self.tabs.setCurrentIndex(1 if si else 0)
+
+    def _tab_clicked(self, i: int):
+        self._tab_auto = False                  # elegida a mano: ya no vuelve sola
+        if hasattr(self.host, "note_focused"):
+            self.host.note_focused(self)
+        if i == self.tabs.currentIndex():
+            if self.active_box().isEnabled():
+                self.active_box().setFocus()
+        elif i >= 0:
+            self._tab_focus = True              # el cursor, a la caja que va a salir
+
+    def _tab_changed(self, i: int):
+        self.stack.setCurrentIndex(i)
+        self._sync_copy()
+        self._sync_translate()
+        self._sync_rewrite()
+        self._sync_clear()
+        if self._tab_focus:
+            self._tab_focus = False
+            if self.active_box().isEnabled():
+                self.active_box().setFocus()
+
+    def _follow_tab(self):
+        """La pestana va a donde se puede escribir: sin archivo, a la general, y
+        vuelve sola al elegir uno. La que eliges a mano se queda donde esta."""
+        hay, alumno = self.path is not None, self.gen_folder is not None
+        i = self.tabs.currentIndex()
+        if i == 0 and not hay and alumno:
+            self._tab_auto = True
+            self.tabs.setCurrentIndex(1)
+        elif i == 1 and hay and (self._tab_auto or not alumno):
+            self._tab_auto = False
+            self.tabs.setCurrentIndex(0)
+
+    def _sync_tabs(self, *_):
+        """Un punto en la pestana que tiene algo escrito: se ve sin abrirla."""
+        marcas = [self._owner(caja) is not None and bool(caja.toPlainText().strip())
+                  for caja in (self.txt, self.gen)]
+        if marcas != self._marks:
+            self._marks = marcas
+            for i, si in enumerate(marcas):
+                self.tabs.setTabIcon(i, dot_icon(theme_color("accent")) if si else QIcon())
+
+    def changeEvent(self, e):
+        if e.type() == QEvent.Type.StyleChange and self._marks is not None:
+            self._marks = None                  # otro tema: el punto, de su color
+            self._sync_tabs()
+        super().changeEvent(e)
 
     def can_write(self) -> bool:
         return self.active_box().isEnabled()
@@ -6982,19 +7737,26 @@ class NoteEditor(QWidget):
         self._gen_loading = False
         self.gen.setEnabled(destino is not None)
         self._sync_copy()
+        ayuda = ("General comment for the whole student (the folder), not for one file. "
+                 "With a folder chosen and no file, this tab opens by itself.")
         if destino is None:
-            self.lbl_gen.setText("General comment")
+            self.tabs.setTabText(1, "General")
             self.gen.setPlaceholderText("Choose one student folder…")
-            self.lbl_gen.setToolTip("")
+            self.tabs.setTabToolTip(1, ayuda)
         else:
             nombre = "this student" if _blind else os.path.basename(os.path.normpath(destino))
             # la nota de la entrega entera (la pone la rubrica), al lado del nombre
             entrega = getattr(self.host, "folder_grade_of", lambda c: None)(destino)
-            self.lbl_gen.setText("General comment \u00b7 %s%s" % (
+            self.tabs.setTabText(1, "General \u00b7 %s%s" % (
                 nombre, "" if entrega is None or not getattr(self.host, "show_notes", True)
                 else " \u00b7 %s / %s" % (format_grade(entrega), format_grade(GRADE_MAX))))
             self.gen.setPlaceholderText("General comment for %s…" % nombre)
-            self.lbl_gen.setToolTip("" if _blind else destino)
+            self.tabs.setTabToolTip(1, ayuda if _blind else "%s\n%s" % (ayuda, destino))
+        self._follow_tab()
+        self._sync_tabs()
+        self._sync_translate()
+        self._sync_rewrite()
+        self._sync_clear()
 
     def sync_general(self):
         """Si el alumno ha cambiado (otra carpeta elegida), guarda y cambia."""
@@ -7023,8 +7785,9 @@ class NoteEditor(QWidget):
         self.txt.setPlainText(n.get("comment", ""))
         self.txt.moveCursor(QTextCursor.MoveOperation.End)   # para seguir escribiendo
         self._loading = False
-        for wd in (self.spn, self.txt, self.b_clear):
+        for wd in (self.spn, self.txt):
             wd.setEnabled(path is not None)
+        self.txt.setPlaceholderText("Comment…" if path else "Choose a file…")
         self._sync_reset()
         self.load_general()
         self._sync_copy()
@@ -7075,7 +7838,18 @@ class NoteEditor(QWidget):
             self.host.store_note(self.path, self.value(), self)
         self.commit_general()
 
+    def _sync_clear(self):
+        general = self.active_box() is self.gen
+        self.b_clear.setEnabled((self.gen_folder if general else self.path) is not None)
+        self.b_clear.setToolTip("Remove the general comment of this student" if general
+                                else "Remove the grade and the comment of this file")
+
     def clear(self):
+        if self.active_box() is self.gen:       # con la general a la vista, solo ella
+            if self.gen_folder:
+                self.gen.clear()
+                self.commit_general()
+            return
         self._loading = True
         self.spn.setValue(-0.5)
         self.txt.clear()
@@ -7120,9 +7894,11 @@ class NoteEditor(QWidget):
             QApplication.clipboard().setText(texto)
             self.say("Comment copied to the clipboard.")
 
-    def _sync_translate(self):
-        self.b_translate.setEnabled(self.path is not None and self._translating is None
-                                    and bool(self.txt.toPlainText().strip()))
+    def _sync_translate(self, *_):
+        caja = self.active_box()
+        self.b_translate.setEnabled(self._owner(caja) is not None
+                                    and self._translating is None
+                                    and bool(caja.toPlainText().strip()))
 
     # Los tres dialogos van aparte para poder sustituirlos en las pruebas
     def _ask_notice(self) -> bool:
@@ -7176,12 +7952,13 @@ class NoteEditor(QWidget):
 
     def translate_comment(self):
         """Traduce la seleccion, o todo el comentario, del espanol al ingles."""
-        if not self.path or self._translating is not None:
+        caja = self.active_box()
+        if not self._owner(caja) or self._translating is not None:
             return
-        cur = self.txt.textCursor()
+        cur = caja.textCursor()
         parcial = cur.hasSelection()
         texto = cur.selectedText().replace(" ", "\n") if parcial \
-            else self.txt.toPlainText()
+            else caja.toPlainText()
         if not texto.strip():
             return
         ajustes = load_translate_settings()
@@ -7198,7 +7975,7 @@ class NoteEditor(QWidget):
             ajustes["deepl_key"] = clave
             save_translate_settings(ajustes)
         # lo escrito entre tanto no se pisa: se compara al volver
-        self._translating = (self.path, self.txt.toPlainText(),
+        self._translating = (caja, self._owner(caja), caja.toPlainText(),
                              (cur.selectionStart(), cur.selectionEnd()) if parcial else None)
         self.b_translate.setText("" if self.compact else "  Translating…")
         self._sync_translate()
@@ -7216,19 +7993,19 @@ class NoteEditor(QWidget):
         espera = self._translate_done()
         if espera is None:
             return
-        path, antes, parcial = espera
-        if path != self.path or self.txt.toPlainText() != antes:
+        caja, de_quien, antes, parcial = espera
+        if de_quien != self._owner(caja) or caja.toPlainText() != antes:
             self.say("The comment changed while translating: translation discarded.")
             return
         # el texto no ha cambiado, asi que la seleccion de entonces sigue valiendo
-        c = self.txt.textCursor()
+        c = caja.textCursor()
         if parcial:
             c.setPosition(parcial[0])
             c.setPosition(parcial[1], QTextCursor.MoveMode.KeepAnchor)
         else:
             c.select(QTextCursor.SelectionType.Document)
         c.insertText(ingles)
-        self.txt.setTextCursor(c)
+        caja.setTextCursor(c)
         self.say("Translated to English (Ctrl+Z to undo).")
 
     def _translate_failed(self, aviso: str, codigo: int):
@@ -7242,9 +8019,11 @@ class NoteEditor(QWidget):
         self._warn(aviso)
 
     # ---------------- redactar con Claude --------------------------------- #
-    def _sync_rewrite(self):
-        self.b_rewrite.setEnabled(self.path is not None and self._rewriting is None
-                                  and bool(self.txt.toPlainText().strip()))
+    def _sync_rewrite(self, *_):
+        caja = self.active_box()
+        self.b_rewrite.setEnabled(self._owner(caja) is not None
+                                  and self._rewriting is None
+                                  and bool(caja.toPlainText().strip()))
 
     def _ask_rewrite_notice(self) -> bool:
         return QMessageBox.question(
@@ -7293,12 +8072,13 @@ class NoteEditor(QWidget):
 
     def rewrite_comment(self):
         """Redacta en formal la seleccion, o todo el comentario."""
-        if not self.path or self._rewriting is not None:
+        caja = self.active_box()
+        if not self._owner(caja) or self._rewriting is not None:
             return
-        cur = self.txt.textCursor()
+        cur = caja.textCursor()
         parcial = cur.hasSelection()
         texto = cur.selectedText().replace("\u2029", "\n") if parcial \
-            else self.txt.toPlainText()
+            else caja.toPlainText()
         if not texto.strip():
             return
         ajustes = load_rewrite_settings()
@@ -7308,7 +8088,7 @@ class NoteEditor(QWidget):
             ajustes["notice_accepted"] = True
             save_rewrite_settings(ajustes)
         prompt, modelo = self.rewrite_prompt_now(texto)
-        self._rewriting = (self.path, self.txt.toPlainText(),
+        self._rewriting = (caja, self._owner(caja), caja.toPlainText(),
                            (cur.selectionStart(), cur.selectionEnd()) if parcial else None)
         self.b_rewrite.setText("" if self.compact else "  Rewriting…")
         self._sync_rewrite()
@@ -7325,18 +8105,18 @@ class NoteEditor(QWidget):
         espera = self._rewrite_done()
         if espera is None:
             return
-        path, antes, parcial = espera
-        if path != self.path or self.txt.toPlainText() != antes:
+        caja, de_quien, antes, parcial = espera
+        if de_quien != self._owner(caja) or caja.toPlainText() != antes:
             self.say("The comment changed while Claude was rewriting it: rewrite discarded.")
             return
-        c = self.txt.textCursor()
+        c = caja.textCursor()
         if parcial:
             c.setPosition(parcial[0])
             c.setPosition(parcial[1], QTextCursor.MoveMode.KeepAnchor)
         else:
             c.select(QTextCursor.SelectionType.Document)
         c.insertText(formal)
-        self.txt.setTextCursor(c)
+        caja.setTextCursor(c)
         self.say("Rewritten by Claude (Ctrl+Z gives back what you dictated).")
 
     def _rewrite_failed(self, aviso: str):
@@ -7357,16 +8137,16 @@ class NoteEditor(QWidget):
                 self.reset_grade()
             e.accept()
             return True
-        if e.type() == QEvent.Type.Resize and obj in (self.txt, self.gen):
-            place_corner_button(obj, self.b_copy if obj is self.txt else self.b_copy_gen)
-        if e.type() == QEvent.Type.FocusIn:
-            if obj is self.gen:
-                self._box = self.gen
-            elif obj is self.txt:
-                self._box = self.txt
+        if e.type() == QEvent.Type.Resize:
+            # tambien al cambiar la zona de texto: la caja la recoloca despues
+            # de avisar de su propio cambio de tamano
+            for caja, b in ((self.txt, self.b_copy), (self.gen, self.b_copy_gen)):
+                if obj is caja or obj is caja.viewport():
+                    place_corner_button(caja, b)
         if e.type() == QEvent.Type.FocusIn and hasattr(self.host, "note_focused"):
             self.host.note_focused(self)
-        if (e.type() == QEvent.Type.Wheel and obj is self.txt.viewport()
+        if (e.type() == QEvent.Type.Wheel
+                and obj in (self.txt.viewport(), self.gen.viewport())
                 and e.modifiers() & Qt.KeyboardModifier.ControlModifier
                 and hasattr(self.host, "bump_note_font")):
             self.host.bump_note_font(1 if e.angleDelta().y() > 0 else -1)
@@ -11542,6 +12322,7 @@ class PreviewPane(QWidget):
         self.overlay.can_draw = self._review_can_draw
         self.overlay.on_shape = self._on_review_shape
         self.overlay.on_text = self._on_review_text
+        self.view.pen_hold_ok = lambda: not self.overlay.tool
         self.scene.addItem(self.overlay)
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
@@ -13203,6 +13984,12 @@ QPlainTextEdit { background:%(panel)s; color:%(text)s; border:1px solid %(border
             border-radius:3px; padding:2px;
             selection-background-color:%(accent)s; selection-color:%(on_accent)s; }
 QPlainTextEdit:focus { border:1px solid %(accent)s; }
+QTabBar::tab { background:transparent; color:%(dim)s; border:1px solid %(border)s;
+            border-bottom:none; border-top-left-radius:4px; border-top-right-radius:4px;
+            padding:3px 10px; margin-right:3px; }
+QTabBar::tab:hover { background:%(hover)s; color:%(text)s; }
+QTabBar::tab:selected { background:%(panel)s; color:%(text)s;
+            border-top:2px solid %(accent)s; }
 
 QTreeView, QTableView { background:%(panel)s; color:%(text)s;
             alternate-background-color:%(row_alt)s;
@@ -13298,6 +14085,24 @@ def retheme_widget(w):
                 accion.setIcon(std_icon(accion.property("drilo_std")))
     if isinstance(w, QAbstractItemView):
         w.viewport().update()               # el delegado lee el tema al pintar
+
+
+_dots: dict[str, QIcon] = {}
+
+
+def dot_icon(color: str) -> QIcon:
+    """Un punto pequeno: marca la pestana que tiene algo escrito."""
+    if color not in _dots:
+        pm = QPixmap(32, 32)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(color))
+        p.drawEllipse(QRectF(5, 5, 22, 22))
+        p.end()
+        _dots[color] = QIcon(pm)
+    return _dots[color]
 
 
 def swatch_icon(color: str, size: int = 18) -> QIcon:
@@ -13856,6 +14661,8 @@ def shape_box(forma: dict) -> QRectF:
         return QRectF(x, y - fm.ascent(), fm.horizontalAdvance(forma.get("texto", "")),
                       fm.height())
     g = float(forma.get("grosor", 4)) / 2
+    if shape_pressure(forma) is not None:       # apretando, el trazo engorda
+        g *= PRESSURE_RANGE[1]
     return shape_path(forma).boundingRect().adjusted(-g, -g, g, g)
 
 
@@ -14024,6 +14831,10 @@ class BarSlider(QSlider):
         self.setSingleStep(1)
         self._editor = None
 
+    def touch_changed(self, on: bool):
+        """En el iPad la barra es mas alta: se acierta con el dedo."""
+        self.setFixedHeight(36 if on else 26)
+
     def texto(self) -> str:
         return "%s  %s" % (self.titulo, self.fmt % self.value())
 
@@ -14151,6 +14962,9 @@ class CropView(QGraphicsView):
         self.show_grid = False              # rejilla de guia al girar
         self.frame_rect: QRectF | None = None   # contorno de la imagen al ampliar el encuadre
         self._puntos: list = []
+        self._presion: list | None = None   # la del Pencil en cada punto (solo el trazo)
+        self._contorno = None               # el trazo con presion a medio hacer, y por
+        self._contorno_n = 0                # donde va: se alarga, no se rehace entero
         self._preview = None
         self._arrastre = False
         self._aro: QPointF | None = None    # donde esta el puntero, para el aro del pincel
@@ -14255,6 +15069,8 @@ class CropView(QGraphicsView):
             self.scene().removeItem(self._preview)
         self._preview = None
         self._puntos = []
+        self._presion = None
+        self._contorno, self._contorno_n = None, 0
         self._stab = None
         self._poner_hilo(None)
 
@@ -14277,6 +15093,9 @@ class CropView(QGraphicsView):
                 forma["opacidad"] = int(self.opacity)
             if self.hardness < 100:
                 forma["dureza"] = int(self.hardness)
+        if tipo == "trazo" and self._presion is not None \
+                and len(self._presion) == len(self._puntos):
+            forma["presion"] = [round(v, 3) for v in self._presion]
         return forma
 
     def _pintar_preview(self):
@@ -14289,14 +15108,51 @@ class CropView(QGraphicsView):
         c.setAlpha(shape_alpha(forma))
         if forma["tipo"] == "borrar":           # la goma se ve como un rastro claro
             c = QColor(255, 255, 255, 110)
+        if "presion" in forma:              # con el Pencil: grosor segun se aprieta
+            if self._contorno is None:
+                self._contorno, self._contorno_n = new_stroke_outline(), 0
+            g, pts, pr = forma["grosor"], self._puntos, self._presion
+            for i in range(self._contorno_n, len(pts)):
+                r = pressure_width(g, pr[i]) / 2
+                if i == 0:
+                    self._contorno.addEllipse(pts[0], r, r)
+                else:
+                    _stroke_piece(self._contorno, pts[i - 1],
+                                  pressure_width(g, pr[i - 1]) / 2, pts[i], r)
+            self._contorno_n = len(pts)
+            self._preview.setPen(Qt.PenStyle.NoPen)
+            self._preview.setBrush(c)
+            self._preview.setPath(self._contorno)
+            return
         pen = QPen(c, max(0.5, forma["grosor"]))
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         self._preview.setPen(pen)
+        self._preview.setBrush(Qt.BrushStyle.NoBrush)
         self._preview.setPath(shape_path(forma))
 
     def wheelEvent(self, e):
+        if _finger_pan(self, e):
+            return
         self.zoomed.emit(1.2 if e.angleDelta().y() > 0 else 1 / 1.2)
+
+    def viewportEvent(self, e):
+        f = _pinch_factor(e)
+        if f is not None:                   # pellizco (trackpad, o dos dedos en el iPad)
+            self.zoomed.emit(f)
+            return True
+        return super().viewportEvent(e)
+
+    def pen_hold_ok(self) -> bool:
+        """Mantener el Pencil quieto solo es clic derecho cuando no dibuja."""
+        return self.tool in (None, "seleccionar")
+
+    def _punto(self, e) -> QPointF:
+        """Donde cae el puntero en la escena, sin redondear a pixeles de
+        pantalla: con la imagen reducida un pixel de pantalla son varios de
+        imagen, y el trazo del Pencil salia a escalones."""
+        inv, ok = self.viewportTransform().inverted()
+        return inv.map(e.position()) if ok else self.mapToScene(e.position().toPoint())
 
     def keyPressEvent(self, e):
         if e.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
@@ -14322,7 +15178,10 @@ class CropView(QGraphicsView):
             self.erased.emit(self.mapToScene(e.position().toPoint()))
             return
         if self.tool in DRAW_TOOLS and e.button() == Qt.MouseButton.LeftButton:
-            self._puntos = [self.mapToScene(e.position().toPoint())]
+            self._puntos = [self._punto(e)]
+            presion = pen_pressure() if self.tool == "trazo" else None
+            self._presion = [presion] if presion is not None else None
+            self._contorno, self._contorno_n = None, 0
             self._stab = None
             if self.smooth and self.tool in ("trazo", "rotulador", "borrador"):
                 self._stab = StrokeStabilizer(self.smooth)
@@ -14344,7 +15203,7 @@ class CropView(QGraphicsView):
             self.dragged.emit(self.mapToScene(e.position().toPoint()))
             return
         if self.tool in DRAW_TOOLS and self._puntos:
-            p = self.mapToScene(e.position().toPoint())
+            p = self._punto(e)
             if self.tool in ("trazo", "rotulador", "borrador"):
                 if self._stab is not None:
                     # el pincel va detras del raton: el temblor no llega a la linea
@@ -14352,6 +15211,9 @@ class CropView(QGraphicsView):
                     p = QPointF(*self._stab.move(p.x(), p.y()))
                     self._poner_hilo((p, raton))
                 self._puntos.append(p)
+                if self._presion is not None:
+                    presion = pen_pressure()
+                    self._presion.append(self._presion[-1] if presion is None else presion)
             else:
                 self._puntos = [self._puntos[0], p]
             self._pintar_preview()
@@ -14369,6 +15231,8 @@ class CropView(QGraphicsView):
             if self._stab is not None:
                 # al soltar, la linea llega hasta donde se solto
                 self._puntos += [QPointF(x, y) for x, y in self._stab.finish()]
+            if self._presion is not None:   # y lo que falte, con la ultima presion
+                self._presion += [self._presion[-1]] * (len(self._puntos) - len(self._presion))
             forma = self._forma()
             self._clear_preview()
             if len(forma["puntos"]) > 1 or forma["tipo"] in ("trazo", "rotulador", "borrar"):
@@ -14632,6 +15496,7 @@ class EditorDialog(QDialog):
         # incrustado: no es ventana; va dentro de la principal, en el sitio de
         # la vista previa (el modo editar). Quien lo mete alli le pone el padre
         super().__init__(None if (independiente or incrustado) else parent)
+        ipad_input()                            # la palma, el Pencil y los mandos grandes
         self.incrustado = incrustado
         # cada control con nombre: en la vista previa se reparten por zonas
         self._piezas: "OrderedDict[str, tuple[str, QWidget]]" = OrderedDict()
@@ -15620,7 +16485,9 @@ class EditorDialog(QDialog):
             return forma
         k = 1.0 / (self.render_scale or 1.0)
         puntos = []
-        for x, y in forma["puntos"]:
+        presion = shape_pressure(forma)         # la del Pencil va punto a punto
+        presiones = []
+        for n, (x, y) in enumerate(forma["puntos"]):
             p = inv.map(QPointF(x * k, y * k))
             # una decima de pixel del original sobra, y el raton repite el mismo
             # punto muchas veces: con 17 decimales y repetidos, los trazos eran
@@ -15628,11 +16495,22 @@ class EditorDialog(QDialog):
             q = [round(p.x(), 1), round(p.y(), 1)]
             if not puntos or q != puntos[-1]:
                 puntos.append(q)
+                if presion is not None:
+                    presiones.append(round(float(presion[n]), 2))
+            elif presion is not None:           # el mismo punto: cuenta lo mas apretado
+                presiones[-1] = max(presiones[-1], round(float(presion[n]), 2))
         if len(puntos) == 1 and len(forma["puntos"]) > 1:
             puntos.append(list(puntos[0]))     # un clic sin mover sigue siendo un punto
+            if presion is not None:
+                presiones.append(presiones[0])
         estira = math.sqrt(abs(inv.determinant())) or 1.0
-        return dict(forma, puntos=puntos,
-                    grosor=max(0.1, forma.get("grosor", 4) * k * estira))
+        salida = dict(forma, puntos=puntos,
+                      grosor=max(0.1, forma.get("grosor", 4) * k * estira))
+        if presion is not None:
+            salida["presion"] = presiones
+        else:
+            salida.pop("presion", None)
+        return salida
 
     @Slot(object)
     def on_drawn(self, forma: dict):
@@ -16679,11 +17557,15 @@ one comes out as a PNG of its first frame.</li>
 <li>Under the categories, <b>Grade &amp; comment</b> belongs to the thumbnail
 you have chosen: a grade from 0 to 10 (decimals allowed) and a free comment,
 for images, GIFs and videos alike.</li>
-<li>Next to it, the <b>General comment</b> belongs to the student, not to a file: each
-folder is a student (in a class folder, its subfolders). Click a folder without
-choosing a file and you can only write there. It shows the same in the large
-window, it is saved in the library and it can be undone. The comment bank
-writes into whichever of the two boxes you clicked last.</li>
+<li>The comment box has two tabs. <b>File</b> is the comment of the chosen file;
+<b>General</b> is the general comment of the student, not of a file: each folder is a
+student (in a class folder, its subfolders), and the tab says whose it is. Click a tab
+to change what the box shows; a dot marks the tab that has something written. Click a
+folder without choosing a file and the General tab opens by itself; choose a file and
+it goes back to File. A tab you click yourself stays as you move from file to file.
+<i>Phrases</i>, the paragraph button, <i>Translate</i>, <i>Rewrite</i> and <i>Clear</i>
+work on the tab you see (on General, Clear removes only the general comment). It is the
+same in the large window, it is saved in the library and it can be undone.</li>
 <li>Select one or more files and press a number from <b>1</b> to <b>9</b>: that becomes
 their grade (one undo step).</li>
 <li><b>Delete</b> (or right-click ▸ <i>Remove from DriloBoard</i>) takes the selected
@@ -16691,7 +17573,7 @@ files out of DriloBoard — <b>they stay on the disk</b>, they just stop showing
 them back, and <b>Library ▸ Removed files…</b> lists them to bring back any time.</li>
 <li>Press <b>[[note]]</b> (or right-click ▸ <i>Grade / comment…</i>) to jump to the
 grade box; <b>Tab</b> goes on to the comment. They are saved as you type.
-The copy icon in the top right corner of the box (and of the general comment) puts its text on the clipboard. Drag the little handle under
+The copy icon in the top right corner of the box puts the text of the tab you see on the clipboard. Drag the little handle under
 the comment box to make it taller or shorter (double-click it for the usual size).</li>
 <li><b>Comment bank</b> (<i>Phrases</i> under the comment, <b>[[bank]]</b>, or
 <i>View ▸ Comment bank</i>): your ready-made phrases, as in Feedback 3000, in two
@@ -16705,7 +17587,7 @@ lets you recolour, recategorise, move or delete them at once. Keep several banks
 language, per subject) and <b>Import</b> / <b>Export</b> them as .json — the files of
 Feedback 3000 open as they are. The bank opens in its own window (tick <i>Keep on
 top</i> to keep it in sight); in the large viewer it opens at the right of the image.
-It writes into the comment you clicked last.</li>
+It writes into the comment you clicked last, in the tab it shows (File or General).</li>
 <li><b>Marking time</b> (tick <b>Time</b> at the top, or <i>View ▸ Track marking time</i>; off until you turn it on):
 it starts counting when you <b>click or double-click a file</b>, follows you when you move
 to another one (arrows, the large viewer) and <b>stops after 2 minutes without touching
@@ -17003,6 +17885,8 @@ thumbnails</b> — black, grey, white or any colour of yours.</li>
 <li><b>Show in the window</b>: hide the ticks and buttons you do not use, parts of the
 side columns, or a whole column. Nothing is deleted, and a filter you hide is switched
 off.</li>
+<li><b>iPad and Apple Pencil</b>: touch-size controls, palm rejection, Pencil pressure
+and press-and-hold (see below).</li>
 <li><b>Interface size</b>, and <b>Restore defaults</b> to get the original colours with
 everything in sight.</li>
 </ul>
@@ -17020,6 +17904,38 @@ buttons wrap onto another line, and the side columns scroll if they do not fit.<
 (75 % to 200 %), for small laptops or big monitors. DriloBoard restarts to apply
 it, after saving your library, and remembers the size. The window never opens
 larger than your screen.</p>
+
+<a name="ipad"></a><h3>iPad and Apple Pencil</h3>
+<p>With the iPad as a display of the Mac (<b>Sidecar</b>), drag the DriloBoard window
+— or just the editor, with its own-window button — onto it. Everything here is in
+<b>Settings ▸ iPad and Apple Pencil</b>, works at once and is remembered on this
+computer.</p>
+<ul>
+<li><b>Touch-size controls</b>: a window that is on the iPad gets bigger buttons,
+ticks, sliders, scroll bars, rows and menus, easy to hit with a finger; back on the
+Mac screen it returns to normal. <i>Always</i> forces them everywhere (also if the iPad
+is not recognised), <i>Never</i> switches them off. On those windows <b>one finger moves
+the image</b> and a <b>pinch zooms</b> (preview, large viewer and editor), a tap on a
+slider takes the handle there, and dragging a finger over a slider or a list of
+choices scrolls the page instead of changing its value. The mouse wheel still
+zooms.</li>
+<li><b>Palm rejection</b>: while the Pencil touches the screen, hovers near it or was
+used a second ago, whatever else touches the iPad — your palm — clicks, scrolls and
+opens nothing. <i>Only the Pencil taps</i> goes further: on the screen where you use the
+Pencil a finger or the mouse never click (fingers still scroll and pinch), and the
+status bar says so if you try. The mouse on your other screens always works.</li>
+<li><b>Pencil pressure</b>: the <b>Pen</b> of the editor and the pencil used to annotate
+a video draw thin when you press lightly and thick when you press hard; the size you
+chose is the width at medium pressure. It is saved with the stroke, so exports, PDFs
+and recorded videos show it too. Strokes made with the mouse, and the ones you
+already had, keep their even width.</li>
+<li><b>Press and hold = right click</b>: the Pencil has no right button. Keep it still
+on a folder, a thumbnail, a category or a button for a moment and its menu opens. Not
+while a drawing tool is in use (there, holding still is drawing).</li>
+</ul>
+<p>Fingers can tap, scroll and pinch; to <b>drag</b> something (a thumbnail onto a
+category, a slider, a stroke) use the Pencil, because macOS turns a dragging finger
+into scrolling.</p>
 
 <h3>Images, Videos and Sounds</h3>
 <ul>
@@ -17521,6 +18437,62 @@ class SettingsDialog(QDialog):
         lay.addWidget(nota)
 
         lay.addSpacing(10)
+        lay.addWidget(host.section("IPAD AND APPLE PENCIL"))
+        ipad = QGridLayout()
+        ipad.setColumnStretch(1, 1)
+        lay.addLayout(ipad)
+        self.ipad_combos: dict[str, QComboBox] = {}
+        for n, (clave, titulo, opciones, ayuda) in enumerate((
+                ("touch", "Touch-size controls",
+                 (("auto", "On the iPad only (automatic)"), ("on", "Always"),
+                  ("off", "Never")),
+                 "Bigger buttons, sliders, scroll bars and rows, easy to hit with a finger. "
+                 "On those windows one finger moves the image, a pinch zooms, a tap on a "
+                 "slider takes the handle there and dragging a finger over a slider or a "
+                 "list of choices scrolls the page instead of changing its value."),
+                ("palm", "Palm rejection",
+                 (("auto", "Ignore touches while the Pencil is in use"),
+                  ("pencil", "Only the Pencil taps on its screen"), ("off", "Off")),
+                 "While the Pencil is on the screen, near it, or was used a second ago, "
+                 "anything else that touches the iPad (your palm) clicks and scrolls "
+                 "nothing. With 'Only the Pencil taps', a finger or the mouse never click "
+                 "on the screen where you use the Pencil: fingers still scroll and pinch. "
+                 "The mouse on the other screens always works."))):
+            et = QLabel(titulo)
+            et.setToolTip(ayuda)
+            ipad.addWidget(et, n, 0)
+            cmb = QComboBox()
+            cmb.setToolTip(ayuda)
+            for valor, nombre in opciones:
+                cmb.addItem(nombre, valor)
+            cmb.activated.connect(lambda _i, k=clave, c=cmb: host.set_ipad_pref(
+                k, c.currentData()))
+            self.ipad_combos[clave] = cmb
+            fila = QHBoxLayout()
+            fila.addWidget(cmb)
+            fila.addStretch(1)
+            ipad.addLayout(fila, n, 1)
+        self.ipad_checks: dict[str, QCheckBox] = {}
+        for clave, nombre, ayuda in (
+                ("pressure", "Pencil pressure changes the width of the pen stroke",
+                 "Press lightly for a thin line and harder for a thick one; the size you "
+                 "chose is the width at medium pressure. Works with any pen that reports "
+                 "pressure. Off: every stroke has the chosen width."),
+                ("hold", "Press and hold with the Pencil = right click",
+                 "The Pencil has no right button: keep it still on something for a moment "
+                 "and its menu opens. Only on windows with touch-size controls, and not "
+                 "while a drawing tool is in use.")):
+            c = QCheckBox(nombre)
+            c.setToolTip(ayuda)
+            c.toggled.connect(lambda on, k=clave: host.set_ipad_pref(k, on))
+            self.ipad_checks[clave] = c
+            lay.addWidget(c)
+        self.lbl_ipad = QLabel()
+        self.lbl_ipad.setWordWrap(True)
+        themed(self.lbl_ipad, css="color:%(dim)s;")
+        lay.addWidget(self.lbl_ipad)
+
+        lay.addSpacing(10)
         lay.addWidget(host.section("SIZE"))
         fila = QHBoxLayout()
         fila.addWidget(QLabel("Interface size (restarts DriloBoard)"))
@@ -17582,6 +18554,14 @@ class SettingsDialog(QDialog):
             casilla.setChecked(valor)
             casilla.blockSignals(False)
         self.cmb_scale.setCurrentIndex(self.cmb_scale.findData(load_ui_scale()))
+        prefs = ipad_prefs()
+        for clave, cmb in self.ipad_combos.items():
+            cmb.setCurrentIndex(cmb.findData(prefs[clave]))
+        for clave, c in self.ipad_checks.items():
+            c.blockSignals(True)
+            c.setChecked(prefs[clave])
+            c.blockSignals(False)
+        self.lbl_ipad.setText(ipad_status_text())
 
 
 # --------------------------------------------------------------------------- #
@@ -17711,6 +18691,8 @@ class MainWindow(QMainWindow):
         self.show_timer = True                       # el reloj abierto o plegado
         self._activity = ActivityFilter(self.tracker)
         QApplication.instance().installEventFilter(self._activity)
+        # el iPad: la palma, el Pencil y los mandos grandes; sus avisos, abajo
+        ipad_input().notice = status_notice(self)
         self.show_notes = True                       # verlas u ocultarlas (Ctrl+G)
         self.preview_notes = True                    # barra de nota bajo la vista previa
         self.viewer_notes = True                     # y en la ventana grande
@@ -18840,8 +19822,7 @@ class MainWindow(QMainWindow):
         self.note_heights[compact] = h
         for e in self.live_note_editors():
             if e.compact == compact:
-                e.txt.setFixedHeight(h)
-                e.size_general(h)
+                e.set_box_height(h)
         if guardar:
             self.touch()
 
@@ -20340,7 +21321,8 @@ class MainWindow(QMainWindow):
         SK.bind_action(a, "theme")
         a = v.addAction("Settings\u2026", self.show_settings)
         a.setMenuRole(QAction.MenuRole.NoRole)      # en macOS, que no se lo lleve de aqui
-        a.setToolTip("Colours, which parts of the window are shown and the interface size")
+        a.setToolTip("Colours, which parts of the window are shown, the iPad and Apple "
+                     "Pencil options and the interface size")
         tam = v.addMenu("Interface size")
         tam.setToolTip("Scales the window, the menus and the dialogs. "
                        "DriloBoard restarts to apply it.")
@@ -20465,6 +21447,16 @@ class MainWindow(QMainWindow):
     def _sync_settings(self):
         if self._settings is not None:
             self._settings.sync()
+
+    def set_ipad_pref(self, clave: str, valor):
+        """Una preferencia del iPad y el Pencil: vale al momento, sin reiniciar."""
+        if ipad_prefs().get(clave) == valor:
+            return
+        if not save_ipad_pref(clave, valor):
+            self.statusBar().showMessage(
+                "Could not save that setting: it will last until you close DriloBoard.", 6000)
+        ipad_input().refresh_all()
+        self._sync_settings()
 
     def set_ui_color(self, clave: str, color: str | None):
         """clave: accent, canvas o grid. None: el del tema."""
@@ -24118,6 +25110,7 @@ def main():
     app.setWindowIcon(app_icon())
     if "--selftest" in sys.argv:
         sys.exit(selftest())
+    ipad_input()
     win = MainWindow()
     area = app.primaryScreen().availableGeometry()
     win.resize(*fit_to_screen(win.width(), win.height(), (area.width(), area.height())))

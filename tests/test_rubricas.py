@@ -321,7 +321,7 @@ hechos = win.marking_progress()["done"]
 assert win.set_rubric_levels(ctx, {"c1": "l2", "c2": "l2", "c3": "l2"})
 assert win.folder_grades == {luis: 5.0} and l0 not in win.notes and l1 not in win.notes
 assert win.rubric_grade(ctx) == 5.0 and win.folder_grade_of(luis) == 5.0
-assert "Luis · 5 / 10" in ed.lbl_gen.text(), ed.lbl_gen.text()
+assert "Luis · 5 / 10" in ed.tabs.tabText(1), ed.tabs.tabText(1)
 assert win.folder_fully_graded(luis) and win.marking_progress()["done"] == hechos + 1
 assert win._folder_avg(win.tree_of(luis)) == 5.0
 # en la clase: la entrega de Luis y los dos archivos de Ana -> (5 + 8.5 + 8) / 3

@@ -176,17 +176,21 @@ just a fragment marked with `I` and `O`.
 Under the categories, give the chosen file a **grade from 0 to 10** (decimals
 allowed) and a free **comment** — images, GIFs and videos alike. The grade
 shows on the thumbnail, coloured red / amber / green; a speech bubble means
-there is a comment, which you can read by hovering; the copy icon in the top right corner of the comment box (and of the
-general comment) puts it on the clipboard. Press `N` to jump to the grade box. **A+ / A−** (or `Ctrl` + mouse wheel over the box)
+there is a comment, which you can read by hovering; the copy icon in the top right corner of the comment box puts the text
+of the tab you see on the clipboard. Press `N` to jump to the grade box. **A+ / A−** (or `Ctrl` + mouse wheel over the box)
 make the comment text bigger or smaller in every comment box, and **¶**
 starts a new line where the cursor is. Saved as you type, undoable, and carried by *Export library…*.
 Grade and comment in the right column while the preview shows the file: the
 comment's buttons (*Phrases*, *Rubric*, *Translate to EN*, *Rewrite formally*, ¶,
 reset grade, A− / A+) sit right under its box. The large window has its own grade
-and comment bar under the image, so you can grade while you watch there too. Beside the file comment, a **General comment**
-box belongs to the student (the folder) rather than to a file: click a folder
-without choosing a file and that is the only box you can write in. The comment
-bank writes into whichever box you clicked last. *Library ▸ Export grades and comments…*
+and comment bar under the image, so you can grade while you watch there too. The comment box has two tabs:
+**File** is the comment of the chosen file and **General** is the general comment of
+the student (the folder), with the student's name on the tab. Click a tab to change
+what the box shows; a dot marks the tab that has something written. Click a folder
+without choosing a file and the General tab opens by itself; choose a file and it goes
+back to File, while a tab you click yourself stays as you move between files. The
+comment bank, ¶, *Translate*, *Rewrite* and *Clear* work on the tab you see (on
+General, *Clear* removes only the general comment). *Library ▸ Export grades and comments…*
 writes the files in view to a **PDF with thumbnails**, a **spreadsheet (CSV)**
 or a **Word document**.
 Untick *Grades* (or `Ctrl+G`) to hide them all — handy before projecting in
@@ -348,7 +352,8 @@ and flat, compact controls.
 The **Settings** button (next to Light / Dark) or *View ▸ Settings* opens a window
 where every change shows at once: the theme, the **accent colour**, what is
 **behind the preview and the thumbnails** (black, grey, white or your own), which
-ticks, buttons and parts of the side columns are **shown**, and the interface size.
+ticks, buttons and parts of the side columns are **shown**, the **iPad and Apple
+Pencil** options and the interface size.
 Nothing is deleted when you hide something, a filter you hide is switched off, and
 *Restore defaults* puts the original colours and everything back.
 
@@ -362,6 +367,29 @@ columns scroll when they do not fit.
 **Interface size**
 *View ▸ Interface size* scales the whole window, menus and dialogs
 from 75 % to 200 %. DriloBoard restarts to apply it and remembers the choice.
+
+**iPad and Apple Pencil**
+With the iPad as a display of the Mac (Sidecar), drag the window — or just the
+editor — onto it. *Settings ▸ iPad and Apple Pencil* has four things, applied at
+once and remembered on this computer:
+- **Touch-size controls**: a window that is on the iPad gets bigger buttons, ticks,
+  sliders, scroll bars, rows and menus; back on the Mac it returns to normal
+  (*Always* / *Never* override it). There, one finger moves the image, a pinch
+  zooms, a tap on a slider takes the handle there, and a finger scrolling over a
+  slider or a drop-down no longer changes its value.
+- **Palm rejection**: while the Pencil touches the screen, hovers near it or was
+  used a second ago, anything else touching the iPad clicks, scrolls and opens
+  nothing. *Only the Pencil taps* never lets a finger or the mouse click on the
+  Pencil's screen (fingers still scroll and pinch); the mouse on the other
+  screens always works.
+- **Pencil pressure**: the Pen of the editor and of the video annotations draws
+  thin or thick with how hard you press, and exports, PDFs and recorded videos
+  keep it. Mouse strokes and old strokes stay as they were.
+- **Press and hold = right click**: keep the Pencil still on something and its
+  menu opens (not while a drawing tool is in use).
+
+Fingers tap, scroll and pinch; dragging (a thumbnail onto a category, a slider)
+needs the Pencil, because macOS turns a dragging finger into scrolling.
 
 **Undo everywhere**
 `Ctrl+Z` covers the lot — edits, assignments, categories, folders — for the

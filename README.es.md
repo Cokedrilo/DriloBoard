@@ -378,18 +378,24 @@ lo que ya ves. `Intro` salta al primer resultado. En modo ciego se apaga.
 - Es del archivo que tengas elegido en la rejilla (el del foco): una **nota de
   0 a 10**, con decimales, y un **comentario** libre. Vale igual para imágenes,
   GIF y vídeos.
-- Al lado, la caja **General comment** es del alumno, no de un archivo: cada
-  carpeta es un alumno (en una carpeta de clase, sus subcarpetas). Si pinchas
-  una carpeta sin elegir ningún archivo, solo se puede escribir ahí. Sale igual
-  en la ventana grande, se guarda en la biblioteca y se
-  puede deshacer. El banco de frases escribe en la caja que tocaste la última.
+- La caja del comentario tiene dos pestañas. **File** es el comentario del
+  archivo elegido; **General** es el comentario general del alumno, no de un
+  archivo: cada carpeta es un alumno (en una carpeta de clase, sus
+  subcarpetas), y la pestaña dice de quién es. Pincha una pestaña para cambiar
+  lo que enseña la caja; un punto marca la pestaña que tiene algo escrito. Si
+  pinchas una carpeta sin elegir ningún archivo, se abre sola la pestaña
+  General; al elegir un archivo vuelve a File. La pestaña que eliges a mano se
+  queda puesta aunque pases de un archivo a otro. El banco de frases, ¶,
+  *Translate*, *Rewrite* y *Clear* actúan sobre la pestaña que se ve (en
+  General, *Clear* quita solo el comentario general). Sale igual en la ventana
+  grande, se guarda en la biblioteca y se puede deshacer.
 - Elige uno o varios archivos y pulsa un número del **1** al **9**: esa es su
   nota (un solo paso de deshacer).
 - `N` (o clic derecho ▸ *Grade / comment…*) te lleva a la casilla de la nota;
   `Tab` pasa al comentario. Se guarda solo al dejar de escribir un momento o al
   cambiar de archivo. El icono de copiar, en la esquina de arriba a la
-  derecha de la caja (y de la del comentario general), copia su texto al
-  portapapeles, para pegarlo donde haga falta.
+  derecha de la caja, copia al portapapeles el texto de la pestaña que se ve,
+  para pegarlo donde haga falta.
 - La caja del comentario se agranda o achica arrastrando el **tirador** de
   cuatro puntitos que tiene debajo; doble clic la deja como siempre. El alto
   se recuerda y vale para todas las cajas del mismo sitio.
@@ -757,6 +763,43 @@ al 200 %, para portátiles pequeños o monitores grandes. DriloBoard se reinicia
 solo para aplicarlo (guarda antes la biblioteca) y recuerda el tamaño. La ventana
 nunca se abre más grande que la pantalla.
 
+## iPad y Apple Pencil
+
+Con el iPad como pantalla del Mac (Sidecar), arrastra a él la ventana de
+DriloBoard, o solo el editor en su ventana propia. En *Settings* ▸ *iPad and
+Apple Pencil* hay cuatro cosas, que valen al momento (sin reiniciar) y se
+recuerdan en este ordenador (`interfaz.json`):
+
+- **Touch-size controls** (mandos grandes): la ventana que está en el iPad pasa a
+  tener botones, casillas, barras, barras de desplazamiento, filas y menús más
+  grandes, para acertar con el dedo; al volver a la pantalla del Mac queda como
+  siempre. *Always* los pone en todas partes (también si no reconoce el iPad) y
+  *Never* los quita. En esas ventanas **un dedo mueve la imagen** y el
+  **pellizco hace zoom** (vista previa, visor grande y editor), un toque en una
+  barra lleva el mando ahí, y arrastrar un dedo sobre una barra o un desplegable
+  desplaza la página en vez de cambiarle el valor. La rueda del ratón sigue
+  siendo zoom.
+- **Palm rejection** (la palma): mientras el Pencil toca la pantalla, está cerca
+  de ella o se usó hace un segundo, lo demás que toque el iPad —la palma de la
+  mano— no pulsa, no desplaza y no abre menús. Con *Only the Pencil taps*, en la
+  pantalla donde usas el Pencil ni el dedo ni el ratón pulsan nunca (los dedos
+  siguen desplazando y pellizcando) y la barra de abajo lo avisa si lo intentas.
+  El ratón en las otras pantallas funciona siempre. Con una tableta de dibujo en
+  una pantalla normal no se descarta nada.
+- **Pencil pressure** (presión): el **Pen** del editor y el lápiz de anotar un
+  vídeo pintan fino al apretar poco y gordo al apretar mucho; el tamaño elegido
+  es el grosor al apretar a medias. Se guarda con el trazo (un valor por punto),
+  así que sale igual al exportar, en los PDF y en los vídeos grabados. Los trazos
+  hechos con el ratón, y los que ya tenías, siguen con grosor fijo.
+- **Press and hold = right click**: el Pencil no tiene botón derecho; déjalo
+  quieto un momento sobre una carpeta, una miniatura, una categoría o un botón y
+  sale su menú. No mientras hay una herramienta de dibujo puesta (ahí, quedarse
+  quieto es dibujar).
+
+Con el dedo se puede tocar, desplazar y pellizcar; para **arrastrar** algo (una
+miniatura a una categoría, una barra, un trazo) hace falta el Pencil, porque
+macOS convierte el dedo que arrastra en desplazamiento.
+
 ## Tema oscuro o claro
 
 El botón **Light / Dark** de arriba a la derecha, el menú *View* o `Ctrl+T`
@@ -770,8 +813,8 @@ negro y controles planos y compactos.
 El botón **Settings** (junto a Light / Dark) o *View* ▸ *Settings* abre una
 ventana donde cada cambio se ve al momento: el tema, el **color de acento**, el
 **fondo de la vista previa y de las miniaturas** (negro, gris, blanco o el que
-quieras), qué casillas, botones y partes de las columnas laterales **se ven** y el
-tamaño de la interfaz. Esconder algo no borra nada, un filtro que escondes se
+quieras), qué casillas, botones y partes de las columnas laterales **se ven**, lo
+del **iPad y el Apple Pencil** y el tamaño de la interfaz. Esconder algo no borra nada, un filtro que escondes se
 apaga y *Restore defaults* devuelve los colores originales y todo a la vista.
 
 ## Deshacer

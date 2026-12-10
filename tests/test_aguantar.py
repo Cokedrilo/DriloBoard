@@ -352,6 +352,15 @@ assert espera(lambda: not medio.exists(), 3000), "cancelado: no queda archivo"
 escritor = visor.AnnotatedVideoWriter(str(TMP / "no_existe.mp4"), anotaciones, str(medio))
 bien, error = escritor.run()
 assert not bien and error, (bien, error)
+# si falla, lo que ya habia con ese nombre sigue ahi (se graba aparte y solo al
+# final ocupa su sitio)
+tam = salida.stat().st_size
+escritor = visor.AnnotatedVideoWriter(str(TMP / "no_existe.mp4"), anotaciones, str(salida))
+bien, error = escritor.run()
+assert not bien, (bien, error)
+assert espera(lambda: not any(".writing-" in f.name for f in TMP.iterdir()), 3000), \
+    "queda el temporal: %s" % [f.name for f in TMP.iterdir()]
+assert salida.exists() and salida.stat().st_size == tam, "un fallo borro el video que habia"
 print("   cancelar no deja nada a medias y un video roto avisa")
 
 # desde la ventana: sin dialogos (el nombre lo pone la prueba)

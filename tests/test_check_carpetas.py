@@ -99,4 +99,43 @@ win3.set_show_notes(True)
 assert media(luis) == 6.75
 win3.folder_tree.grab().save(str(TMP / "arbol.png"))    # pinta con el delegado
 win3.close()
+
+if visor.HAS_VIDEO:
+    print("6. CON TIPOS QUE NO SE LISTAN, NO SE MARCA SOLA")
+    visor.STATE_FILE = TMP / "biblioteca_tipos.json"
+    clase = TMP / "clase"
+    (clase / "Marta").mkdir(parents=True)
+    foto = str(clase / "Marta" / "e0.png")
+    img.save(foto)
+    shutil.copy(APP / "tests" / "datos" / "muestra.webm", clase / "Marta" / "anim.webm")
+    marta, raiz = str(clase / "Marta"), str(clase)
+    win4 = visor.MainWindow()
+    win4.show()
+    win4.chk_videos.setChecked(True)
+    win4.chk_recursive.setChecked(True)
+    win4.add_folders([raiz])
+    app.processEvents()
+    win4.store_note(foto, {"grade": 8.0})
+    assert marta not in win4.folders_done, "el video no tiene nota"
+    win4.close()                                # se guarda: subcarpetas y Videos puestos
+    # al abrir, la carga no puede refrescar a medias (solo imagenes, sin los
+    # videos aun) y dar la carpeta por corregida
+    win5 = visor.MainWindow()
+    win5.show()
+    app.processEvents()
+    assert win5.recursive and win5.show_videos
+    assert marta not in win5.folders_done and raiz not in win5.folders_done, \
+        "al abrir se marco sola una carpeta con un video sin nota"
+    # Videos quitado: el video no se ve, pero sigue sin nota
+    win5.chk_videos.setChecked(False)
+    app.processEvents()
+    assert marta not in win5.folders_done and marta not in win5.folders_auto, \
+        "con Videos quitado se dio por corregida"
+    win5.chk_videos.setChecked(True)
+    video = str(clase / "Marta" / "anim.webm")
+    win5.store_note(video, {"grade": 6.0})
+    assert marta in win5.folders_done, "con todo calificado si se marca"
+    win5.close()
+    print("   ni al abrir ni con Videos quitado; con todo calificado, si")
+
 print("\nCHECK CARPETAS OK")

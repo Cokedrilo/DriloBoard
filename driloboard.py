@@ -113,7 +113,7 @@ except ImportError:                                     # pragma: no cover
     HAS_VIDEO_EXPORT = False
 
 APP_NAME = "DriloBoard"
-VERSION = "2.16.0"
+VERSION = "2.16.1"
 
 
 def app_dir() -> Path:
@@ -2622,6 +2622,10 @@ class AnnotatedVideoWriter(QObject):
                  captions: bool = True, audio: bool = True):
         super().__init__(parent)
         self.path, self.destino = path, destino
+        # se graba aparte y solo al final pasa a llamarse 'destino': si algo
+        # falla, lo que ya hubiera con ese nombre sigue intacto
+        raiz, ext = os.path.splitext(destino)
+        self._out = "%s.writing-%d%s" % (raiz, os.getpid(), ext or ".mp4")
         self.lista = sorted((dict(a) for a in lista), key=lambda a: a["ms"])
         self.captions, self.audio = captions, audio
         self.frames = 0                     # fotogramas escritos
@@ -2665,12 +2669,19 @@ class AnnotatedVideoWriter(QObject):
         self.start()
         if self._result is None:
             self._loop.exec()
-        return self._result or (False, "cancelled")
+        bien, texto = self._result or (False, "cancelled")
+        if bien:
+            try:
+                os.replace(self._out, self.destino)
+            except OSError as e:
+                self._drop_partial()
+                return False, "could not save the video as %s: %s" % (self.destino, e)
+        return bien, texto
 
     def start(self):
         try:
-            if os.path.exists(self.destino):
-                os.remove(self.destino)
+            if os.path.exists(self._out):
+                os.remove(self._out)
         except OSError as e:
             self._fail(str(e))
             return
@@ -2728,7 +2739,7 @@ class AnnotatedVideoWriter(QObject):
         self._rec.setQuality(QMediaRecorder.Quality.VeryHighQuality)
         if fps > 0:
             self._rec.setVideoFrameRate(fps)
-        self._rec.setOutputLocation(QUrl.fromLocalFile(self.destino))
+        self._rec.setOutputLocation(QUrl.fromLocalFile(self._out))
         self._rec.setAutoStop(True)             # se para solo cuando acaban video y sonido
 
     def _on_frame(self, frame):
@@ -2835,8 +2846,8 @@ class AnnotatedVideoWriter(QObject):
 
     def _drop_partial(self):
         try:
-            if os.path.exists(self.destino):
-                os.remove(self.destino)
+            if os.path.exists(self._out):
+                os.remove(self._out)
         except OSError:
             pass
 
@@ -11063,8 +11074,13 @@ class TimeTracker(QObject):
             if ahora - self.last > IDLE_SECONDS:
                 self._close(self.last)          # lo que pasaste sin tocar nada, fuera
             elif ahora - self.start >= TIME_FLUSH:
-                self._close(ahora)              # se guarda a ratos, por si se cierra mal
-                self.start = ahora
+                # se guarda a ratos, por si se cierra mal; pero solo hasta lo
+                # ultimo que tocaste: lo de despues aun no se sabe si cuenta
+                # (si pasan IDLE_SECONDS sin tocar nada, no). Antes se apuntaba
+                # hasta 'ahora' y cada parada por inactividad sumaba 1-2 min
+                fin = min(ahora, self.last)
+                self._close(fin)
+                self.start = fin
         self.changed.emit()
 
     def _close(self, fin: float):
@@ -18088,12 +18104,16 @@ subfolder per student, and every subfolder becomes <i>Name of the folder.pdf</i>
 everything inside it (submissions in deeper folders included). With several images
 selected, only those go in.</li>
 <li><b>Library ▸ Export library…</b> saves the whole classification —
-folders, categories, assignments, edits and drawings — into one file.
+folders, categories, assignments, edits and drawings, grades and comments
+(each student's general comment too), files marked <i>Not submitted</i>,
+removed files, folders ticked as done and the marking time — into one file.
 Paths are stored relative to a common root, so the file also works on
 another computer or after moving the images. On import DriloBoard asks
 where they are now and repoints everything.</li>
 <li>Importing offers <i>Replace</i> or <i>Merge</i>. Merging joins categories
-with the same name instead of duplicating them, and keeps your own edits.</li>
+with the same name instead of duplicating them, and keeps your own edits and
+general comments. Marking time and folders done are always added, never
+replaced, and importing the same file twice does not count the time twice.</li>
 </ul>
 
 <h3>Keyboard</h3>
@@ -18207,8 +18227,9 @@ into scrolling.</p>
 <ul>
 <li>The three ticks in the top left corner of the thumbnails choose <b>what is
 listed</b>: <b>Images</b> (on by default, GIFs included), <b>Videos</b> and
-<b>Sounds</b> (off by default). Each shows its count and is remembered. While <i>Images</i> is off, folders are not ticked as done on their
-own.</li>
+<b>Sounds</b> (off by default). Each shows its count and is remembered. A folder
+with files of a kind that is not listed (Videos off, for example) is not ticked as
+done on its own: those files may still need a grade.</li>
 <li><b>Sounds</b> (mp3, wav, m4a, flac, ogg, aiff…) show a musical note with their
 duration. The bar under the preview and the large window plays and pauses
 (<b>Space</b>), moves through the sound, loops it (<b>[[loop]]</b>, off by default),
@@ -18305,7 +18326,10 @@ comment, sort files into categories, edit and draw on images, comment and draw
 on video frames, compare two images and export the documents.</li>
 <li>Every change it makes is <b>one step of Ctrl+Z</b>, like yours. Your files
 are never modified; exporting never replaces a file unless you tell the
-assistant to.</li>
+assistant to, and never a student's work, even then: the original, any file in the
+library's folders or anything with grades or drawings. A video is written aside
+and only takes its name when it is finished, so a failed export leaves what was
+there.</li>
 <li>Nothing is opened to the network: the assistant talks to DriloBoard through
 a local channel that only your user on this computer can use. Untick <i>Let AI
 assistants control DriloBoard</i> and they are told it is switched off.</li>
@@ -20879,15 +20903,20 @@ class MainWindow(QMainWindow):
 
     def auto_check_folders(self) -> bool:
         """Marca sola cada carpeta la PRIMERA vez que todos sus archivos tienen
-        nota. Despues manda el usuario: si la desmarca, no se vuelve a marcar."""
-        if not self.show_images:
-            return False        # solo se ve una parte: no da la carpeta por corregida
+        nota. Despues manda el usuario: si la desmarca, no se vuelve a marcar.
+        Una carpeta con archivos de un tipo que no se lista (la casilla Videos
+        quitada, por ejemplo) no se marca: de esos no se sabe si tienen nota."""
         cambio = False
+
+        def oculto(node) -> bool:
+            return any(c and not self.kind_visible(t)
+                       for t, c in self.kind_counts(node).items())
 
         def visita(node):
             nonlocal cambio
             f = node["path"]
-            if f not in self.folders_auto and self.folder_fully_graded(f):
+            if f not in self.folders_auto and self.folder_fully_graded(f) \
+                    and not oculto(node):
                 self.folders_auto.add(f)
                 self.folders_done.add(f)
                 cambio = True
@@ -22013,6 +22042,7 @@ class MainWindow(QMainWindow):
             video_marks=self.video_marks, notes=self.notes,
             video_reviews=self.video_reviews)
         datos.update(self.rubric_export(datos["raiz"]))
+        datos.update(self.extras_export(datos["raiz"]))
         try:
             with open(destino, "w", encoding="utf-8") as f:
                 json.dump(datos, f, indent=1, ensure_ascii=False)
@@ -22109,6 +22139,52 @@ class MainWindow(QMainWindow):
              "folder_grades": {to_portable(f, raiz): g for f, g in self.folder_grades.items()}}
         return {k: v for k, v in d.items() if v}
 
+    def extras_export(self, raiz: str) -> dict:
+        """Lo demas que es de la biblioteca y no va en build_export: el
+        comentario general de cada alumno, los archivos 'Not submitted', los
+        quitados, las carpetas dadas por corregidas y el tiempo de correccion."""
+        def rutas(lista):
+            return sorted(to_portable(p, raiz) for p in lista)
+        d = {"folder_comments": {to_portable(f, raiz): t
+                                 for f, t in self.folder_comments.items()},
+             "empties": rutas(self.empties),
+             "removed": rutas(self.removed),
+             "folders_done": rutas(self.folders_done),
+             "folders_auto": rutas(self.folders_auto),
+             "times": {to_portable(p, raiz): t for p, t in self.times.items()}}
+        return {k: v for k, v in d.items() if v}
+
+    def extras_import(self, datos: dict, raiz: str, reemplazar: bool):
+        """Lo contrario. Al fundir, tu comentario general no se pisa y los
+        conjuntos se suman. El tiempo y las carpetas corregidas se suman
+        siempre, tambien al reemplazar: deshacer no los devuelve, asi que no se
+        tira nada de lo que ya tenias."""
+        def rutas(clave):
+            crudo = datos.get(clave)
+            return {from_portable(p, raiz) for p in crudo if isinstance(p, str) and p} \
+                if isinstance(crudo, list) else set()
+        crudo = datos.get("folder_comments")
+        comentarios = {from_portable(f, raiz): t for f, t in crudo.items()
+                       if isinstance(f, str) and isinstance(t, str) and t.strip()} \
+            if isinstance(crudo, dict) else {}
+        vacios = {p for p in rutas("empties") if is_empty_file(p)}
+        quitados = rutas("removed")
+        if reemplazar:
+            self.folder_comments = comentarios
+            self.removed = quitados
+            self.empties = vacios
+        else:
+            for f, t in comentarios.items():
+                self.folder_comments.setdefault(f, t)
+            self.removed |= quitados
+            self.empties |= vacios
+        self.folders_done |= rutas("folders_done")
+        self.folders_auto |= rutas("folders_auto")
+        for p, tramos in clean_times(datos.get("times")).items():
+            mios = self.times.setdefault(from_portable(p, raiz), [])
+            ya = {tuple(t) for t in mios}           # importar dos veces no duplica
+            mios.extend(t for t in tramos if tuple(t) not in ya)
+
     def rubric_import(self, datos: dict, raiz: str, reemplazar: bool):
         """Lo contrario: lo tuyo no se pisa al fundir, y una rubrica que ya
         tienes (el mismo id) se queda como la tienes."""
@@ -22170,6 +22246,7 @@ class MainWindow(QMainWindow):
                     self.notes[p] = junta
                     nuevas_notas += 1
         self.rubric_import(datos, raiz, reemplazar)
+        self.extras_import(datos, raiz, reemplazar)
         self._set_mode(self.cmb_folder_order,
                        datos.get("folder_order", self.cmb_folder_order.currentData()))
         self._set_mode(self.cmb_cat_order,
@@ -23243,7 +23320,13 @@ class MainWindow(QMainWindow):
         self._set_mode(self.cmb_folder_order, data.get("folder_order", "manual"))
         self._set_mode(self.cmb_cat_order, data.get("category_order", "manual"))
         self.recursive = bool(data.get("recursive", False))
+        # sin avisar: on_recursive refrescaria ya, con la biblioteca a medio
+        # cargar (sin los tipos que se listan, los quitados ni los vacios) y
+        # podia dar carpetas por corregidas que no lo estan. El refresco de
+        # verdad viene al acabar de cargar
+        self.chk_recursive.blockSignals(True)
         self.chk_recursive.setChecked(self.recursive)
+        self.chk_recursive.blockSignals(False)
         for casilla, valor in ((self.chk_images, data.get("images", True)),
                                (self.chk_videos, data.get("videos", False) and HAS_VIDEO),
                                (self.chk_sounds, data.get("sounds", False) and HAS_VIDEO)):
@@ -23849,19 +23932,42 @@ class McpTools:
                            % (nombre,))
         return c
 
-    @staticmethod
-    def _dest(a: dict, exts: tuple, clave: str = "destination") -> str:
+    def _dest(self, a: dict, exts: tuple, clave: str = "destination",
+              origen: str | None = None) -> str:
         v = a.get(clave)
         if not isinstance(v, str) or not v.strip():
             raise McpError("'%s' must be the path of the file to write." % clave)
-        d = os.path.normpath(os.path.abspath(os.path.expanduser(v.strip())))
+        d = canon_path(os.path.normpath(os.path.abspath(os.path.expanduser(v.strip()))))
         if os.path.splitext(d)[1].lower() not in exts:
             raise McpError("The destination must end in %s." % " or ".join(exts))
         if not os.path.isdir(os.path.dirname(d)):
             raise McpError("The folder to write into does not exist: %s" % os.path.dirname(d))
+        if self._students_work(d, origen):
+            # ni con overwrite=true: DriloBoard nunca escribe sobre lo que corrige
+            raise McpError("That is a file DriloBoard shows (a student's work): it is never "
+                           "written over. Choose another name or folder: %s" % d)
         if os.path.exists(d) and not a.get("overwrite"):
             raise McpError("That file already exists (overwrite=true replaces it): %s" % d)
         return d
+
+    def _students_work(self, d: str, origen: str | None) -> bool:
+        """Si escribir en 'd' pisaria el original que se exporta, un archivo
+        con notas, ediciones o anotaciones, o una imagen, video o sonido que
+        esta en una carpeta de la biblioteca."""
+        win = self.win
+        if any(d in datos for datos in (win.notes, win.edits, win.video_reviews,
+                                         win.video_marks)):
+            return True
+        if not os.path.exists(d):
+            return False
+        try:
+            if origen and os.path.exists(origen) and os.path.samefile(d, origen):
+                return True
+        except OSError:
+            return True
+        ext = os.path.splitext(d)[1].lower()
+        return ext in (win.image_exts | VIDEO_EXTS | AUDIO_EXTS) \
+            and self._in_library(os.path.dirname(d))
 
     @staticmethod
     def _number(v, que: str, minimo: float, maximo: float) -> float:
@@ -24895,7 +25001,8 @@ class McpTools:
         win = self.win
         p = self._image(a.get("path"))
         destino = self._dest(a, tuple(sorted(
-            "." + bytes(f).decode().lower() for f in QImageWriter.supportedImageFormats())))
+            "." + bytes(f).decode().lower() for f in QImageWriter.supportedImageFormats())),
+            origen=p)
         bien, texto = export_edited(p, win.edits.get(p), destino)
         if not bien:
             raise McpError("Could not write the image: %s" % texto)
@@ -24904,7 +25011,7 @@ class McpTools:
     def t_export_video(self, a):
         win = self.win
         p = self._video(a.get("path"))
-        destino = self._dest(a, (".pdf", ".mp4"))
+        destino = self._dest(a, (".pdf", ".mp4"), origen=p)
         win.commit_note()
         if destino.lower().endswith(".pdf"):
             try:

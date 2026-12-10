@@ -243,6 +243,21 @@ destino = str(TMP / "copia.png")
 assert tool("export_image", path=a0, destination=destino)[0]["written"] == destino
 assert QImage(destino).size().width() == 100
 assert "already exists" in falla("export_image", path=a0, destination=destino)
+assert tool("export_image", path=a0, destination=destino, overwrite=True)[0]["written"] == destino
+# ni con overwrite=true se escribe sobre el trabajo de un alumno: el mismo
+# original, otro archivo de la biblioteca, o un video que se corrige
+antes_l0 = (os.path.getmtime(l0), os.path.getsize(l0))
+for origen, dest in ((a0, a0), (a0, l0), (a1, a0)):
+    assert "never written over" in falla("export_image", path=origen, destination=dest,
+                                         overwrite=True), (origen, dest)
+if visor.HAS_VIDEO:
+    otro_video = str(clase / "Luis" / "entrega.mp4")
+    shutil.copy(APP / "tests" / "datos" / "vertical.mp4", otro_video)
+    assert "never written over" in falla("export_video", path=video, destination=otro_video,
+                                         overwrite=True)
+    assert os.path.getsize(otro_video) == os.path.getsize(APP / "tests" / "datos" / "vertical.mp4")
+    os.remove(otro_video)
+assert (os.path.getmtime(l0), os.path.getsize(l0)) == antes_l0
 tool("edit_image", path=a0, reset=True)
 assert a0 not in w.edits
 assert (os.path.getmtime(a0), os.path.getsize(a0)) == antes, "el original no se toca"

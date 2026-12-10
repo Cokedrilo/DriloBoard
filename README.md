@@ -276,8 +276,8 @@ flips every selected image at once.
 **Choose what is listed**
 Three ticks in the top-left corner of the thumbnails: *Images* (on by default,
 GIFs included), *Videos* and *Sounds* (off by default). Each shows its count and
-is remembered. While *Images* is off,
-folders are not ticked as done on their own.
+is remembered. A folder with files of a kind that is not listed (*Videos* off,
+for example) is not ticked as done on its own: those files may still need a grade.
 
 **Sounds**
 Tick *Sounds* and mp3, wav, m4a, flac, ogg, aiff… files join the grid with a
@@ -411,11 +411,15 @@ needs the Pencil, because macOS turns a dragging finger into scrolling.
 last 40 steps, and the status bar says what was undone.
 
 **Portable library**
-*Library ▸ Export library…* saves the whole classification to one file, with
-paths stored **relative to a common root**, so it survives moving to another
-computer or another drive. On import DriloBoard asks where the images are now
-and repoints everything; you can *Replace* or *Merge*, and merging never
-overwrites your own edits.
+*Library ▸ Export library…* saves the whole classification to one file:
+folders, categories, edits and drawings, grades and comments (each student's
+general comment too), *Not submitted* files, removed files, folders ticked as
+done and the marking time. Paths are stored **relative to a common root**, so it
+survives moving to another computer or another drive. On import DriloBoard asks
+where the images are now and repoints everything; you can *Replace* or *Merge*,
+and merging never overwrites your own edits or general comments. Marking time and
+folders done are always added, and importing the same file twice does not count
+the time twice.
 
 ## Getting it running
 
@@ -546,7 +550,10 @@ On Windows the command is `DriloBoard.exe --mcp`; from source,
   and text on images and on video frames; keyframes; A/B comparison; every
   export; undo and redo.
 - Every change is **one Ctrl+Z step**. Files are never modified, and exports
-  never replace an existing file unless told to.
+  never replace an existing file unless told to — and never a student's work,
+  even then (the original, any file in the library's folders, anything with
+  grades or drawings). A video is written aside and only takes its name when it
+  is finished.
 - **Nothing is opened to the network**: `DriloBoard --mcp` is a windowless
   stdio bridge that reaches the running app through a local socket (a named
   pipe on Windows) only your user can use. A switch in that same dialog turns

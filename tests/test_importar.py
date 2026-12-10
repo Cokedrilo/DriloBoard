@@ -199,5 +199,54 @@ assert w2.folders == [] and w2.categories == [] and w2.edits == {}, \
 print("   Ctrl+Z deshace la importacion entera")
 w2.close()
 
+
+# ---- 7. lo que no son categorias ni ediciones tambien viaja ------------------ #
+print("\n7. COMENTARIO GENERAL, NO ENTREGADOS, QUITADOS, CORREGIDAS Y TIEMPO")
+alumno = visor.canon_path(os.path.normpath(str(CASA / "cuadros")))
+w.folder_comments[alumno] = "Buen trabajo de color."
+vacio = w.add_empty_file(alumno, "Lamina final", select=False)
+assert vacio and vacio in w.empties
+quitado = visor.canon_path(rutas("esculturas")[3])
+w.removed.add(quitado)
+w.folders_done.add(alumno)
+w.folders_auto.add(alumno)
+cronometrado = visor.canon_path(rutas("cuadros")[1])
+visor.add_time(w.times, cronometrado, 1_800_000_000, 90)
+# por el mismo camino que el menu, con los dialogos contestados
+destino = TMP / ("completa" + visor.LIB_EXT)
+dialogo, aviso = visor.QFileDialog.getSaveFileName, visor.QMessageBox.information
+visor.QFileDialog.getSaveFileName = lambda *a, **k: (str(destino), "")
+visor.QMessageBox.information = lambda *a, **k: None
+try:
+    w.export_library()
+finally:
+    visor.QFileDialog.getSaveFileName, visor.QMessageBox.information = dialogo, aviso
+datos = json.loads(destino.read_text(encoding="utf-8"))
+for clave in ("folder_comments", "empties", "removed", "folders_done", "folders_auto", "times"):
+    assert datos.get(clave), "el archivo no lleva %s" % clave
+assert not any(os.path.isabs(p) for p in datos["empties"] + datos["removed"]), \
+    "rutas relativas, como las demas"
+
+visor.STATE_FILE = TMP / "biblioteca_otro_equipo.json"
+w3 = visor.MainWindow()
+w3.show()
+w3.apply_import(datos, datos["raiz"], reemplazar=True)
+assert w3.folder_comments == {alumno: "Buen trabajo de color."}, w3.folder_comments
+assert vacio in w3.empties and quitado in w3.removed
+assert alumno in w3.folders_done and alumno in w3.folders_auto
+assert visor.time_total(w3.times[cronometrado]) == 90, w3.times
+assert vacio in w3.files_of(alumno), "el no entregado se lista"
+# fundir otra vez: lo tuyo no se pisa y el tiempo no se duplica
+w3.folder_comments[alumno] = "Mi comentario."
+w3.apply_import(datos, datos["raiz"], reemplazar=False)
+assert w3.folder_comments[alumno] == "Mi comentario."
+assert visor.time_total(w3.times[cronometrado]) == 90, "importar dos veces duplico el tiempo"
+w3.undo()
+w3.undo()
+assert w3.folder_comments == {} and not w3.empties and not w3.removed, \
+    "deshacer la importacion devuelve lo de antes"
+w3.close()
+print("   viajan, se funden sin pisar lo tuyo, sin duplicar el tiempo, y se deshacen")
+
 w.close()
 print("\nIMPORTAR/EXPORTAR OK")

@@ -208,8 +208,9 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
 
 - **Qué se lista**: tres casillas en la esquina de arriba a la izquierda de las
   miniaturas, *Images* (**puesta por defecto**, con los GIF), *Videos* y *Sounds*
-  (**apagadas por defecto**). Cada una dice cuántos hay y se recuerda al cerrar. Con *Images* quitada, las carpetas no se marcan solas como
-  corregidas.
+  (**apagadas por defecto**). Cada una dice cuántos hay y se recuerda al cerrar. Una carpeta con
+  archivos de un tipo que no se lista (con *Videos* quitada, por ejemplo) no se
+  marca sola como corregida: a esos archivos aún les puede faltar la nota.
 - **Sonidos** (casilla *Sounds*): al marcarla entran en la rejilla los mp3, wav,
   m4a, flac, ogg, aiff… con una nota musical y su duración. La barra de debajo de
   la vista previa y del visor grande reproduce y pausa (`Espacio`), mueve por el
@@ -584,8 +585,10 @@ lo que ya ves. `Intro` salta al primer resultado. En modo ciego se apaga.
 
 Menú **Library** ▸ *Export library…* guarda en un archivo `.driloboard` **toda
 la información que has ido creando**: carpetas, categorías con su anidamiento,
-qué imagen está en cada una, y las ediciones con sus dibujos. Las imágenes no
-van dentro — solo la clasificación.
+qué imagen está en cada una, las ediciones con sus dibujos, las notas y los
+comentarios (también el comentario general de cada alumno), los archivos *Not
+submitted*, los quitados, las carpetas marcadas como corregidas y el tiempo de
+corrección. Las imágenes no van dentro — solo la clasificación.
 
 **Las rutas se guardan relativas a una carpeta raíz común**, así que el archivo
 sirve en otro ordenador o después de mover las imágenes de sitio. Al importar,
@@ -597,7 +600,11 @@ reapunta la clasificación entera de un golpe.
 - **Replace** — sustituye lo que tengas por lo del archivo.
 - **Merge** — funde ambos. Las categorías con el mismo nombre se juntan en vez
   de duplicarse, y **tus ediciones no se pisan**: si una imagen ya tenía la
-  tuya, se conserva y el resumen te dice cuántas se saltaron.
+  tuya, se conserva y el resumen te dice cuántas se saltaron. Tampoco se pisa tu
+  comentario general de un alumno.
+
+El tiempo de corrección y las carpetas corregidas se suman siempre, también con
+*Replace*, e importar dos veces el mismo archivo no duplica el tiempo.
 
 Si alguna imagen clasificada no aparece donde dice el archivo, se te avisa pero
 **no se borra de su categoría**: quizá sea un disco externo que no está
@@ -900,7 +907,10 @@ claude mcp add driloboard -- /ruta/a/DriloBoard.app/Contents/MacOS/DriloBoard --
   (PDF o MP4); deshacer y rehacer.
 - **Todo se deshace**: cada cosa que hace es un paso de `Ctrl+Z`, como si la
   hubieras hecho tú. Tus archivos no se tocan, y al exportar nunca pisa un
-  archivo que ya existe salvo que se lo digas.
+  archivo que ya existe salvo que se lo digas; y el trabajo de un alumno, ni
+  aunque se lo digas (el original, cualquier archivo de las carpetas de la
+  biblioteca, lo que tenga notas o dibujos). Un vídeo se graba aparte y solo
+  ocupa su nombre al terminar bien.
 - **No abre nada a la red.** El asistente arranca `DriloBoard --mcp`, un
   puente sin ventana que habla con la app abierta por un socket local (una
   tubería con nombre en Windows) que solo puede usar tu usuario.

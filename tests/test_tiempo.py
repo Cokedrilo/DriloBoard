@@ -119,6 +119,23 @@ assert win.times[l1][0][1] == 100 and round(tr.seconds(l1)) == 150, win.times[l1
 tr.stop()
 assert len(win.times[l1]) == 1 and visor.time_total(win.times[l1]) == 150, \
     "lo guardado a ratos y lo ultimo quedan en un solo tramo: %r" % win.times[l1]
+# lo guardado a ratos no se cuela en una parada por inactividad: tocas a los
+# 10 s y te vas; los guardados de los 60 y los 120 s no deben sumar nada mas
+base = visor.time_total(win.times[l1])
+tr.file_clicked(l1)
+reloj.pasa(10)
+tr.activity()
+for _ in range(14):                                      # tics hasta los 150 s
+    reloj.pasa(10)
+    tr.tick()
+assert not tr.counting, "2 min sin tocar nada: parado"
+assert visor.time_total(win.times[l1]) == base + 10, \
+    "cuenta hasta lo ultimo que tocaste, no hasta el ultimo guardado: %r" % win.times[l1]
+reloj.pasa(30)
+tr.activity()                                            # vuelves: sigue desde ahi
+reloj.pasa(20)
+tr.stop()
+assert visor.time_total(win.times[l1]) == base + 30, win.times[l1]
 print("   clic, cambio de archivo, 2 min quieto, volver, pausa y guardar a ratos ok")
 
 print("\n3. LA REJILLA Y LA VENTANA GRANDE")

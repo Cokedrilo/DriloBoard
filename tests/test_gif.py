@@ -55,7 +55,7 @@ app.processEvents()
 w.add_folders([str(carpeta)])
 app.processEvents()
 assert str(gif) in w.model.paths(), w.model.paths()
-assert w.lbl_count.text() == "2 images", w.lbl_count.text()
+assert w.count_text() == "2 images", w.count_text()
 print("   el GIF sale como una imagen mas, sin casilla que marcar")
 
 print("\n2. SE ANIMA EN LA VISTA PREVIA")

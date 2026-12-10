@@ -43,7 +43,8 @@ from PySide6.QtCore import (QAbstractListModel, QBuffer, QByteArray, QEvent, QEv
                             QObject, QPoint, QPointF, QProcess, QProcessEnvironment,
                             QRect, QRectF, QRunnable, QSize, QSizeF,
                             Qt, QThreadPool, QTimer, QUrl, Signal, Slot)
-from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFont, QGuiApplication, QIcon,
+from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFont, QFontInfo,
+                           QGuiApplication, QIcon,
                            QContextMenuEvent, QInputDevice, QMouseEvent, QPointingDevice,
                            QImage, QImageReader, QPageLayout, QPageSize, QPdfWriter,
                            QTextDocument,
@@ -207,6 +208,45 @@ def save_ui_scale(v: float):
 
 
 # --------------------------------------------------------------------------- #
+#  Tamano de los botones de las barras de video, GIF y sonido
+#
+#  Otra preferencia de este ordenador (interfaz.json, "player_buttons"): 1.0 es
+#  el tamano de antes. Se elige en Settings o arrastrando el tirador que hay
+#  sobre la barra del video, y vale al momento, sin reiniciar.
+# --------------------------------------------------------------------------- #
+PLAYER_SCALE_DEFAULT = 1.2
+PLAYER_SCALE_RANGE = (1.0, 2.5)
+PLAYER_SCALES = (1.0, 1.2, 1.4, 1.6, 1.8, 2.0)     # los que ofrece Settings
+
+
+def clean_player_scale(v) -> float:
+    """Un tamano valido, de 5 en 5 %; lo que no sea un numero, el de siempre."""
+    try:
+        v = float(v)
+    except (ValueError, TypeError):
+        return PLAYER_SCALE_DEFAULT
+    if v != v:                              # NaN
+        return PLAYER_SCALE_DEFAULT
+    lo, hi = PLAYER_SCALE_RANGE
+    return round(max(lo, min(hi, v)) * 20) / 20
+
+
+def load_player_scale() -> float:
+    return clean_player_scale(_read_ui_file().get("player_buttons", PLAYER_SCALE_DEFAULT))
+
+
+def save_player_scale(v: float) -> bool:
+    """False si no se pudo escribir (vale igual hasta cerrar)."""
+    try:
+        UI_SCALE_FILE.write_text(json.dumps(dict(_read_ui_file(),
+                                                 player_buttons=clean_player_scale(v))),
+                                 encoding="utf-8")
+    except OSError:
+        return False
+    return True
+
+
+# --------------------------------------------------------------------------- #
 #  iPad y Apple Pencil (el iPad como pantalla del Mac, por Sidecar)
 #
 #  Tambien son preferencias de este ordenador y van en interfaz.json:
@@ -323,6 +363,7 @@ ZOOM_MIN, ZOOM_MAX = 5, 800          # porcentaje de zoom en el editor
 PATH_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 NODE_ROLE = int(Qt.ItemDataRole.UserRole) + 2     # el nodo del arbol de carpetas
 AVG_ROLE = int(Qt.ItemDataRole.UserRole) + 3      # media de notas de la carpeta (o None)
+KINDS_ROLE = int(Qt.ItemDataRole.UserRole) + 4    # [(tipo, cuantos, a la vista)] de la carpeta
 DURATION_ROLE = int(Qt.ItemDataRole.UserRole) + 2     # ms de un video, o None
 
 # Solo se buscan si esta marcada la casilla "Videos"
@@ -551,10 +592,10 @@ BACKDROP_PRESETS = (("Theme", None), ("Black", "#000000"), ("Dark grey", "#33333
 UI_COLORS = ("accent", "canvas", "grid")
 # las partes que se pueden esconder: (grupo, [(clave, como se llama)])
 UI_PARTS = (
-    ("Filters menu, above the thumbnails", (("preview", "Preview below"),
+    ("Above the thumbnails", (("images", "Images"), ("videos", "Videos"),
+                              ("sounds", "Sounds"), ("preview", "Preview below"),
                               ("unassigned", "Uncategorised only"),
-                              ("removed", "Show removed"), ("images", "Images"),
-                              ("videos", "Videos"), ("sounds", "Sounds"),
+                              ("removed", "Show removed"),
                               ("autoplay", "Autoplay"), ("names", "Names"),
                               ("blind", "Blind"), ("grades", "Grades"), ("time", "Time"),
                               ("size", "Size slider"))),
@@ -686,6 +727,19 @@ def is_image(path: str | None) -> bool:
     archivo vacio tampoco: no hay nada que ensenar ni que editar."""
     return bool(path) and not is_video(path) and not is_audio(path) \
         and not is_empty_file(path)
+
+
+# Los tipos de archivo, en el orden en que se ensenan, con su icono
+KINDS = (("image", "picture"), ("video", "film"), ("sound", "sound"), ("empty", "missing"))
+
+
+def media_kind(path: str) -> str:
+    """image, video, sound o empty (un archivo vacio: lo que no se entrego)."""
+    if is_empty_file(path):
+        return "empty"
+    if is_video(path):
+        return "video"
+    return "sound" if is_audio(path) else "image"
 
 
 def file_kind(path: str) -> str:
@@ -897,13 +951,20 @@ def scan_folder(folder: str, recursive: bool, exts: set[str]) -> list[str]:
     return out
 
 
-def build_tree(root: str, exts: set[str]) -> dict:
+def build_tree(root: str, exts: set[str], tipos: dict | None = None) -> dict:
     """Recorre 'root' una sola vez y devuelve el arbol de subcarpetas.
 
     Cada nodo: {path, name, own (imagenes propias), total (con subcarpetas),
     children}. Se omiten las carpetas ocultas y las que no tienen ninguna
     imagen ni arriba ni abajo, para no llenar la columna de ruido.
+
+    Con tipos ({tipo: extensiones}) cada nodo lleva ademas kinds_own y kinds:
+    cuantos archivos de cada tipo tiene, propios y con subcarpetas, ESTEN O NO
+    entre los que se buscan (exts): asi la lista de carpetas dice que hay
+    videos aunque la casilla Videos este quitada.
     """
+    tipos = tipos or {}
+    de_que = {e: t for t, es in tipos.items() for e in es}
     root = canon_path(os.path.normpath(root))
     nodes: dict[str, dict] = {}
     try:
@@ -914,13 +975,23 @@ def build_tree(root: str, exts: set[str]) -> dict:
             if rel != "." and any(part.startswith(".")
                                   for part in rel.split(os.sep)):
                 continue                       # dentro de una carpeta oculta
-            own = sum(1 for f in filenames
-                      if os.path.splitext(f)[1].lower() in exts)
+            own = 0
+            suyos = dict.fromkeys(tipos, 0)
+            for f in filenames:
+                ext = os.path.splitext(f)[1].lower()
+                if ext in exts:
+                    own += 1
+                if ext in de_que:
+                    suyos[de_que[ext]] += 1
+            todos = dict(suyos)
             children = []
             for d in sorted(dirnames, key=natural_key):
                 if d.startswith("."):
                     continue
                 kid = nodes.get(os.path.join(dirpath, canon_path(d)))
+                if kid:
+                    for t, cuantos in kid["kinds"].items():     # tambien las que no salen
+                        todos[t] += cuantos
                 if kid and kid["total"]:
                     children.append(kid)
             nodes[dirpath] = {
@@ -929,11 +1000,15 @@ def build_tree(root: str, exts: set[str]) -> dict:
                 "own": own,
                 "total": own + sum(k["total"] for k in children),
                 "children": children,
+                "kinds_own": suyos,
+                "kinds": todos,
             }
     except OSError:
         pass
     return nodes.get(root, {"path": root, "name": os.path.basename(root) or root,
-                            "own": 0, "total": 0, "children": []})
+                            "own": 0, "total": 0, "children": [],
+                            "kinds_own": dict.fromkeys(tipos, 0),
+                            "kinds": dict.fromkeys(tipos, 0)})
 
 
 def reordered(order: list, moved: list, target, below: bool) -> list:
@@ -4487,30 +4562,91 @@ class EmptyHint:
         p.end()
 
 
+_kind_pixmaps: dict = {}
+
+
+def kind_pixmap(tipo: str, lado: int) -> QPixmap:
+    """El icono de un tipo de archivo, pequeno, para la lista de carpetas (al
+    doble de lo que se ve: nitido tambien en pantallas Retina)."""
+    clave = (tipo, lado, _theme, theme_color("ink"))
+    if clave not in _kind_pixmaps:
+        if len(_kind_pixmaps) > 60:
+            _kind_pixmaps.clear()
+        icono = dict(KINDS)[tipo]
+        _kind_pixmaps[clave] = tool_icon(icono, escala=lado * 2 / 20).pixmap(lado * 2, lado * 2)
+    return _kind_pixmaps[clave]
+
+
 class FolderDelegate(QStyledItemDelegate):
-    """Pinta el nombre de la carpeta y, a continuacion, su nota media con el
-    color de la nota (rojo, ambar o verde)."""
+    """Pinta el nombre de la carpeta y, a continuacion, cuantos archivos de cada
+    tipo tiene (un icono y su numero, como el outliner de Blender) y su nota
+    media con el color de la nota (rojo, ambar o verde). Los tipos que no se
+    estan viendo (su casilla quitada) van apagados."""
+
+    HUECO = 7                               # entre el nombre, cada tipo y la nota
+
+    def kinds_width(self, tipos, fm: QFontMetricsF) -> int:
+        lado = self.icon_side(fm)
+        return int(sum(lado + 2 + fm.horizontalAdvance(str(c)) + self.HUECO
+                       for _t, c, _v in tipos))
+
+    @staticmethod
+    def icon_side(fm: QFontMetricsF) -> int:
+        return max(10, int(round(fm.height() * 0.85)))
+
+    def sizeHint(self, option, index):
+        s = super().sizeHint(option, index)
+        tipos = index.data(KINDS_ROLE) or ()
+        media = index.data(AVG_ROLE)
+        fm = QFontMetricsF(option.font)
+        extra = self.kinds_width(tipos, fm)
+        if media is not None:
+            extra += int(fm.horizontalAdvance(format_grade(media)) * 1.15) + self.HUECO
+        return QSize(s.width() + extra + (4 if extra else 0), s.height())
 
     def paint(self, painter, option, index):
         media = index.data(AVG_ROLE)
+        tipos = index.data(KINDS_ROLE) or ()
         super().paint(painter, option, index)
-        if media is None:
+        if media is None and not tipos:
             return
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
         widget = opt.widget
         style = widget.style() if widget else QApplication.style()
         r = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, opt, widget)
-        f = QFont(opt.font)
-        f.setBold(True)
-        x = int(r.left() + QFontMetricsF(opt.font).horizontalAdvance(opt.text) + 10)
+        fm = QFontMetricsF(opt.font)
+        x = r.left() + fm.horizontalAdvance(opt.text) + self.HUECO + 1
         painter.save()
         painter.setClipRect(option.rect)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        lado = self.icon_side(fm)
+        f = QFont(opt.font)
+        f.setBold(False)
+        f.setItalic(False)
         painter.setFont(f)
-        painter.setPen(QColor(grade_color(media)))
-        painter.drawText(QRect(x, r.top(), max(0, r.right() - x + 1), r.height()),
-                         int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
-                         format_grade(media))
+        fn = QFontMetricsF(f)
+        for tipo, cuantos, visto in tipos:
+            painter.setOpacity(1.0 if visto else 0.38)
+            pm = kind_pixmap(tipo, lado)
+            painter.drawPixmap(QRectF(x, r.center().y() - lado / 2 + 0.5, lado, lado),
+                               pm, QRectF(pm.rect()))
+            x += lado + 2
+            texto = str(cuantos)
+            painter.setPen(QColor(theme_color("caption")))
+            painter.drawText(QRectF(x, r.top(), fn.horizontalAdvance(texto) + 2, r.height()),
+                             int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                             texto)
+            x += fn.horizontalAdvance(texto) + self.HUECO
+        painter.setOpacity(1.0)
+        if media is not None:
+            f = QFont(opt.font)
+            f.setBold(True)
+            painter.setFont(f)
+            painter.setPen(QColor(grade_color(media)))
+            painter.drawText(QRectF(x + 1, r.top(), max(0.0, r.right() - x), r.height()),
+                             int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                             format_grade(media))
         painter.restore()
 
 
@@ -6732,13 +6868,18 @@ class GripBar(QWidget):
     """Tirador bajo una caja de texto: arrastrarlo cambia su alto."""
     moved = Signal(int)                     # el alto nuevo, mientras se arrastra
     released = Signal(int)
+    grabbed = Signal(int)                   # el alto que tenia al cogerlo
 
-    def __init__(self, target: QWidget, parent=None):
+    def __init__(self, target: QWidget, parent=None, arriba: bool = False,
+                 rango: tuple = NOTE_HEIGHT_RANGE,
+                 ayuda: str = "Drag to make the comment box taller or shorter"):
         super().__init__(parent)
         self.target = target
+        self.arriba = arriba                # va encima de lo que estira: subirlo lo agranda
+        self.rango = rango
         self.setFixedHeight(9)
         self.setCursor(Qt.CursorShape.SizeVerCursor)
-        self.setToolTip("Drag to make the comment box taller or shorter")
+        self.setToolTip(ayuda)
         self._inicio = None
 
     def touch_changed(self, on: bool):
@@ -6758,12 +6899,14 @@ class GripBar(QWidget):
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton:
             self._inicio = (e.globalPosition().y(), self.target.height())
+            self.grabbed.emit(self._inicio[1])
 
     def mouseMoveEvent(self, e):
         if self._inicio is not None:
             y0, h0 = self._inicio
-            lo, hi = NOTE_HEIGHT_RANGE
-            self.moved.emit(int(max(lo, min(hi, h0 + e.globalPosition().y() - y0))))
+            lo, hi = self.rango
+            dy = e.globalPosition().y() - y0
+            self.moved.emit(int(max(lo, min(hi, h0 - dy if self.arriba else h0 + dy))))
 
     def mouseReleaseEvent(self, e):
         if self._inicio is not None:
@@ -11281,6 +11424,8 @@ class PreviewPane(QWidget):
     review_hold = 1                         # cuanto aguanta una anotacion nueva (o HOLD_NEXT)
     loop_default = True                     # los videos se repiten, salvo que se apague el bucle
     show_comments = True                    # los comentarios y dibujos de los fotogramas, a la vista
+    player_scale = PLAYER_SCALE_DEFAULT     # tamano de los botones de video, GIF y sonido
+    on_player_scale = None                  # avisa a Settings cuando cambia
     _panes = weakref.WeakSet()              # los visores vivos: lo que cambia uno lo ven todos
 
     def __init__(self, parent=None, max_side: int = 0, with_button: bool = True):
@@ -11442,6 +11587,7 @@ class PreviewPane(QWidget):
         vid_col = QVBoxLayout(self.video_bar)
         vid_col.setContentsMargins(6, 2, 6, 2)
         vid_col.setSpacing(0)
+        self._player_from = None            # (alto, tamano) al coger el tirador
         # los botones se reparten en dos grupos (WrapRow, mas abajo): en una
         # fila si caben y, si no, uno encima de otro, sin ensanchar la ventana
         vid_izq, vid_der = [], []
@@ -11566,6 +11712,15 @@ class PreviewPane(QWidget):
         self.rv_track.deleteOne.connect(lambda ms: self.delete_reviews([ms]))
         self.rv_track.deleteMany.connect(self.choose_reviews_to_delete)
         self.rv_track.hide()
+        # el tirador, encima de todo: subirlo agranda los botones de la barra
+        self.bar_grip = GripBar(
+            self.b_play, arriba=True, rango=(1, 4000),
+            ayuda="Drag up or down to make the playback buttons bigger or smaller "
+                  "(double-click for the usual size). Settings has it too.")
+        self.bar_grip.grabbed.connect(self._player_grab)
+        self.bar_grip.moved.connect(self._player_drag)
+        self.bar_grip.released.connect(self._player_drop)
+        vid_col.addWidget(self.bar_grip)
         vid_col.addWidget(self.rv_track)
         vid_col.addWidget(self.sld_pos)
         self.lbl_time = QLabel("0:00 / 0:00")
@@ -11814,6 +11969,11 @@ class PreviewPane(QWidget):
                   self.sld_au_vol):
             w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.audio_bar.hide()
+        # el tamano de los botones de las tres barras: el de este ordenador
+        self._icon_base = self.b_play.iconSize().width() or 16
+        self._font_base = QFontInfo(QApplication.font()).pixelSize() or 13
+        PreviewPane.player_scale = load_player_scale()
+        self.apply_player_scale(PreviewPane.player_scale)
 
         # el sitio de la imagen: el visor, o el editor que pone la ventana principal
         self.area = QStackedWidget()
@@ -13055,7 +13215,8 @@ class PreviewPane(QWidget):
         op.valueChanged.connect(lambda v: self._set_onion_pref("opacity", v))
         for w in (b, n, op):
             w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        for w in (n, op):
+        for w, ancho in ((n, 74), (op, 92)):
+            w.ancho, w.alto = ancho, 24     # a tamano 100 %: apply_player_scale los escala
             w.setFixedHeight(24)
             w.setVisible(b.isChecked())
         g = QWidget()                       # una sola pieza: no se parte al repartir la fila
@@ -13066,6 +13227,71 @@ class PreviewPane(QWidget):
             lay.addWidget(w)
         barra.addWidget(g)
         self._onion_ui.append((b, n, op))
+
+    # --- tamano de los botones de las barras de video, GIF y sonido -----------
+    def apply_player_scale(self, s: float):
+        """Pone los botones (y sus rotulos) de las tres barras a ese tamano."""
+        px = max(8, int(round(self._icon_base * s)))
+        hoja = "" if abs(s - 1.0) < 1e-6 else (
+            "QToolButton, QLabel, QSlider { font-size:%dpx; }" % round(self._font_base * s))
+        tactil = touch_on(self)
+        for barra in (self.video_row, self.gif_bar, self.audio_bar):
+            if barra.styleSheet() != hoja:
+                barra.setStyleSheet(hoja)
+            for b in barra.findChildren(QToolButton):
+                b.setIconSize(QSize(px, px))
+                # el doble de lo que se ve: nitido tambien en pantallas Retina
+                b.setProperty("drilo_icon_scale", px * 2 / 20)
+                if b.property("drilo_icon"):
+                    retheme_widget(b)
+        for _b, n, op in self._onion_ui:
+            for w in (n, op):
+                w.alto = int(round(24 * s))
+                w.setFixedSize(int(round(w.ancho * s)), max(36, w.alto) if tactil else w.alto)
+        for sld in (self.sld_vol, self.sld_au_vol):
+            sld.setFixedWidth(int(round(52 * s)))
+        # los rotulos en negrita llevan su hoja: el tamano va en ella
+        letra = "" if not hoja else " font-size:%dpx;" % round(self._font_base * s)
+        for rotulo, color in ((self.lbl_key, KEYFRAME_COLOR), (self.lbl_loop, LOOP_COLOR),
+                              (self.lbl_gif_loop, LOOP_COLOR)):
+            rotulo.setStyleSheet("color:%s; font-weight:bold;%s" % (color, letra))
+        steady_width(self.lbl_key, "◆ Keyframe", int(round(78 * s)))
+        if self.showing_video and self.player is not None:
+            self._refresh_frame_ui()        # el rotulo del tiempo, a su ancho nuevo
+
+    @classmethod
+    def set_player_scale(cls, s, guardar: bool = True) -> bool:
+        """Cambia el tamano en todos los visores. False si no se pudo guardar."""
+        s = clean_player_scale(s)
+        if abs(s - cls.player_scale) > 1e-6:
+            cls.player_scale = s
+            for pane in list(cls._panes):
+                try:
+                    pane.apply_player_scale(s)
+                except RuntimeError:            # su ventana ya se cerro
+                    cls._panes.discard(pane)
+        ok = save_player_scale(s) if guardar else True
+        if cls.on_player_scale is not None:
+            try:
+                cls.on_player_scale()
+            except RuntimeError:                # la ventana que lo pidio ya no esta
+                cls.on_player_scale = None
+        return ok
+
+    def _player_grab(self, alto: int):
+        self._player_from = (alto, PreviewPane.player_scale)
+
+    def _player_drag(self, alto: int):
+        if self._player_from is not None:
+            h0, s0 = self._player_from
+            # el boton crece lo que su icono: la barra sigue al puntero
+            PreviewPane.set_player_scale(s0 + (alto - h0) / self._icon_base, guardar=False)
+
+    def _player_drop(self, alto: int):
+        self._player_from = None
+        if not PreviewPane.set_player_scale(PLAYER_SCALE_DEFAULT if alto < 0
+                                            else PreviewPane.player_scale):
+            self.flash("Could not save the size: it will last until you close DriloBoard.")
 
     def _share_prefs(self):
         """Una preferencia cambio aqui: los demas visores se ponen al dia."""
@@ -13953,6 +14179,8 @@ QToolButton[role="filters"] { padding-right:20px; }
 #filtersPanel { background:transparent; }
 
 QCheckBox { spacing:8px; color:%(text)s; }
+QCheckBox[role="kind"] { spacing:5px; color:%(dim)s; font-weight:600; }
+QCheckBox[role="kind"]:checked { color:%(text)s; }
 QCheckBox:disabled { color:%(dim)s; }
 QCheckBox::indicator { width:14px; height:14px; border-radius:3px;
               border:1.5px solid %(dim)s; background:transparent; }
@@ -14080,7 +14308,8 @@ def retheme_widget(w):
         w.setStyleSheet(css % THEMES[_theme])
     icono = w.property("drilo_icon")
     if icono:
-        w.setIcon(tool_icon(icono))
+        # los botones que crecen (las barras de video) piden su icono mas grande
+        w.setIcon(tool_icon(icono, escala=float(w.property("drilo_icon_scale") or 1.0)))
     # los iconos del sistema tambien: en Windows 11 son blancos en oscuro y
     # negros en claro, y uno viejo desaparece sobre el fondo nuevo
     sistema = w.property("drilo_std")
@@ -14126,12 +14355,17 @@ def swatch_icon(color: str, size: int = 18) -> QIcon:
     return QIcon(pm)
 
 
-def tool_icon(kind: str, size: int = 20) -> QIcon:
-    """Iconos dibujados en codigo: sin archivos sueltos y valen en cualquier SO."""
-    pm = QPixmap(size, size)
+def tool_icon(kind: str, size: int = 20, escala: float = 1.0) -> QIcon:
+    """Iconos dibujados en codigo: sin archivos sueltos y valen en cualquier SO.
+    Con escala se dibuja el mismo icono mas grande (y nitido), para los botones
+    que crecen."""
+    lado = max(1, int(round(size * escala)))
+    pm = QPixmap(lado, lado)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    if lado != size:
+        p.scale(lado / size, lado / size)
     tinta = QColor(theme_color("ink"))
     lapiz = QPen(tinta, 1.8)
     lapiz.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -14278,7 +14512,7 @@ def tool_icon(kind: str, size: int = 20) -> QIcon:
         f.setPixelSize(int(size * 0.7))
         p.setFont(f)
         p.setPen(QColor("white"))
-        p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter,
+        p.drawText(QRect(0, 0, size, size), Qt.AlignmentFlag.AlignCenter,
                    "A" if kind == "mark_a" else "B")
     elif kind == "compare":
         p.drawRect(QRectF(m, m + 2, (M - m) * 0.62, M - m - 4))
@@ -14557,6 +14791,11 @@ def tool_icon(kind: str, size: int = 20) -> QIcon:
         p.setBrush(tinta)
         p.drawEllipse(QPointF(m + 1.6, M - 2.2), 1.9, 1.5)
         p.drawEllipse(QPointF(M - 2.9, M - 4.2), 1.9, 1.5)
+    elif kind == "missing":                     # una hoja con el borde a rayas: no entregado
+        rayas = QPen(tinta, 1.6)
+        rayas.setDashPattern([2.2, 1.8])
+        p.setPen(rayas)
+        p.drawRoundedRect(QRectF(m + 1.5, m, M - m - 3, M - m), 1.5, 1.5)
     elif kind == "grade":                       # una estrella
         estrella = []
         for i in range(10):
@@ -14840,9 +15079,11 @@ class BarSlider(QSlider):
         self.setSingleStep(1)
         self._editor = None
 
+    alto = 26                               # el de siempre; la barra del video lo escala
+
     def touch_changed(self, on: bool):
         """En el iPad la barra es mas alta: se acierta con el dedo."""
-        self.setFixedHeight(36 if on else 26)
+        self.setFixedHeight(max(36, self.alto) if on else self.alto)
 
     def texto(self) -> str:
         return "%s  %s" % (self.titulo, self.fmt % self.value())
@@ -17507,7 +17748,10 @@ writes copies and leaves the originals alone.</p>
 <ul>
 <li>Drag folders from the file manager onto the column, or use <i>Add…</i>.
 Dropping a file adds the folder it lives in.</li>
-<li>The number in brackets is how many images each one holds.</li>
+<li>After each folder's name, a small icon and a number say how many files of
+each kind it holds: images, videos, sounds and files not submitted. A kind that
+is not being listed (its tick is off, see below) shows dimmed, so you can tell a
+folder has videos before listing them. Hover a folder to read it in words.</li>
 <li>Select several with Ctrl or Shift to see their images together. With
 nothing selected you see them all.</li>
 <li><b>Include subfolders</b> turns each folder into a tree. Choosing a folder
@@ -17528,12 +17772,16 @@ grade; in a class folder, its subfolders are the students.</li>
 shrink a little so the columns fill the whole width, also when you resize the
 window or fold a side panel. Files are sorted naturally:
 <i>plate2</i> comes before <i>plate10</i>.</li>
+<li>In the <b>top left corner</b> of the thumbnails, three tick boxes choose what
+is listed: <b>Images</b>, <b>Videos</b> and <b>Sounds</b>, each with its icon and
+how many there are. A ticked one counts the files in view; an unticked one says how
+many the chosen folders hold, so you know what will appear before ticking it. Next
+to them: how many files are empty or removed, and whether a search is on.</li>
 <li><b>Filters</b>, in the top right corner of the thumbnails, is a drop-down with
-every tick box: the file types (<i>Images</i>, <i>Videos</i>, <i>Sounds</i>), the
-filters (<i>Uncategorised only</i>, <i>Show removed</i>), the view (<i>Preview
-below</i>, <i>Names</i>, <i>Grades</i>, <i>Blind</i>) and <i>Autoplay</i> and
-<i>Time</i>. Ticking one does not close it. When a filter is hiding files the
-button says how many, as in <i>Filters (1)</i>.</li>
+the other tick boxes: the filters (<i>Uncategorised only</i>, <i>Show
+removed</i>), the view (<i>Preview below</i>, <i>Names</i>, <i>Grades</i>,
+<i>Blind</i>) and <i>Autoplay</i> and <i>Time</i>. Ticking one does not close it.
+When a filter is hiding files the button says how many, as in <i>Filters (1)</i>.</li>
 <li><b>Preview below</b> (key <b>V</b>) splits the column and shows the selected
 image large underneath, at full resolution. Move through the thumbnails with
 the arrow keys and the preview follows.</li>
@@ -17897,8 +18145,8 @@ side columns, or a whole column. Nothing is deleted, and a filter you hide is sw
 off.</li>
 <li><b>iPad and Apple Pencil</b>: touch-size controls, palm rejection, Pencil pressure
 and press-and-hold (see below).</li>
-<li><b>Interface size</b>, and <b>Restore defaults</b> to get the original colours with
-everything in sight.</li>
+<li><b>Interface size</b>, the size of the <b>playback buttons</b> (see below), and
+<b>Restore defaults</b> to get the original colours with everything in sight.</li>
 </ul>
 
 <h3>Side panels and window size</h3>
@@ -17914,6 +18162,14 @@ buttons wrap onto another line, and the side columns scroll if they do not fit.<
 (75 % to 200 %), for small laptops or big monitors. DriloBoard restarts to apply
 it, after saving your library, and remembers the size. The window never opens
 larger than your screen.</p>
+
+<a name="playersize"></a><h3>Size of the playback buttons</h3>
+<p>The buttons under a video, a GIF or a sound (play, frame steps, keyframes, loop,
+onion skin, <i>Annotate</i>, volume) have their own size, 120 % to begin with. Change it
+in <b>Settings ▸ Size ▸ Playback buttons</b> (100 % to 200 %), or drag the little
+handle on top of the video bar, above the time bar: up for bigger, down for smaller,
+double-click for the usual size. It changes at once, in the preview and in the large
+window, without restarting, and it is remembered on this computer.</p>
 
 <a name="ipad"></a><h3>iPad and Apple Pencil</h3>
 <p>With the iPad as a display of the Mac (<b>Sidecar</b>), drag the DriloBoard window
@@ -17949,9 +18205,9 @@ into scrolling.</p>
 
 <h3>Images, Videos and Sounds</h3>
 <ul>
-<li>The three ticks above the thumbnails choose <b>what is listed</b>: <b>Images</b>
-(on by default, GIFs included), <b>Videos</b> and <b>Sounds</b> (off by default). Each
-is remembered. While <i>Images</i> is off, folders are not ticked as done on their
+<li>The three ticks in the top left corner of the thumbnails choose <b>what is
+listed</b>: <b>Images</b> (on by default, GIFs included), <b>Videos</b> and
+<b>Sounds</b> (off by default). Each shows its count and is remembered. While <i>Images</i> is off, folders are not ticked as done on their
 own.</li>
 <li><b>Sounds</b> (mp3, wav, m4a, flac, ogg, aiff…) show a musical note with their
 duration. The bar under the preview and the large window plays and pauses
@@ -17963,7 +18219,7 @@ they are. They cannot be edited or compared.</li>
 
 <h3>Videos</h3>
 <ul>
-<li>Tick <b>Videos</b> above the thumbnails to also list video files (mp4,
+<li>Tick <b>Videos</b> (the film icon in the top left corner of the thumbnails) to also list video files (mp4,
 mov, webm, mkv, avi…). It is off by default, and remembered.</li>
 <li>Video thumbnails show a ▶ badge with the duration.</li>
 <li>A video <b>shot with the phone upright</b> shows upright and fills the height of the
@@ -18513,6 +18769,17 @@ class SettingsDialog(QDialog):
         fila.addWidget(self.cmb_scale)
         fila.addStretch(1)
         lay.addLayout(fila)
+        fila = QHBoxLayout()
+        fila.addWidget(QLabel("Playback buttons (video, GIF and sound bars)"))
+        self.cmb_player = QComboBox()
+        self.cmb_player.setToolTip(
+            "How big the buttons under a video, a GIF or a sound are. It changes at once.\n"
+            "You can also drag the little handle on top of the video bar.")
+        self.cmb_player.activated.connect(
+            lambda _i: host.set_player_size(self.cmb_player.currentData()))
+        fila.addWidget(self.cmb_player)
+        fila.addStretch(1)
+        lay.addLayout(fila)
         lay.addStretch(1)
 
         pie = QHBoxLayout()
@@ -18564,6 +18831,15 @@ class SettingsDialog(QDialog):
             casilla.setChecked(valor)
             casilla.blockSignals(False)
         self.cmb_scale.setCurrentIndex(self.cmb_scale.findData(load_ui_scale()))
+        # los tamanos de siempre y, si el tirador dejo otro, ese tambien
+        ahora = PreviewPane.player_scale
+        self.cmb_player.blockSignals(True)
+        self.cmb_player.clear()
+        for esc in sorted(set(PLAYER_SCALES) | {ahora}):
+            self.cmb_player.addItem(scale_label(esc) + (
+                " (default)" if abs(esc - PLAYER_SCALE_DEFAULT) < 1e-6 else ""), esc)
+        self.cmb_player.setCurrentIndex(self.cmb_player.findData(ahora))
+        self.cmb_player.blockSignals(False)
         prefs = ipad_prefs()
         for clave, cmb in self.ipad_combos.items():
             cmb.setCurrentIndex(cmb.findData(prefs[clave]))
@@ -18703,6 +18979,7 @@ class MainWindow(QMainWindow):
         QApplication.instance().installEventFilter(self._activity)
         # el iPad: la palma, el Pencil y los mandos grandes; sus avisos, abajo
         ipad_input().notice = status_notice(self)
+        PreviewPane.on_player_scale = self._sync_settings   # el tirador de la barra del video
         self.show_notes = True                       # verlas u ocultarlas (Ctrl+G)
         self.preview_notes = True                    # barra de nota bajo la vista previa
         self.viewer_notes = True                     # y en la ventana grande
@@ -18864,30 +19141,33 @@ class MainWindow(QMainWindow):
         (lo que no es lo de siempre), para que no se olvide uno puesto."""
         if not hasattr(self, "b_filters"):
             return
-        puestos = sum((self.chk_unassigned.isChecked(), self.chk_removed.isChecked(),
-                       not self.chk_images.isChecked()))
+        puestos = sum((self.chk_unassigned.isChecked(), self.chk_removed.isChecked()))
         self.b_filters.setText(" Filters (%d)" % puestos if puestos else " Filters")
         self.b_filters.setProperty("active", bool(puestos))
         self.b_filters.style().unpolish(self.b_filters)
         self.b_filters.style().polish(self.b_filters)
-        self.b_filters.setToolTip("Which files show in the grid and how: images, videos, "
-                                  "sounds, uncategorised only, removed files, names, "
-                                  "grades, blind marking, autoplay and marking time")
+        self.b_filters.setToolTip("Which files show in the grid and how: uncategorised "
+                                  "only, removed files, the preview, names, grades, blind "
+                                  "marking, autoplay and marking time. Images, videos and "
+                                  "sounds are ticked at the top left, next to their count.")
 
     def _build_center(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(3, 6, 3, 6)
 
-        # cabecera del navegador de medios: el recuento a la izquierda y, en la
-        # esquina derecha, el tamano y el desplegable Filters con todas las
-        # casillas (siguen siendo QCheckBox: todo lo que las usa no cambia)
-        top = QHBoxLayout()
-        top.setContentsMargins(4, 0, 2, 2)
-        self.lbl_count = QLabel("0 images")
+        # cabecera del navegador de medios. A la izquierda, los tipos de archivo,
+        # cada uno con su casilla, su icono y cuantos hay: se marcan ahi mismo,
+        # sin abrir Filters; el rotulo de despues dice lo demas (vacios,
+        # quitados, si hay una busqueda). En la esquina derecha, el tamano y el
+        # desplegable Filters con las demas casillas (siguen siendo QCheckBox:
+        # todo lo que las usa no cambia)
+        self.kind_box = QWidget()
+        self.kind_bar = QHBoxLayout(self.kind_box)
+        self.kind_bar.setContentsMargins(0, 0, 0, 0)
+        self.kind_bar.setSpacing(10)
+        self.lbl_count = QLabel("")
         self.lbl_count.setProperty("role", "header")
-        top.addWidget(self.lbl_count)
-        top.addStretch(1)
         self.filters_panel = QWidget()
         self.filters_panel.setObjectName("filtersPanel")
         bar = QVBoxLayout(self.filters_panel)
@@ -18993,14 +19273,19 @@ class MainWindow(QMainWindow):
         self.slider.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.slider.valueChanged.connect(self.on_icon_size)
         tam_lay.addWidget(self.slider)
-        top.addWidget(tam)
-        top.addSpacing(8)
 
         # en el panel, por grupos y en este orden
         while bar.count():
             bar.takeAt(0)
+        self._kind_tips = {}
+        for c in (self.chk_images, self.chk_videos, self.chk_sounds):
+            c.setAccessibleName(c.text())           # su texto pasa a ser el numero
+            c.setText("0")
+            c.setProperty("role", "kind")
+            c.setFocusPolicy(Qt.FocusPolicy.NoFocus)    # las flechas y el espacio, de la rejilla
+            self._kind_tips[c] = c.toolTip()
+            self.kind_bar.addWidget(c)
         for titulo, casillas in (
-                ("FILE TYPES", (self.chk_images, self.chk_videos, self.chk_sounds)),
                 ("FILTER", (self.chk_unassigned, self.chk_removed)),
                 ("VIEW", (self.chk_preview, self.chk_names, self.chk_notes,
                           self.chk_blind)),
@@ -19024,12 +19309,15 @@ class MainWindow(QMainWindow):
         accion.setDefaultWidget(self.filters_panel)
         menu.addAction(accion)
         self.b_filters.setMenu(menu)
-        top.addWidget(self.b_filters)
-        for c in (self.chk_unassigned, self.chk_removed, self.chk_images, self.chk_videos,
-                  self.chk_sounds):
+        for c in (self.chk_unassigned, self.chk_removed):
             c.toggled.connect(self._sync_filters_button)
         self._sync_filters_button()
-        lay.addLayout(top)
+        # en una fila si cabe; si no, los tipos arriba y Size y Filters debajo:
+        # las casillas no obligan a una ventana mas ancha
+        self.header_row = WrapRow([self.kind_box, 8, self.lbl_count],
+                                  [tam, 8, self.b_filters])
+        self.header_row.setContentsMargins(4, 0, 2, 2)
+        lay.addWidget(self.header_row)
 
         self.model = ThumbModel(self)
         self.model.edit_for = self.edit_of
@@ -20527,7 +20815,8 @@ class MainWindow(QMainWindow):
     def tree_of(self, folder: str) -> dict:
         node = self._tree_cache.get(folder)
         if node is None:
-            node = build_tree(folder, self.exts)
+            node = build_tree(folder, self.exts, {"image": set(self.image_exts),
+                                                  "video": VIDEO_EXTS, "sound": AUDIO_EXTS})
             self._tree_cache[folder] = node
         return node
 
@@ -20645,16 +20934,58 @@ class MainWindow(QMainWindow):
         tree.blockSignals(False)
 
     def _folder_label(self, node: dict) -> str:
+        """El nombre de la carpeta. Cuanto tiene de cada tipo va aparte, con su
+        icono (folder_kinds): lo pinta FolderDelegate a continuacion."""
         if not node["total"] and not os.path.isdir(node["path"]):
             return "%s   (not found)" % node["name"]
-        count = node["total"] if self.recursive else node["own"]
-        count += len(self.empties_in(node["path"], self.recursive))
+        return node["name"]
+
+    def _inside(self, carpeta: str):
+        """Dice si una carpeta es esa o (con subcarpetas) cuelga de ella."""
+        raiz = os.path.normpath(carpeta)
+        if self.recursive:
+            return lambda d: d == raiz or d.startswith(raiz.rstrip(os.sep) + os.sep)
+        return lambda d: d == raiz
+
+    def kind_counts(self, node: dict) -> dict:
+        """Cuantos archivos de cada tipo tiene la carpeta, se vean o no su tipo:
+        los del disco mas los vacios, menos los quitados de DriloBoard."""
+        cuenta = dict.fromkeys((t for t, _i in KINDS), 0)
+        cuenta.update(node.get("kinds" if self.recursive else "kinds_own") or {})
+        cuenta["empty"] = len(self.empties_in(node["path"], self.recursive))
         if self.removed:
-            raiz = os.path.normpath(node["path"])
-            dentro = (lambda d: d == raiz or d.startswith(raiz + os.sep)) if self.recursive \
-                else (lambda d: d == raiz)
-            count -= sum(1 for p in self.removed if dentro(os.path.normpath(os.path.dirname(p))))
-        return "%s   (%d)" % (node["name"], count)
+            dentro = self._inside(node["path"])
+            for p in self.removed:
+                if dentro(os.path.normpath(os.path.dirname(p))):
+                    cuenta[media_kind(p)] -= 1
+        return {t: max(0, c) for t, c in cuenta.items()}
+
+    def kind_visible(self, tipo: str) -> bool:
+        return {"image": self.show_images, "video": self.show_videos,
+                "sound": self.show_sounds}.get(tipo, True)
+
+    def folder_kinds(self, node: dict) -> list:
+        """[(tipo, cuantos, a la vista)] de lo que hay en la carpeta, sin los
+        tipos de los que no tiene nada."""
+        cuenta = self.kind_counts(node)
+        return [(t, cuenta[t], self.kind_visible(t)) for t, _i in KINDS if cuenta[t]]
+
+    KIND_WORDS = {"image": ("image", "images"), "video": ("video", "videos"),
+                  "sound": ("sound", "sounds"), "empty": ("not submitted", "not submitted")}
+
+    def _folder_tip(self, node: dict) -> str:
+        """La ruta y, debajo, lo que tiene de cada tipo, con palabras (los
+        iconos de la fila pueden no caber en una columna estrecha)."""
+        que = ["%d %s%s" % (c, self.KIND_WORDS[t][c != 1], "" if visto else " (not listed)")
+               for t, c, visto in self.folder_kinds(node)]
+        lineas = [node["path"]] + (["  \u00b7  ".join(que)] if que else [])
+        if self.recursive and node["children"]:
+            lineas.append("%d here, %d including subfolders" % (node["own"], node["total"]))
+        return "\n".join(lineas)
+
+    def folder_count(self, node: dict) -> int:
+        """Los archivos de la carpeta que se ven ahora (los de los tipos marcados)."""
+        return sum(c for _t, c, visto in self.folder_kinds(node) if visto)
 
     def _folder_avg(self, node: dict) -> float | None:
         if not self.show_notes:
@@ -20685,20 +21016,20 @@ class MainWindow(QMainWindow):
             if node:
                 it.setText(0, self._folder_label(node))
                 it.setData(0, AVG_ROLE, self._folder_avg(node))
+                if os.path.isdir(node["path"]):
+                    it.setData(0, KINDS_ROLE, self.folder_kinds(node))
+                    it.setToolTip(0, self._folder_tip(node))
 
     def _make_item(self, node: dict, root: bool = False) -> QTreeWidgetItem:
         it = QTreeWidgetItem([self._folder_label(node)])
         it.setData(0, NODE_ROLE, node)
         it.setData(0, AVG_ROLE, self._folder_avg(node))
+        it.setData(0, KINDS_ROLE, self.folder_kinds(node))
         it.setData(0, Qt.ItemDataRole.UserRole, node["path"])
         it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
         it.setCheckState(0, Qt.CheckState.Checked if node["path"] in self.folders_done
                          else Qt.CheckState.Unchecked)
-        if self.recursive and node["children"]:
-            it.setToolTip(0, "%s\n%d here, %d including subfolders"
-                          % (node["path"], node["own"], node["total"]))
-        else:
-            it.setToolTip(0, node["path"])
+        it.setToolTip(0, self._folder_tip(node))
         # solo las principales se arrastran; nada acepta que le suelten encima
         flags = it.flags() & ~Qt.ItemFlag.ItemIsDropEnabled
         it.setFlags(flags | Qt.ItemFlag.ItemIsDragEnabled if root
@@ -20714,6 +21045,7 @@ class MainWindow(QMainWindow):
                               "or the cloud folder not synced. Its categories, edits and "
                               "grades are kept. Connect it and press Refresh."
                               % node["path"])
+                it.setData(0, KINDS_ROLE, None)
             it.setFont(0, f)
         return it
 
@@ -21077,24 +21409,86 @@ class MainWindow(QMainWindow):
         videos = sum(1 for p in paths if is_video(p))
         sonidos = sum(1 for p in paths if is_audio(p))
         vacios = sum(1 for p in paths if is_empty_file(p))
-        partes = []
-        if self.show_images:
-            partes.append("%d images" % (len(paths) - videos - sonidos - vacios))
-        if vacios:
-            partes.append("%d empty" % vacios)
-        quitados = sum(1 for p in paths if p in self.removed)
-        if quitados:
-            partes.append("%d removed" % quitados)
-        if videos:
-            partes.append("%d video%s" % (videos, "" if videos == 1 else "s"))
-        if sonidos:
-            partes.append("%d sound%s" % (sonidos, "" if sonidos == 1 else "s"))
-        if terms:
-            partes.append("search")
-        self.lbl_count.setText("  \u00b7  ".join(partes) or "0 files")
+        self._counted = {"image": len(paths) - videos - sonidos - vacios, "video": videos,
+                         "sound": sonidos, "empty": vacios,
+                         "removed": sum(1 for p in paths if p in self.removed),
+                         "search": bool(terms)}
+        self.show_counts()
         self.update_progress()
         if hasattr(self, "_panel_timer"):
             self._panel_timer.start()
+
+    KIND_NAMES = {"image": ("image", "images"), "video": ("video", "videos"),
+                  "sound": ("sound", "sounds")}
+
+    def kinds_in_selection(self) -> dict:
+        """Cuantos archivos de cada tipo hay en las carpetas elegidas, se vea o
+        no su tipo (para decir cuantos apareceran al marcar su casilla)."""
+        total = dict.fromkeys(self.KIND_NAMES, 0)
+        elegidas = self.selected_folders()
+        normales = [os.path.normpath(f) for f in elegidas]
+        nodos = {it.data(0, Qt.ItemDataRole.UserRole): it.data(0, NODE_ROLE)
+                 for it in self.folder_tree.all_items()}
+        for f, norm in zip(elegidas, normales):
+            if self.recursive and any(norm != g and norm.startswith(g.rstrip(os.sep) + os.sep)
+                                      for g in normales):
+                continue                    # ya va contada dentro de otra elegida
+            cuenta = self.kind_counts(nodos.get(f) or self.tree_of(f))
+            for t in total:
+                total[t] += cuenta[t]
+        return total
+
+    def show_counts(self):
+        """Lo que hay en la rejilla: cada tipo en su casilla y, en el rotulo de
+        al lado, lo que no dice ninguna casilla (vacios, quitados, si hay una
+        busqueda, y el tipo cuya casilla se haya escondido en Settings)."""
+        c = getattr(self, "_counted", None)
+        if c is None:
+            return
+        self._show_kind_counts(c)
+        partes = []
+        if self.show_images and not self.part_shown("images"):
+            partes.append("%d images" % c["image"])
+        if c["empty"]:
+            partes.append("%d empty" % c["empty"])
+        if c["removed"]:
+            partes.append("%d removed" % c["removed"])
+        if c["video"] and not self.part_shown("videos"):
+            partes.append("%d video%s" % (c["video"], "" if c["video"] == 1 else "s"))
+        if c["sound"] and not self.part_shown("sounds"):
+            partes.append("%d sound%s" % (c["sound"], "" if c["sound"] == 1 else "s"))
+        if c["search"]:
+            partes.append("search")
+        self.lbl_count.setText("  \u00b7  ".join(partes))
+
+    def count_text(self) -> str:
+        """La cuenta entera en una linea, como se lee de izquierda a derecha:
+        '4 images  ·  2 videos  ·  1 empty'. Solo los tipos marcados."""
+        partes = ["%d %s" % (self.kind_counts_shown[t], self.KIND_NAMES[t][self.kind_counts_shown[t] != 1])
+                  for t in self.KIND_NAMES if self.kind_visible(t) and self.part_shown(t + "s")]
+        return "  \u00b7  ".join(partes + ([self.lbl_count.text()] if self.lbl_count.text() else []))
+
+    def _show_kind_counts(self, vistos: dict):
+        """En cada casilla de tipo, cuantos hay: los que se ven si esta marcada
+        y, si no, los que hay en las carpetas elegidas."""
+        casillas = {"image": self.chk_images, "video": self.chk_videos, "sound": self.chk_sounds}
+        fuera = None
+        self.kind_counts_shown = {}
+        for tipo, c in casillas.items():
+            if self.kind_visible(tipo):
+                cuantos = vistos[tipo]
+                que = "%s \u2014 %d in view. Untick to hide them." % (
+                    c.accessibleName(), cuantos)
+            else:
+                if fuera is None:
+                    fuera = self.kinds_in_selection()
+                cuantos = fuera[tipo]
+                que = "%s \u2014 %d in the chosen folders, not listed. Tick to show them." % (
+                    c.accessibleName(), cuantos)
+            self.kind_counts_shown[tipo] = cuantos
+            c.setText(str(cuantos))
+            c.setToolTip("%s\n%s" % (que, self._kind_tips.get(c, "")) if c.isEnabled()
+                         else self._kind_tips.get(c, ""))
 
     def set_ui_scale(self, esc: float):
         """Guarda el tamano y reinicia para aplicarlo."""
@@ -21458,6 +21852,12 @@ class MainWindow(QMainWindow):
         if self._settings is not None:
             self._settings.sync()
 
+    def set_player_size(self, esc: float):
+        """El tamano de los botones de las barras de video, GIF y sonido."""
+        if not PreviewPane.set_player_scale(esc):
+            self.statusBar().showMessage(
+                "Could not save that setting: it will last until you close DriloBoard.", 6000)
+
     def set_ipad_pref(self, clave: str, valor):
         """Una preferencia del iPad y el Pencil: vale al momento, sin reiniciar."""
         if ipad_prefs().get(clave) == valor:
@@ -21532,6 +21932,7 @@ class MainWindow(QMainWindow):
         # estas dos dependen ademas de otras cosas
         self.note_panel.setVisible(self.show_notes and self.part_shown("note_panel"))
         self.update_progress()
+        self.show_counts()      # el tipo sin casilla a la vista se cuenta en el rotulo
 
     def set_theme(self, nombre: str):
         apply_theme(nombre)

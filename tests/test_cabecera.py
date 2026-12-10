@@ -52,9 +52,12 @@ p = w.preview
 print("1. LAS CASILLAS, DENTRO DEL DESPLEGABLE FILTERS")
 menu = w.b_filters.menu()
 panel = [a for a in menu.actions() if isinstance(a, QWidgetAction)][0].defaultWidget()
-for c in (w.chk_preview, w.chk_unassigned, w.chk_removed, w.chk_images, w.chk_videos,
-          w.chk_sounds, w.chk_autoplay, w.chk_names, w.chk_blind, w.chk_notes, w.chk_time):
+for c in (w.chk_preview, w.chk_unassigned, w.chk_removed,
+          w.chk_autoplay, w.chk_names, w.chk_blind, w.chk_notes, w.chk_time):
     assert panel.isAncestorOf(c), c.text()
+# Images, Videos y Sounds no: van arriba a la izquierda, a la vista
+for c in (w.chk_images, w.chk_videos, w.chk_sounds):
+    assert not panel.isAncestorOf(c) and w.header_row.isAncestorOf(c) and c.isVisible()
 assert w.b_filters.text().strip() == "Filters"
 w.chk_unassigned.setChecked(True)
 assert w.b_filters.text().strip() == "Filters (1)", w.b_filters.text()

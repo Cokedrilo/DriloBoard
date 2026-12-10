@@ -121,7 +121,11 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
 **Columna izquierda — Carpetas**
 - Arrastra carpetas desde el Explorador (o botón *Add…*). Si sueltas un
   archivo, se añade su carpeta.
-- Entre paréntesis va el número de imágenes de cada una.
+- Detrás del nombre de cada carpeta, un icono pequeño y un número dicen cuántos
+  archivos tiene de cada tipo: imágenes, vídeos, sonidos y archivos sin
+  entregar. El tipo que no se está listando (su casilla quitada) sale apagado:
+  así se ve que una carpeta tiene vídeos antes de marcar *Videos*. Al pasar el
+  ratón por la carpeta se lee con palabras.
 - Selecciona varias con Ctrl/Mayús para ver sus imágenes juntas. Sin nada
   seleccionado se ven todas las carpetas.
 - *Include subfolders*: cada carpeta principal (en negrita) pasa a ser un
@@ -150,12 +154,16 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
 - El deslizador *Size* va de 64 a 420 px. Las miniaturas crecen o menguan un
   poco para que las columnas llenen todo el ancho, también al cambiar el
   tamaño de la ventana o plegar un lateral.
+- En la **esquina de arriba a la izquierda** de las miniaturas, tres casillas
+  eligen qué se lista: *Images*, *Videos* y *Sounds*, cada una con su icono y
+  cuántos hay. Marcada, cuenta los archivos que se ven; sin marcar, los que
+  tienen las carpetas elegidas, para saber qué va a aparecer antes de marcarla.
+  Al lado se dice cuántos archivos hay vacíos o quitados y si hay una búsqueda.
 - **Filters**, en la esquina de arriba a la derecha de las miniaturas, es un
-  desplegable con todas las casillas: tipos de archivo (*Images*, *Videos*,
-  *Sounds*), filtros (*Uncategorised only*, *Show removed*), vista (*Preview
-  below*, *Names*, *Grades*, *Blind*) y *Autoplay* y *Time*. Marcar una no lo
-  cierra, y si algún filtro está quitando archivos el botón lo dice, por ejemplo
-  *Filters (1)*.
+  desplegable con las demás casillas: filtros (*Uncategorised only*, *Show
+  removed*), vista (*Preview below*, *Names*, *Grades*, *Blind*) y *Autoplay* y
+  *Time*. Marcar una no lo cierra, y si algún filtro está quitando archivos el
+  botón lo dice, por ejemplo *Filters (1)*.
 - *Preview below* (o la tecla `V`) parte la columna en dos: las
   miniaturas arriba y la imagen seleccionada, grande, debajo. La divisoria se
   arrastra para dar más sitio a una u otra, y se recuerda al cerrar.
@@ -198,9 +206,9 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
 
   ![Comparando dos láminas con el deslizador de opacidad](docs/compare.png)
 
-- **Qué se lista**: tres casillas del desplegable *Filters*, *Images* (**puesta por
-  defecto**, con los GIF), *Videos* y *Sounds* (**apagadas por defecto**). Se
-  recuerdan al cerrar. Con *Images* quitada, las carpetas no se marcan solas como
+- **Qué se lista**: tres casillas en la esquina de arriba a la izquierda de las
+  miniaturas, *Images* (**puesta por defecto**, con los GIF), *Videos* y *Sounds*
+  (**apagadas por defecto**). Cada una dice cuántos hay y se recuerda al cerrar. Con *Images* quitada, las carpetas no se marcan solas como
   corregidas.
 - **Sonidos** (casilla *Sounds*): al marcarla entran en la rejilla los mp3, wav,
   m4a, flac, ogg, aiff… con una nota musical y su duración. La barra de debajo de
@@ -763,6 +771,17 @@ laterales llevan scroll si no caben.
 al 200 %, para portátiles pequeños o monitores grandes. DriloBoard se reinicia
 solo para aplicarlo (guarda antes la biblioteca) y recuerda el tamaño. La ventana
 nunca se abre más grande que la pantalla.
+
+## Tamaño de los botones de reproducción
+
+Los botones de debajo de un vídeo, un GIF o un sonido (reproducir, pasar
+fotogramas, fotogramas clave, bucle, papel cebolla, *Annotate*, volumen) tienen
+su propio tamaño: el 120 % de entrada. Se cambia en *Settings* ▸ *Size* ▸
+*Playback buttons* (del 100 % al 200 %), o arrastrando el **tirador** de cuatro
+puntitos que hay encima de la barra del vídeo, sobre la barra de tiempo: hacia
+arriba, más grandes; hacia abajo, más pequeños; doble clic, el tamaño de
+siempre. Cambia al momento, sin reiniciar, en la vista previa y en la ventana
+grande, y se recuerda en este ordenador (va en `interfaz.json`).
 
 ## iPad y Apple Pencil
 

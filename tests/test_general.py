@@ -93,7 +93,10 @@ print("sin recursion -> raices:", tree.topLevelItemCount(),
       "hijos de la 1a:", tree.topLevelItem(0).childCount())
 assert tree.topLevelItemCount() == 2
 assert tree.topLevelItem(0).childCount() == 0    # plano
-assert "(6)" in tree.topLevelItem(0).text(0), tree.topLevelItem(0).text(0)
+# cuantos archivos tiene cada carpeta: lo pinta la fila con el icono de cada tipo
+cuenta = lambda it: w.folder_count(it.data(0, visor.NODE_ROLE))
+assert cuenta(tree.topLevelItem(0)) == 6 and "(" not in tree.topLevelItem(0).text(0)
+assert tree.topLevelItem(0).data(0, visor.KINDS_ROLE) == [("image", 6, True)]
 assert w.model.rowCount() == 7
 
 w.chk_recursive.setChecked(True)
@@ -102,10 +105,10 @@ print("con recursion -> texto raiz:", root0.text(0),
       "| hijos:", root0.childCount(), "| desplegada:", root0.isExpanded())
 assert root0.childCount() == 1
 assert root0.isExpanded(), "la carpeta principal debe abrirse sola"
-assert "(11)" in root0.text(0), root0.text(0)
+assert cuenta(root0) == 11, cuenta(root0)
 hijo = root0.child(0)
 print("hijo:", hijo.text(0), "| nietos:", hijo.childCount())
-assert "tema2" in hijo.text(0) and "(5)" in hijo.text(0)
+assert "tema2" in hijo.text(0) and cuenta(hijo) == 5
 assert hijo.childCount() == 1 and "detalles" in hijo.child(0).text(0)
 assert w.model.rowCount() == 12                  # 11 + la de la otra carpeta
 
@@ -153,7 +156,7 @@ print("estado de despliegue conservado")
 # F5 relee el disco
 make(SUB / "nueva.png", 120, 120, "#fff")
 w.rescan()
-assert "(6)" in tree.topLevelItem(0).child(0).text(0), tree.topLevelItem(0).child(0).text(0)
+assert cuenta(tree.topLevelItem(0).child(0)) == 6, cuenta(tree.topLevelItem(0).child(0))
 print("rescan ve la imagen nueva:", tree.topLevelItem(0).child(0).text(0).strip())
 
 # ---- categorias (regresion) ---------------------------------------------- #

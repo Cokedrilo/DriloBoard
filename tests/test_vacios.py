@@ -69,7 +69,9 @@ assert win.current_image_path() == vacio, "queda elegido, listo para calificar"
 assert visor.file_kind(vacio) == "empty" and not visor.is_image(vacio)
 assert visor.shown_name(vacio) == "Ejercicio 3"
 assert "1 empty" in win.lbl_count.text(), win.lbl_count.text()
-assert win.folder_tree.topLevelItem(0).text(0).endswith("(5)")
+raiz = win.folder_tree.topLevelItem(0)
+assert win.folder_count(raiz.data(0, visor.NODE_ROLE)) == 5
+assert ("empty", 1, True) in raiz.data(0, visor.KINDS_ROLE), raiz.data(0, visor.KINDS_ROLE)
 assert win.add_empty_file(ana, "Ejercicio 3") is None, "el mismo nombre dos veces no"
 assert win.add_empty_file(ana, "../fuera") is None, "ni barras en el nombre"
 assert win.add_empty_file(ana, "  ") is None

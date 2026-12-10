@@ -70,15 +70,16 @@ app.processEvents()
 assert w.model.paths() and not any(visor.is_video(p) for p in w.model.paths()), \
     "con la casilla apagada no deberia salir el video"
 assert w.tree_of(str(carpeta))["total"] == 2
-assert w.lbl_count.text() == "2 images", w.lbl_count.text()
+assert w.count_text() == "2 images", w.count_text()
+assert w.chk_videos.text() == "1", "sin marcar, la casilla dice cuantos videos hay"
 print("   apagada por defecto: 2 imagenes y ningun video")
 
 w.chk_videos.setChecked(True)
 app.processEvents()
 assert str(video) in w.model.paths(), w.model.paths()
 assert w.tree_of(str(carpeta))["total"] == 3, "el recuento de la carpeta no cuenta el video"
-assert w.lbl_count.text() == "2 images  ·  1 video", w.lbl_count.text()
-print("   encendida: '%s', y la carpeta cuenta 3" % w.lbl_count.text())
+assert w.count_text() == "2 images  ·  1 video", w.count_text()
+print("   encendida: '%s', y la carpeta cuenta 3" % w.count_text())
 
 # ---- la miniatura -------------------------------------------------------------- #
 print("\n2. LA MINIATURA")

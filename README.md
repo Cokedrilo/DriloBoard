@@ -142,8 +142,10 @@ average grade.
 
 **Folders (left column)**
 Drag folders in from the file manager. Tick *Include subfolders* and each one
-becomes a tree at any depth, with per-branch image counts; empty and hidden
-subfolders are left out. Order them by hand or A→Z / Z→A. Files are sorted
+becomes a tree at any depth; empty and hidden subfolders are left out. After
+each folder's name, a small icon and a number say how many images, videos,
+sounds and files not submitted it holds — dimmed for a kind that is not being
+listed, so you can tell a folder has videos before ticking *Videos*. Order them by hand or A→Z / Z→A. Files are sorted
 naturally, so `plate2` comes before `plate10`. Rows alternate in colour so a long
 list is easy to follow. Under the list, a counter shows how far you are in the
 selected folders (all of them if none is selected): files graded out of the
@@ -156,11 +158,13 @@ little so the columns fill the window, also when you resize it. Generated in
 background threads with an on-disk cache. *Preview below* splits the column and shows the selected image large
 underneath at full resolution — arrow through the thumbnails and the preview
 follows. Double-click opens a large window with zoom, pan and fullscreen.
-Every tick box of the grid (*Images*, *Videos*, *Sounds*, *Uncategorised only*,
-*Show removed*, *Preview below*, *Names*, *Grades*, *Blind*, *Autoplay*, *Time*)
-lives in the **Filters** drop-down in the top-right corner of the thumbnails;
-ticking one does not close it, and the button says how many filters are hiding
-files, as in *Filters (1)*.
+In the **top-left corner** of the thumbnails, three tick boxes choose what is
+listed — *Images*, *Videos* and *Sounds* — each with its icon and its count: the
+files in view when ticked, the ones the chosen folders hold when not. The other
+tick boxes of the grid (*Uncategorised only*, *Show removed*, *Preview below*,
+*Names*, *Grades*, *Blind*, *Autoplay*, *Time*) live in the **Filters** drop-down
+in the top-right corner; ticking one does not close it, and the button says how
+many filters are hiding files, as in *Filters (1)*.
 The **viewer header**, above the picture, has the zoom on its left — *Fit* (`0`),
 *100%*, **−** and **+**, with the percentage in between — and a **speech bubble**
 that shows or hides the comments and drawings on video frames in every viewer
@@ -270,8 +274,9 @@ flips every selected image at once.
 ![The editor, with a plate straightened by a few degrees and annotated](docs/editor.png)
 
 **Choose what is listed**
-Three ticks in the *Filters* drop-down: *Images* (on by default, GIFs included),
-*Videos* and *Sounds* (off by default). Each is remembered. While *Images* is off,
+Three ticks in the top-left corner of the thumbnails: *Images* (on by default,
+GIFs included), *Videos* and *Sounds* (off by default). Each shows its count and
+is remembered. While *Images* is off,
 folders are not ticked as done on their own.
 
 **Sounds**
@@ -283,7 +288,7 @@ click it. They take grades, comments and categories and export as they are; they
 cannot be edited or compared.
 
 **Videos too, if you want them**
-Tick *Videos* in *Filters* (off by default) and video files — mp4, mov,
+Tick *Videos* in the top-left corner of the thumbnails (off by default) and video files — mp4, mov,
 webm, mkv, avi… — join the grid with a ▶ badge and their duration. They play
 in the preview and the large window, opening paused so browsing stays silent
 (tick *Autoplay* to have them start playing as soon as you click them),
@@ -368,6 +373,15 @@ columns scroll when they do not fit.
 **Interface size**
 *View ▸ Interface size* scales the whole window, menus and dialogs
 from 75 % to 200 %. DriloBoard restarts to apply it and remembers the choice.
+
+**Size of the playback buttons**
+The buttons under a video, a GIF or a sound (play, frame steps, keyframes, loop,
+onion skin, *Annotate*, volume) have their own size, 120 % to begin with. Change
+it in *Settings ▸ Size ▸ Playback buttons* (100 % to 200 %), or drag the little
+handle on top of the video bar, above the time bar: up for bigger, down for
+smaller, double-click for the usual size. It changes at once, without
+restarting, in the preview and in the large window, and it is remembered on
+this computer.
 
 **iPad and Apple Pencil**
 With the iPad as a display of the Mac (Sidecar), drag the window — or just the

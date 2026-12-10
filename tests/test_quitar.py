@@ -41,7 +41,7 @@ win.chk_recursive.setChecked(True)
 win.add_folders([str(clase)])
 app.processEvents()
 assert win.model.rowCount() == 5
-contador = lambda: win.folder_tree.topLevelItem(0).text(0)
+contador = lambda: "(%d)" % win.folder_count(win.folder_tree.topLevelItem(0).data(0, visor.NODE_ROLE))
 assert contador().endswith("(5)")
 
 print("1. QUITAR")

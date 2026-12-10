@@ -112,7 +112,7 @@ except ImportError:                                     # pragma: no cover
     HAS_VIDEO_EXPORT = False
 
 APP_NAME = "DriloBoard"
-VERSION = "2.15.0"
+VERSION = "2.15.1"
 
 
 def app_dir() -> Path:
@@ -7737,26 +7737,34 @@ class NoteEditor(QWidget):
         self._gen_loading = False
         self.gen.setEnabled(destino is not None)
         self._sync_copy()
+        self.show_general_label()
+        self._follow_tab()
+        self._sync_tabs()
+        self._sync_translate()
+        self._sync_rewrite()
+        self._sync_clear()
+
+    def show_general_label(self):
+        """El rotulo de la pestana general: de quien es y la nota de su entrega.
+        En modo ciego no dice el nombre, ni en la pestana ni en su ayuda."""
+        destino = self.gen_folder
         ayuda = ("General comment for the whole student (the folder), not for one file. "
                  "With a folder chosen and no file, this tab opens by itself.")
         if destino is None:
             self.tabs.setTabText(1, "General")
             self.gen.setPlaceholderText("Choose one student folder…")
             self.tabs.setTabToolTip(1, ayuda)
+            return
+        nombre = "" if _blind else os.path.basename(os.path.normpath(destino))
+        # la nota de la entrega entera (la pone la rubrica), al lado del nombre
+        entrega = getattr(self.host, "folder_grade_of", lambda c: None)(destino)
+        if entrega is not None and getattr(self.host, "show_notes", True):
+            nota = "%s / %s" % (format_grade(entrega), format_grade(GRADE_MAX))
         else:
-            nombre = "this student" if _blind else os.path.basename(os.path.normpath(destino))
-            # la nota de la entrega entera (la pone la rubrica), al lado del nombre
-            entrega = getattr(self.host, "folder_grade_of", lambda c: None)(destino)
-            self.tabs.setTabText(1, "General \u00b7 %s%s" % (
-                nombre, "" if entrega is None or not getattr(self.host, "show_notes", True)
-                else " \u00b7 %s / %s" % (format_grade(entrega), format_grade(GRADE_MAX))))
-            self.gen.setPlaceholderText("General comment for %s…" % nombre)
-            self.tabs.setTabToolTip(1, ayuda if _blind else "%s\n%s" % (ayuda, destino))
-        self._follow_tab()
-        self._sync_tabs()
-        self._sync_translate()
-        self._sync_rewrite()
-        self._sync_clear()
+            nota = ""
+        self.tabs.setTabText(1, " \u00b7 ".join(t for t in ("General", nombre, nota) if t))
+        self.gen.setPlaceholderText("General comment for %s…" % (nombre or "this student"))
+        self.tabs.setTabToolTip(1, ayuda if _blind else "%s\n%s" % (ayuda, destino))
 
     def sync_general(self):
         """Si el alumno ha cambiado (otra carpeta elegida), guarda y cambia."""
@@ -7802,6 +7810,7 @@ class NoteEditor(QWidget):
             "Choose a file to grade or comment on it" if not path
             else shown_name(path) or "Blind marking: name hidden")
         self.lbl_file.setToolTip("" if _blind else path or "")
+        self.show_general_label()               # al entrar en modo ciego, sin el nombre
 
     def set_path(self, path: str | None):
         """Pasa a otro archivo, guardando antes lo escrito en el anterior."""
@@ -17634,8 +17643,9 @@ Nothing is deleted; tick it again to bring them back.</li>
 <li><b>Blind marking</b>: tick <b>Blind</b> above the thumbnails (or
 <b>View ▸ Blind marking</b>, <b>[[blind]]</b>) and no file name shows anywhere —
 thumbnails, captions, the grade panel, the large window, editor titles,
-tooltips and messages — so a student's name does not sway the grade. Folder
-names and the exported documents are not changed, and nothing is renamed. It is
+tooltips and messages — so a student's name does not sway the grade. The
+General tab of the comment box stops naming the student too. Folder names in the
+folder list and the exported documents are not changed, and nothing is renamed. It is
 remembered between sessions.</li>
 </ul>
 

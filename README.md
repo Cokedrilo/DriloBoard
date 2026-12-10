@@ -209,8 +209,9 @@ library, goes into the grade documents and the PDFs, and `Delete`
 Tick *Blind* (or `Ctrl+B`, *View ▸ Blind marking*) and no file name shows
 anywhere — thumbnails, captions, the grade panel, the large window, editor
 titles, tooltips and messages — so a student's name does not sway the grade.
-Nothing is renamed, folder names and exported documents are unchanged, and it
-is remembered between sessions.
+The *General* tab of the comment box stops naming the student too. Nothing is
+renamed, folder names in the folder list and exported documents are unchanged,
+and it is remembered between sessions.
 
 ![Grading a GIF in the large window, with a loop fragment on the frame bar](docs/grades.png)
 

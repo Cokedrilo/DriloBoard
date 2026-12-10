@@ -564,8 +564,9 @@ lo que ya ves. `Intro` salta al primer resultado. En modo ciego se apaga.
   archivo en ninguna parte: ni bajo las miniaturas, ni en el pie de la vista
   previa y del visor grande, ni en el panel de nota, ni en el título del
   editor, ni en los bocadillos y avisos. Así el nombre del alumno no te
-  condiciona al poner la nota. No se renombra nada, y no cambian los nombres
-  de las **carpetas** ni lo que exportas (el PDF o el CSV de notas sí lleva los
+  condiciona al poner la nota. La pestaña *General* de la caja del comentario
+  tampoco dice de quién es. No se renombra nada, y no cambian los nombres
+  de las **carpetas** en la lista de carpetas ni lo que exportas (el PDF o el CSV de notas sí lleva los
   nombres, porque es para saber después de quién es cada nota). Se recuerda al
   cerrar: la próxima vez arranca en modo ciego hasta que lo quites.
 

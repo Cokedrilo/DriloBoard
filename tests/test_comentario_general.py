@@ -187,6 +187,29 @@ win.set_note_height(False, 240, guardar=False)
 assert ed.txt.maximumHeight() == ed.gen.maximumHeight() == ed.stack.maximumHeight() == 240
 win.set_note_height(False, -1, guardar=False)
 assert ed.stack.maximumHeight() == visor.NOTE_HEIGHTS[False]
+
+print("4e. EN MODO CIEGO LA PESTANA NO DICE DE QUIEN ES")
+for e in [ed] + ([caja] if caja is not None else []):
+    assert e.tabs.tabText(1) == "General \u00b7 Ana", e.tabs.tabText(1)
+win.set_blind(True)
+app.processEvents()
+for e in [ed] + ([caja] if caja is not None else []):
+    assert e.tabs.tabText(1) == "General", e.tabs.tabText(1)
+    assert "Ana" not in e.tabs.tabToolTip(1) and "Ana" not in e.gen.placeholderText()
+    assert "Ana" not in e.lbl_file.text()
+elige_carpeta(luis)                         # al cambiar de alumno, tampoco
+assert ed.gen_folder == luis and ed.tabs.tabText(1) == "General"
+assert "Luis" not in ed.tabs.tabToolTip(1) and "Luis" not in ed.gen.placeholderText()
+elige_carpeta(ana)
+win.view.setCurrentIndex(win.model.index(fila, 0))
+win.sync_note_panel()
+app.processEvents()
+assert ed.tabs.tabText(1) == "General"
+win.set_blind(False)
+app.processEvents()
+assert ed.tabs.tabText(1) == "General \u00b7 Ana" and "Ana" in ed.tabs.tabToolTip(1)
+ed.show_general(False)
+
 ed.touch_changed(True)                      # en el iPad, el boton de copiar crece
 assert ed.b_copy.width() == ed.b_copy_gen.width() == 34
 ed.touch_changed(False)

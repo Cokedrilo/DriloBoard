@@ -645,8 +645,10 @@ Rebuilding the Windows package:
 ```
 
 Delete `dist/DriloBoard/cache/` before zipping — any test run creates it. The
-application icon is generated from code, so there are no image assets to keep
-in sync.
+application icon comes from `DriloBoard.png` (1024 × 1024): the app draws it
+from there, and `make_icns.py` builds the Mac `.icns` from it. `DriloBoard.ico`
+is the Windows icon, so if you change `DriloBoard.png`, regenerate the `.ico`
+too.
 
 Building the Mac package, all in one go:
 
@@ -654,8 +656,8 @@ Building the Mac package, all in one go:
 ./build_macos.sh
 ```
 
-It creates the environment if needed, draws the `.icns` icon with
-`make_icns.py`, builds `dist/DriloBoard.app`, signs it (ad hoc, or with your
+It creates the environment if needed, builds the `.icns` icon from
+`DriloBoard.png` with `make_icns.py`, builds `dist/DriloBoard.app`, signs it (ad hoc, or with your
 certificate via `CODESIGN_IDENTITY`), runs `--selftest` on it and leaves
 `dist/DriloBoard-<version>-portable-macos.zip`. With a universal2 Python
 (Apple's or python.org's) the app runs natively on Intel and Apple Silicon.

@@ -69,8 +69,10 @@ Hace falta tener instalado también `PySide6-Addons`, que es el que trae el
 vídeo; si falta, `DriloBoard.exe --selftest` lo detecta y devuelve 1.
 Deja `dist/DriloBoard/` lista para comprimir. Antes de comprimir, borra
 `dist/DriloBoard/cache/` si existe: la crea cualquier ejecución de prueba y no
-pinta nada en el paquete. El icono se regenera desde el
-propio código, no hay archivos de diseño sueltos.
+pinta nada en el paquete. El icono sale de `DriloBoard.png` (1024 × 1024):
+la app lo dibuja desde ahí y `make_icns.py` genera de él el `.icns` de Mac.
+`DriloBoard.ico` es el icono de Windows, así que si cambias `DriloBoard.png`,
+regenera también el `.ico`.
 
 En Mac, todo de una vez:
 
@@ -78,7 +80,7 @@ En Mac, todo de una vez:
 ./build_macos.sh
 ```
 
-Crea el entorno si hace falta, genera el icono `.icns` con `make_icns.py`,
+Crea el entorno si hace falta, genera el icono `.icns` desde `DriloBoard.png` con `make_icns.py`,
 empaqueta `dist/DriloBoard.app`, lo firma (ad hoc, o con tu certificado si
 pones `CODESIGN_IDENTITY`), pasa el `--selftest` y deja
 `dist/DriloBoard-<versión>-portable-macos.zip` con la carpeta portable y unas

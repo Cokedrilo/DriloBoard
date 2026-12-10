@@ -212,6 +212,10 @@ assert ajustes() == {"notice_accepted": True}, ajustes()
 print("   si dices que no, no se envia nada; tras aceptar no vuelve a preguntar")
 
 print("\n9. LOS EDITORES BAJO LOS VISORES TAMBIEN LO TIENEN")
+# bajo la vista previa ya no hay barra de nota; la ventana grande si la lleva
+grande = visor.ImageViewer(w.model.paths(), 0, w)
+grande.show()
+app.processEvents()
 compactos = [e for e in w.note_editors if e.compact]
 assert compactos, "no hay ningun editor compacto que probar"
 for e in w.note_editors:
@@ -219,6 +223,8 @@ for e in w.note_editors:
 for e in compactos:
     assert e.b_translate.text() == "" and not e.b_translate.icon().isNull()
 print("   %d editor(es) compacto(s), con icono y sin texto" % len(compactos))
+grande.close()
+app.processEvents()
 
 print("\n10. CAMBIAR O OLVIDAR LA CLAVE CON EL CLIC DERECHO")
 from PySide6.QtCore import Qt

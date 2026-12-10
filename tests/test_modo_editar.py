@@ -111,8 +111,8 @@ espera()
 P = list(win.model.paths())
 ed = win._panel
 assert ed is not None and ed.path == P[0] and win.preview.editing(), "editor en la previa"
-assert ed.window() is win and win.preview.notes_box.parent() is win.preview, \
-    "la nota y el comentario siguen debajo"
+assert ed.window() is win and win.preview.notes_box is None, \
+    "la nota y el comentario van en la columna derecha, no debajo"
 assert ed.zone_layout() == visor.clean_edit_zones(None), ed.zone_layout()
 assert ed._piezas["tools"][1].isVisible() and ed._piezas["layers"][1].isVisible()
 assert win.preview._lay.indexOf(ed.zona_abajo) >= 0, "la zona de abajo va bajo el lienzo, a todo el ancho"

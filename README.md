@@ -156,6 +156,16 @@ little so the columns fill the window, also when you resize it. Generated in
 background threads with an on-disk cache. *Preview below* splits the column and shows the selected image large
 underneath at full resolution — arrow through the thumbnails and the preview
 follows. Double-click opens a large window with zoom, pan and fullscreen.
+Every tick box of the grid (*Images*, *Videos*, *Sounds*, *Uncategorised only*,
+*Show removed*, *Preview below*, *Names*, *Grades*, *Blind*, *Autoplay*, *Time*)
+lives in the **Filters** drop-down in the top-right corner of the thumbnails;
+ticking one does not close it, and the button says how many filters are hiding
+files, as in *Filters (1)*.
+The **viewer header**, above the picture, has the zoom on its left — *Fit* (`0`),
+*100%*, **−** and **+**, with the percentage in between — and a **speech bubble**
+that shows or hides the comments and drawings on video frames in every viewer
+(hiding deletes nothing; while annotating they always show). The file name sits in
+the middle and the large-window button on the right.
 Selected thumbnails get a clear **blue frame**.
 **Animated GIFs** carry a GIF badge and play in the preview and the large
 window, with pause and frame-by-frame stepping (`,` / `.`), a frame bar and the
@@ -168,10 +178,12 @@ allowed) and a free **comment** — images, GIFs and videos alike. The grade
 shows on the thumbnail, coloured red / amber / green; a speech bubble means
 there is a comment, which you can read by hovering; the copy icon in the top right corner of the comment box (and of the
 general comment) puts it on the clipboard. Press `N` to jump to the grade box. **A+ / A−** (or `Ctrl` + mouse wheel over the box)
-make the comment text bigger or smaller in every comment box, and **¶ Paragraph**
+make the comment text bigger or smaller in every comment box, and **¶**
 starts a new line where the cursor is. Saved as you type, undoable, and carried by *Export library…*.
-The same grade and comment bar sits under the preview and the large window,
-so you can grade while you watch. Beside the file comment, a **General comment**
+Grade and comment in the right column while the preview shows the file: the
+comment's buttons (*Phrases*, *Rubric*, *Translate to EN*, *Rewrite formally*, ¶,
+reset grade, A− / A+) sit right under its box. The large window has its own grade
+and comment bar under the image, so you can grade while you watch there too. Beside the file comment, a **General comment**
 box belongs to the student (the folder) rather than to a file: click a folder
 without choosing a file and that is the only box you can write in. The comment
 bank writes into whichever box you clicked last. *Library ▸ Export grades and comments…*
@@ -253,7 +265,7 @@ flips every selected image at once.
 ![The editor, with a plate straightened by a few degrees and annotated](docs/editor.png)
 
 **Choose what is listed**
-Three ticks above the thumbnails: *Images* (on by default, GIFs included),
+Three ticks in the *Filters* drop-down: *Images* (on by default, GIFs included),
 *Videos* and *Sounds* (off by default). Each is remembered. While *Images* is off,
 folders are not ticked as done on their own.
 
@@ -266,7 +278,7 @@ click it. They take grades, comments and categories and export as they are; they
 cannot be edited or compared.
 
 **Videos too, if you want them**
-Tick *Videos* above the thumbnails (off by default) and video files — mp4, mov,
+Tick *Videos* in *Filters* (off by default) and video files — mp4, mov,
 webm, mkv, avi… — join the grid with a ▶ badge and their duration. They play
 in the preview and the large window, opening paused so browsing stays silent
 (tick *Autoplay* to have them start playing as soon as you click them),
@@ -328,7 +340,9 @@ original file is never modified.
 **Dark or light**
 The **Light / Dark** button in the top-right corner, *View ▸ theme* or
 `Ctrl+T` switch the whole application, editor included. The choice is
-remembered; the first run follows the system.
+remembered; the first run follows the system. The dark theme takes after a video
+editing suite: neutral greys, darker gaps between the panels, a near-black viewer
+and flat, compact controls.
 
 **Settings**
 The **Settings** button (next to Light / Dark) or *View ▸ Settings* opens a window

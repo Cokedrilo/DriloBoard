@@ -110,7 +110,7 @@ except ImportError:                                     # pragma: no cover
     HAS_VIDEO_EXPORT = False
 
 APP_NAME = "DriloBoard"
-VERSION = "2.13.0"
+VERSION = "2.14.0"
 
 
 def app_dir() -> Path:
@@ -406,21 +406,26 @@ PALETTE = ["#e6542f", "#f0a500", "#3fa34d", "#2d8fd5", "#8e6cd0",
 # esto es lo que pone DriloBoard por su cuenta: la rejilla, los lienzos, los
 # textos secundarios, la tinta de los iconos dibujados y el marco de seleccion.
 THEMES = {
-    "dark": {"grid": "#18191b", "grid_text": "#dddddd", "canvas": "#141516",
-             "caption": "#b4b6bb", "dim": "#8b8e95", "ink": "#c8cad0",
+    # oscuro al estilo de un programa de montaje (DaVinci Resolve): grises
+    # neutros, sin tinte azul; los huecos entre paneles mas oscuros que los
+    # paneles, y el visor casi negro para juzgar el color
+    "dark": {"grid": "#1f1f21", "grid_text": "#d6d6d9", "canvas": "#0e0e0f",
+             "caption": "#a8a8ad", "dim": "#87878c", "ink": "#c2c2c6",
              "select": "#f2a93b",
              # interfaz: fondo, paneles, botones, bordes, texto y acento
-             "bg": "#202124", "panel": "#18191b", "raised": "#2b2c30",
-             "hover": "#35373c", "border": "#383a40", "text": "#e8e9ec",
+             "bg": "#18181a", "panel": "#232325", "raised": "#2d2d30",
+             "hover": "#38383c", "border": "#323235", "text": "#dcdcdf",
              "accent": "#f2a93b", "accent_hover": "#f7b95a",
-             "on_accent": "#1b1b1d", "accent_soft": "#4a3a1c", "row_alt": "#212226"},
+             "on_accent": "#1b1b1d", "accent_soft": "#47381f", "row_alt": "#27272a",
+             "header": "#2a2a2d"},
     "light": {"grid": "#ffffff", "grid_text": "#1f1f1f", "canvas": "#dfe0e3",
               "caption": "#4a4c52", "dim": "#6b6e76", "ink": "#3a3c42",
               "select": "#d98a0b",
               "bg": "#f1f2f4", "panel": "#ffffff", "raised": "#ffffff",
               "hover": "#eceef1", "border": "#d3d5da", "text": "#1d1e21",
               "accent": "#e59a1f", "accent_hover": "#d98a0b",
-              "on_accent": "#1b1b1d", "accent_soft": "#fbe7c3", "row_alt": "#f3f4f6"},
+              "on_accent": "#1b1b1d", "accent_soft": "#fbe7c3", "row_alt": "#f3f4f6",
+              "header": "#e8e9ec"},
 }
 _theme = "dark"
 
@@ -439,7 +444,7 @@ BACKDROP_PRESETS = (("Theme", None), ("Black", "#000000"), ("Dark grey", "#33333
 UI_COLORS = ("accent", "canvas", "grid")
 # las partes que se pueden esconder: (grupo, [(clave, como se llama)])
 UI_PARTS = (
-    ("Above the thumbnails", (("preview", "Preview below"),
+    ("Filters menu, above the thumbnails", (("preview", "Preview below"),
                               ("unassigned", "Uncategorised only"),
                               ("removed", "Show removed"), ("images", "Images"),
                               ("videos", "Videos"), ("sounds", "Sounds"),
@@ -6747,10 +6752,11 @@ class NoteEditor(QWidget):
         self.txt.textChanged.connect(self._sync_translate)
         self.txt.textChanged.connect(self._sync_rewrite)
 
-        self.b_reset = QPushButton("" if compact else "  Reset grade")
+        # junto a la nota, en las dos: solo el icono, para no ensanchar la columna
+        self.b_reset = QPushButton("")
         themed(self.b_reset, icon="reset")
-        if compact:
-            self.b_reset.setFixedWidth(30)
+        self.b_reset.setFixedWidth(30)
+        self.b_reset.setToolTip("Reset grade: remove the grade, keep the comment")
         self.b_reset.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.b_reset.clicked.connect(self.reset_grade)
         self.spn.valueChanged.connect(self._sync_reset)
@@ -6895,17 +6901,27 @@ class NoteEditor(QWidget):
             lay.addLayout(row)
             lay.addWidget(self.txt)
             lay.addWidget(self.grip)
-            lay.addLayout(general)
-            fila = FlowLayout(llenar=True)
+            # los botones del comentario, justo debajo de su caja (aqui se
+            # escribe todo desde que no hay barra de notas bajo la vista previa)
+            fila = FlowLayout(llenar=True, hspace=4)
             fila.addWidget(self.b_bank)
             fila.addWidget(self.b_rubric)
             fila.addWidget(self.b_translate)
             fila.addWidget(self.b_rewrite)
-            fila.addWidget(self.b_reset)     # junto a la nota no cabe sin ensanchar la columna
-            fila.addWidget(self.b_para)
-            fila.addWidget(self.b_font_down)
-            fila.addWidget(self.b_font_up)
             lay.addLayout(fila)
+            # parrafo y tamano de letra: pequenos, en su fila
+            self.b_para.setText("\u00b6")
+            self.b_para.setFixedWidth(32)
+            texto = QHBoxLayout()
+            texto.setSpacing(4)
+            texto.addWidget(self.b_para)
+            texto.addWidget(self.b_reset)    # junto a la nota no cabe sin ensanchar la columna
+            texto.addStretch(1)
+            texto.addWidget(self.b_font_down)
+            texto.addWidget(self.b_font_up)
+            lay.addLayout(texto)
+            lay.addSpacing(4)
+            lay.addLayout(general)
 
         # se guarda al dejar de escribir un momento: un paso de deshacer por
         # pausa, no uno por letra
@@ -10475,6 +10491,7 @@ class PreviewPane(QWidget):
     review_smooth = SMOOTH_DEFAULT          # estabilizacion del lapiz al anotar
     review_hold = 1                         # cuanto aguanta una anotacion nueva (o HOLD_NEXT)
     loop_default = True                     # los videos se repiten, salvo que se apague el bucle
+    show_comments = True                    # los comentarios y dibujos de los fotogramas, a la vista
     _panes = weakref.WeakSet()              # los visores vivos: lo que cambia uno lo ven todos
 
     def __init__(self, parent=None, max_side: int = 0, with_button: bool = True):
@@ -10528,10 +10545,55 @@ class PreviewPane(QWidget):
         self.caption.setSizePolicy(QSizePolicy.Policy.Ignored,
                                    QSizePolicy.Policy.Preferred)
 
+        # cabecera del visor, como la de un programa de montaje: el zoom y los
+        # comentarios a la izquierda, el nombre en medio y, a la derecha, la
+        # nota y la ventana grande
+        self.header = QWidget()
+        self.header.setObjectName("viewerHeader")
+        head = QHBoxLayout(self.header)
+        head.setContentsMargins(4, 2, 4, 2)
+        head.setSpacing(2)
+
+        def cabeza(texto: str, icono: str | None, ayuda: str, fn) -> QToolButton:
+            b = QToolButton()
+            b.setAutoRaise(True)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            if icono:
+                themed(b, icon=icono)
+            if texto:
+                b.setText(texto)
+                b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon if icono
+                                     else Qt.ToolButtonStyle.ToolButtonTextOnly)
+            b.setToolTip(ayuda)
+            b.clicked.connect(fn)
+            head.addWidget(b)
+            return b
+
+        self.b_fit = cabeza("Fit", "fit", "Fit the picture in the viewer (key 0)", self.fit)
+        self.b_actual = cabeza("100%", None, "Actual size: one pixel of the picture on one "
+                               "point of the screen", self.zoom_actual)
+        self.b_zoom_out = cabeza("", "zoom_out", "Zoom out", lambda: self.zoom_step(-1))
+        self.lbl_zoom = QLabel("100 %")
+        self.lbl_zoom.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        steady_width(self.lbl_zoom, "9999 %", 40)
+        themed(self.lbl_zoom, css="color:%(caption)s;")
+        head.addWidget(self.lbl_zoom)
+        self.b_zoom_in = cabeza("", "zoom_in", "Zoom in", lambda: self.zoom_step(1))
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.VLine)
+        sep.setObjectName("headerSep")
+        head.addSpacing(2)
+        head.addWidget(sep)
+        head.addSpacing(2)
+        # el icono dice si se ven (bocadillo) o no (tachado)
+        self.b_comments = cabeza("", "comment", "", self.toggle_comments)
+        head.addSpacing(6)
+
         bar = QHBoxLayout()
         bar.setContentsMargins(0, 0, 0, 0)
         bar.addWidget(self.caption, 1)
         self.bar = bar
+        head.addLayout(bar, 1)
         # nota y comentario de lo que se ve: la barra la pone attach_notes
         self.notes_box = None
         self.on_notes_toggled = lambda visible: None
@@ -10542,13 +10604,11 @@ class PreviewPane(QWidget):
         self.b_notes.toggled.connect(self._on_notes_button)
         self.b_notes.hide()
         bar.addWidget(self.b_notes)
-        b_fit = QPushButton("Fit")
-        themed(b_fit, icon="fit")
-        b_fit.setToolTip("Fit the image in the panel (key 0)")
-        b_fit.clicked.connect(self.fit)
-        bar.addWidget(b_fit)
         if with_button:
-            b_big = QPushButton("Open large")
+            b_big = QToolButton()           # solo el icono: la cabecera no ensancha el centro
+            b_big.setAutoRaise(True)
+            b_big.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b_big.setToolTip("Open the picture in a large window")
             themed(b_big, std="SP_TitleBarMaxButton")
             b_big.clicked.connect(self.openBig.emit)
             bar.addWidget(b_big)
@@ -10974,14 +11034,15 @@ class PreviewPane(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
+        lay.addWidget(self.header)
         lay.addWidget(self.area, 1)
         lay.addWidget(self.review_bar)
         lay.addWidget(self.video_bar)
         lay.addWidget(self.gif_bar)
         lay.addWidget(self.audio_bar)
         lay.addWidget(self.cmp_bar)
-        lay.addLayout(bar)
         self._lay = lay
+        self._sync_comments_ui()
 
         self._timer = QTimer(self)          # evita cargar cada imagen al pasar
         self._timer.setSingleShot(True)     # rapido con las flechas
@@ -10990,6 +11051,82 @@ class PreviewPane(QWidget):
 
     def _on_zoom(self):
         self._fitted = False
+        self._show_zoom()
+
+    # --- zoom de la cabecera: Fit, 100 %, - y + ---------------------------
+    ZOOM_LIMITS = (2.0, 3200.0)              # en %
+
+    def zoom_pct(self) -> float:
+        """Aumento de lo que se ve: 100 % es un pixel de la imagen (o del
+        video) en un punto de la pantalla, como en el editor."""
+        if self.editing() and hasattr(self.editor, "zoom_pct"):
+            return self.editor.zoom_pct()
+        t = self.view.transform()
+        return math.hypot(t.m11(), t.m12()) * 100
+
+    def _show_zoom(self):
+        if hasattr(self, "lbl_zoom"):
+            self.lbl_zoom.setText("%d %%" % round(self.zoom_pct()))
+
+    def _shown_item(self):
+        return self.video_item if self.showing_video else self.item
+
+    def zoom_actual(self):
+        """100 %: la imagen a su tamano, centrada en lo que se estaba viendo."""
+        if self.editing():
+            if hasattr(self.editor, "sld_zoom"):
+                self.editor.sld_zoom.setValue(100)
+            self._show_zoom()
+            return
+        centro = self.view.mapToScene(self.view.viewport().rect().center())
+        self.view.resetTransform()
+        self.view.centerOn(centro)
+        self._fitted = False
+        self._show_zoom()
+
+    def zoom_step(self, sentido: int):
+        """Un paso de zoom (+1 acerca, -1 aleja), sobre el centro de la vista."""
+        f = 1.25 if sentido > 0 else 1 / 1.25
+        if self.editing():
+            if hasattr(self.editor, "zoom_by"):
+                self.editor.zoom_by(f)
+            self._show_zoom()
+            return
+        actual = self.zoom_pct()
+        if actual <= 0:
+            return
+        bajo, alto = self.ZOOM_LIMITS
+        destino = max(bajo, min(alto, actual * f))
+        if abs(destino - actual) < 1e-6:
+            return
+        k = destino / actual
+        ancla = self.view.transformationAnchor()
+        self.view.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
+        self.view.scale(k, k)
+        self.view.setTransformationAnchor(ancla)
+        self._fitted = False
+        self._show_zoom()
+
+    # --- comentarios de los fotogramas a la vista, o no ---------------------
+    def toggle_comments(self):
+        self.set_show_comments(not PreviewPane.show_comments)
+
+    def set_show_comments(self, on: bool):
+        """Ensena u oculta, en todos los visores, los comentarios y dibujos de
+        los fotogramas del video. Ocultar no borra nada; anotando se ven igual."""
+        PreviewPane.show_comments = bool(on)
+        for pane in list(PreviewPane._panes):
+            pane._sync_comments_ui()
+        self.on_prefs_changed()
+
+    def _sync_comments_ui(self):
+        on = PreviewPane.show_comments
+        themed(self.b_comments, icon="comment" if on else "comment_off")
+        self.b_comments.setToolTip(
+            "Comments on the video frames: %s. Click to %s them (hiding deletes nothing; "
+            "while you annotate they always show)" % (("shown", "hide") if on
+                                                      else ("hidden", "show")))
+        self._apply_review_ui()
 
     # --- el editor en el sitio de la imagen ---------------------------------
     def set_editor(self, ed):
@@ -11002,7 +11139,10 @@ class PreviewPane(QWidget):
         self.area.addWidget(ed)
         ed.zona_abajo.setContentsMargins(6, 3, 6, 1)
         self._lay.insertWidget(self._lay.indexOf(self.area) + 1, ed.zona_abajo)
+        if hasattr(ed, "sld_zoom"):         # el % de la cabecera sigue al del editor
+            ed.sld_zoom.valueChanged.connect(lambda *_: self._show_zoom())
         self.show_editor(True)
+        self._show_zoom()
 
     def show_editor(self, si: bool):
         """El editor o el visor en el sitio de la imagen. Un video o un GIF
@@ -11012,6 +11152,7 @@ class PreviewPane(QWidget):
         self.area.setCurrentWidget(self.editor if si else self.view)
         if self.editor is not None:
             self.editor.zona_abajo.setVisible(si)
+        self._show_zoom()
 
     def clear_editor(self):
         ed = self.editor
@@ -11031,7 +11172,7 @@ class PreviewPane(QWidget):
         self.notes_box = NoteEditor(host, compact=True, parent=self)
         self.notes_box.pane = self
         self.notes_box.say = self.flash
-        self._lay.insertWidget(self._lay.count() - 1, self.notes_box)
+        self._lay.addWidget(self.notes_box)      # debajo de todo (la cabecera va arriba)
         self.b_notes.setToolTip("Show or hide the grade and comment of this file (%s)"
                                 % SK.text("note"))
         self.b_notes.blockSignals(True)
@@ -11827,7 +11968,8 @@ class PreviewPane(QWidget):
         activo = self.showing_video and self.review_on
         self.review_bar.setVisible(activo)
         if self.overlay is not None:
-            self.overlay.setVisible(self.showing_video)
+            self.overlay.setVisible(self.showing_video
+                                    and (activo or PreviewPane.show_comments))
             self.overlay.set_tool(self._review_tool if activo else None)
 
     def _sync_review(self, force: bool = False):
@@ -12758,6 +12900,7 @@ class PreviewPane(QWidget):
     def fit(self):
         if self.editing():
             self.editor.fit()
+            self._show_zoom()
             return
         if self.showing_video:
             if not self.video_item.size().isEmpty():
@@ -12767,6 +12910,7 @@ class PreviewPane(QWidget):
             self.view.resetTransform()
             self.view.fitInView(self.item, Qt.AspectRatioMode.KeepAspectRatio)
         self._fitted = True
+        self._show_zoom()
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -12974,23 +13118,24 @@ def build_qss(nombre: str) -> str:
     t["assets"] = ui_assets(nombre).as_posix()
     return """
 QToolTip { background:%(raised)s; color:%(text)s; border:1px solid %(border)s;
-           padding:4px 6px; border-radius:4px; }
-QStatusBar { color:%(dim)s; }
+           padding:4px 6px; border-radius:3px; }
+QStatusBar { color:%(dim)s; background:%(bg)s; border-top:1px solid %(border)s; }
 QStatusBar::item { border:none; }
-QMenu { background:%(panel)s; border:1px solid %(border)s; border-radius:8px;
-        padding:5px; }
-QMenu::item { padding:6px 22px 6px 14px; border-radius:5px; color:%(text)s; }
+QMenu { background:%(panel)s; border:1px solid %(border)s; border-radius:4px;
+        padding:4px; }
+QMenu::item { padding:5px 22px 5px 12px; border-radius:3px; color:%(text)s; }
 QMenu::item:selected { background:%(accent_soft)s; color:%(text)s; }
 QMenu::item:disabled { color:%(dim)s; }
-QMenu::separator { height:1px; background:%(border)s; margin:5px 8px; }
+QMenu::separator { height:1px; background:%(border)s; margin:4px 6px; }
 QMenuBar { background:transparent; }
-QMenuBar::item { padding:4px 9px; border-radius:5px; background:transparent; }
+QMenuBar::item { padding:4px 9px; border-radius:3px; background:transparent; }
 QMenuBar::item:selected { background:%(hover)s; }
 
 QPushButton { background:%(raised)s; color:%(text)s; border:1px solid %(border)s;
-              border-radius:6px; padding:5px 12px; min-height:18px; }
+              border-radius:3px; padding:4px 10px; min-height:18px; }
 QPushButton:hover { background:%(hover)s; }
 QPushButton:pressed { background:%(border)s; }
+QPushButton:checked { background:%(accent_soft)s; border:1px solid %(accent)s; }
 QPushButton:disabled { color:%(dim)s; background:transparent; }
 QPushButton:default { border:1px solid %(accent)s; }
 QPushButton[primary="true"] { background:%(accent)s; color:%(on_accent)s;
@@ -13002,69 +13147,89 @@ QPushButton[flat="true"] { background:transparent; border:1px solid transparent;
 QPushButton[flat="true"]:hover { background:%(hover)s; }
 
 QToolButton { background:transparent; border:1px solid transparent;
-              border-radius:6px; padding:3px; color:%(text)s; }
+              border-radius:3px; padding:3px; color:%(text)s; }
 QToolButton:hover { background:%(hover)s; }
 QToolButton:checked { background:%(accent_soft)s; border:1px solid %(accent)s; }
 QToolButton:disabled { color:%(dim)s; }
+QToolButton[role="filters"] { background:%(raised)s; border:1px solid %(border)s;
+              padding:3px 8px; }
+QToolButton[role="filters"]:hover { background:%(hover)s; }
+QToolButton[role="filters"][active="true"] { border:1px solid %(accent)s;
+              color:%(accent)s; }
+QToolButton[role="filters"]::menu-indicator { image:url(%(assets)s/chevron.png);
+              width:10px; height:10px; subcontrol-position:right center;
+              subcontrol-origin:padding; right:4px; }
+QToolButton[role="filters"] { padding-right:20px; }
+#filtersPanel { background:transparent; }
 
 QCheckBox { spacing:8px; color:%(text)s; }
 QCheckBox:disabled { color:%(dim)s; }
-QCheckBox::indicator { width:16px; height:16px; border-radius:4px;
+QCheckBox::indicator { width:14px; height:14px; border-radius:3px;
               border:1.5px solid %(dim)s; background:transparent; }
 QCheckBox::indicator:hover { border-color:%(accent)s; }
 QCheckBox::indicator:checked { background:%(accent)s; border-color:%(accent)s;
               image:url(%(assets)s/check.png); }
 QCheckBox::indicator:disabled { border-color:%(border)s; }
 
-QSlider::groove:horizontal { height:4px; background:%(border)s; border-radius:2px; }
-QSlider::sub-page:horizontal { background:%(accent)s; border-radius:2px; }
-QSlider::handle:horizontal { background:%(raised)s; border:2px solid %(accent)s;
-              width:12px; height:12px; margin:-7px 0; border-radius:8px; }
+QSlider::groove:horizontal { height:3px; background:%(border)s; border-radius:1px; }
+QSlider::sub-page:horizontal { background:%(accent)s; border-radius:1px; }
+QSlider::handle:horizontal { background:%(text)s; border:1px solid %(bg)s;
+              width:10px; height:10px; margin:-4px 0; border-radius:6px; }
 QSlider::handle:horizontal:hover { background:%(accent)s; }
 
-QScrollBar:vertical { background:transparent; width:12px; margin:2px; }
-QScrollBar:horizontal { background:transparent; height:12px; margin:2px; }
-QScrollBar::handle:vertical { background:%(border)s; border-radius:4px; min-height:30px; }
-QScrollBar::handle:horizontal { background:%(border)s; border-radius:4px; min-width:30px; }
+QScrollBar:vertical { background:transparent; width:10px; margin:2px; }
+QScrollBar:horizontal { background:transparent; height:10px; margin:2px; }
+QScrollBar::handle:vertical { background:%(border)s; border-radius:3px; min-height:30px; }
+QScrollBar::handle:horizontal { background:%(border)s; border-radius:3px; min-width:30px; }
 QScrollBar::handle:hover { background:%(dim)s; }
 QScrollBar::add-line, QScrollBar::sub-line { width:0; height:0; background:none; }
 QScrollBar::add-page, QScrollBar::sub-page { background:none; }
 
 QComboBox { background:%(raised)s; color:%(text)s; border:1px solid %(border)s;
-            border-radius:6px; padding:4px 10px; min-height:18px; }
+            border-radius:3px; padding:3px 10px; min-height:18px; }
 QComboBox:hover { background:%(hover)s; }
 QComboBox::drop-down { border:none; width:22px; }
 QComboBox::down-arrow { image:url(%(assets)s/chevron.png); width:12px; height:12px; }
 QComboBox QAbstractItemView { background:%(panel)s; color:%(text)s;
-            border:1px solid %(border)s; border-radius:6px; padding:3px;
+            border:1px solid %(border)s; border-radius:3px; padding:3px;
             selection-background-color:%(accent_soft)s; selection-color:%(text)s;
             outline:0; }
 
 QLineEdit { background:%(panel)s; color:%(text)s; border:1px solid %(border)s;
-            border-radius:6px; padding:4px 8px;
+            border-radius:3px; padding:4px 8px;
             selection-background-color:%(accent)s; selection-color:%(on_accent)s; }
 QLineEdit:focus { border:1px solid %(accent)s; }
+QPlainTextEdit { background:%(panel)s; color:%(text)s; border:1px solid %(border)s;
+            border-radius:3px; padding:2px;
+            selection-background-color:%(accent)s; selection-color:%(on_accent)s; }
+QPlainTextEdit:focus { border:1px solid %(accent)s; }
 
 QTreeView, QTableView { background:%(panel)s; color:%(text)s;
             alternate-background-color:%(row_alt)s;
-            border:1px solid %(border)s; border-radius:8px; outline:0; }
-QTreeView::item { padding:3px 2px; border-radius:4px; }
+            border:1px solid %(border)s; border-radius:3px; outline:0; }
+QTreeView::item { padding:3px 2px; border-radius:2px; }
 QTreeView::item:hover { background:%(hover)s; }
 QTreeView::item:selected { background:%(accent_soft)s; color:%(text)s; }
-QListView { border:1px solid %(border)s; border-radius:8px; outline:0; }
-QHeaderView::section { background:%(bg)s; color:%(dim)s; border:none;
-            border-bottom:1px solid %(border)s; padding:6px 8px; }
+QListView { border:1px solid %(border)s; border-radius:3px; outline:0; }
+QHeaderView::section { background:%(header)s; color:%(dim)s; border:none;
+            border-bottom:1px solid %(border)s; padding:5px 8px; }
 QTableView { gridline-color:%(border)s; }
 
 QSplitter::handle { background:transparent; }
-QSplitter::handle:horizontal { width:7px; }
-QSplitter::handle:vertical { height:7px; }
-QSplitter::handle:hover { background:%(border)s; }
+QSplitter::handle:horizontal { width:5px; }
+QSplitter::handle:vertical { height:5px; }
+QSplitter::handle:hover { background:%(accent_soft)s; }
 
-QLabel[role="section"] { color:%(dim)s; font-size:11px; font-weight:700;
-            letter-spacing:1px; padding:4px 2px 2px 2px; }
+QLabel[role="section"] { color:%(dim)s; font-size:10px; font-weight:700;
+            letter-spacing:1px; padding:4px 6px; background:%(header)s;
+            border-radius:2px; }
+#filtersPanel QLabel[role="section"] { background:transparent; padding:6px 0 0 0; }
+QLabel[role="header"] { color:%(dim)s; font-weight:600; }
+#viewerHeader { background:%(header)s; border-bottom:1px solid %(bg)s; }
+#viewerHeader QToolButton { padding:2px 3px; }
+#headerSep { color:%(border)s; max-width:1px; }
 QTextBrowser { background:%(panel)s; border:1px solid %(border)s;
-            border-radius:8px; padding:6px; }
+            border-radius:3px; padding:6px; }
 """ % t
 
 
@@ -13614,6 +13779,33 @@ def tool_icon(kind: str, size: int = 20) -> QIcon:
             p.drawPath(ojo)
             p.setBrush(tinta)
             p.drawEllipse(QPointF(c, c), 2.4, 2.4)
+    elif kind == "filter":                      # un embudo
+        p.drawPolygon([QPointF(m, m + 1), QPointF(M, m + 1),
+                       QPointF(size / 2 + 1.8, size / 2 + 0.5),
+                       QPointF(size / 2 + 1.8, M - 0.5),
+                       QPointF(size / 2 - 1.8, M - 2.2),
+                       QPointF(size / 2 - 1.8, size / 2 + 0.5)])
+    elif kind in ("comment", "comment_off"):    # un bocadillo con dos renglones
+        globo = QPainterPath()
+        globo.addRoundedRect(QRectF(m, m + 0.5, M - m, (M - m) * 0.68), 2.5, 2.5)
+        cola = QPainterPath()
+        base = m + 0.5 + (M - m) * 0.68
+        cola.moveTo(m + 3, base - 1)
+        cola.lineTo(m + 3.5, M)
+        cola.lineTo(m + 8, base - 1)
+        cola.closeSubpath()
+        globo = globo.united(cola)
+        if kind == "comment_off":
+            apagado = QColor(tinta)
+            apagado.setAlpha(110)
+            p.setPen(QPen(apagado, 1.6))
+            p.drawPath(globo)
+            p.setPen(lapiz)
+            p.drawLine(QPointF(m, M), QPointF(M, m))
+        else:
+            p.drawPath(globo)
+            p.drawLine(QPointF(m + 3.5, m + 4.5), QPointF(M - 3.5, m + 4.5))
+            p.drawLine(QPointF(m + 3.5, m + 7.8), QPointF(M - 6, m + 7.8))
     p.end()
     return QIcon(pm)
 
@@ -16449,14 +16641,25 @@ grade; in a class folder, its subfolders are the students.</li>
 shrink a little so the columns fill the whole width, also when you resize the
 window or fold a side panel. Files are sorted naturally:
 <i>plate2</i> comes before <i>plate10</i>.</li>
+<li><b>Filters</b>, in the top right corner of the thumbnails, is a drop-down with
+every tick box: the file types (<i>Images</i>, <i>Videos</i>, <i>Sounds</i>), the
+filters (<i>Uncategorised only</i>, <i>Show removed</i>), the view (<i>Preview
+below</i>, <i>Names</i>, <i>Grades</i>, <i>Blind</i>) and <i>Autoplay</i> and
+<i>Time</i>. Ticking one does not close it. When a filter is hiding files the
+button says how many, as in <i>Filters (1)</i>.</li>
 <li><b>Preview below</b> (key <b>V</b>) splits the column and shows the selected
 image large underneath, at full resolution. Move through the thumbnails with
 the arrow keys and the preview follows.</li>
-<li>Wheel zooms, drag (or the middle mouse button) pans, <i>Fit</i> (key <b>0</b>)
-reframes.</li>
+<li>The <b>viewer header</b>, above the picture, has the zoom on its left:
+<i>Fit</i> (key <b>0</b>) frames the whole picture, <i>100%</i> shows it at its
+real size, and <b>−</b> / <b>+</b> zoom out and in by steps, with the current
+percentage between them. The wheel zooms too, and dragging (or the middle mouse
+button) pans. Next to the zoom, the <b>speech bubble</b> shows or hides the comments
+and drawings on video frames (crossed out: hidden; hiding deletes nothing, and
+while you annotate they always show). The file name is in the middle.</li>
 <li><b>Double-click an image to open the editor</b> (videos and GIFs open in the
-large window). <i>Open large</i>, under the preview, opens the large window: ← → change
-image, <b>F11</b> is fullscreen, <b>Esc</b> closes.</li>
+large window). The button at the right of the viewer header opens the large window:
+← → change image, <b>F11</b> is fullscreen, <b>Esc</b> closes.</li>
 <li>Selected thumbnails get a <b>blue frame</b>. Coloured dots mean the image
 belongs to those categories. A green frame means it has edits or drawings.</li>
 <li><b>Uncategorised only</b> leaves just what you have not classified yet —
@@ -16478,8 +16681,8 @@ you have chosen: a grade from 0 to 10 (decimals allowed) and a free comment,
 for images, GIFs and videos alike.</li>
 <li>Next to it, the <b>General comment</b> belongs to the student, not to a file: each
 folder is a student (in a class folder, its subfolders). Click a folder without
-choosing a file and you can only write there. It shows the same under the preview and
-in the large window, it is saved in the library and it can be undone. The comment bank
+choosing a file and you can only write there. It shows the same in the large
+window, it is saved in the library and it can be undone. The comment bank
 writes into whichever of the two boxes you clicked last.</li>
 <li>Select one or more files and press a number from <b>1</b> to <b>9</b>: that becomes
 their grade (one undo step).</li>
@@ -16525,18 +16728,20 @@ disk, and <code>Delete</code> takes it away again.</li>
 <li>The grade shows on the thumbnail, red below 5, amber up to 7, green from
 there; a speech bubble means there is a comment. Hover over the thumbnail to
 read it. The preview and the large window show both under the image.</li>
-<li><b>Grade while you watch</b>: the preview and the large window have the same
-grade and comment bar under the image, which follows the file you are on —
-also when you change image with ← → in the large window. The <i>Grade</i>
-button next to <i>Fit</i> shows or hides it; in the large window
+<li><b>Grade while you watch</b>: grade and comment in the right column while the
+preview shows the file; the buttons for the comment (<i>Phrases</i>, <i>Rubric</i>,
+<i>Translate to EN</i>, <i>Rewrite formally</i>, ¶ for a new paragraph, reset grade
+and A− / A+ for the text size) sit right under its box. The large window has its own
+grade and comment bar under the image, which follows the file you are on — also when
+you change image with ← →. Its <i>Grade</i> button shows or hides it, and
 <b>[[note]]</b> opens it and goes to the grade.</li>
 <li><b>Library ▸ Export grades and comments…</b> (or <i>Export to a
 document…</i> under the panel) writes the files <b>you see in the grid</b>, in
 the same order, that have a grade or a comment: a <b>PDF</b> with thumbnails,
 a <b>spreadsheet</b> (CSV, for Excel or Numbers) or a <b>Word</b> document. The
 PDF and Word list the average grade at the top.</li>
-<li><b>Reset the grade</b> with the round-arrow button (next to the grade under a viewer, <i>Reset grade</i> in
-the right column), or the key <b>[[grade_reset]]</b>: the
+<li><b>Reset the grade</b> with the round-arrow button (next to the grade in the large window, and under the
+comment box in the right column), or the key <b>[[grade_reset]]</b>: the
 grade goes and the comment stays. Arrowing down below 0 does the same, and <i>Clear</i>
 removes grade and comment. Ctrl+Z undoes
 grades and comments, and they travel with <b>Export library…</b>.</li>
@@ -17662,17 +17867,40 @@ class MainWindow(QMainWindow):
             "subfolders. Drag folders onto each other to reorder.")
         return w
 
+    def _sync_filters_button(self, *_):
+        """El boton Filters dice cuantos filtros quitan archivos de la vista
+        (lo que no es lo de siempre), para que no se olvide uno puesto."""
+        if not hasattr(self, "b_filters"):
+            return
+        puestos = sum((self.chk_unassigned.isChecked(), self.chk_removed.isChecked(),
+                       not self.chk_images.isChecked()))
+        self.b_filters.setText(" Filters (%d)" % puestos if puestos else " Filters")
+        self.b_filters.setProperty("active", bool(puestos))
+        self.b_filters.style().unpolish(self.b_filters)
+        self.b_filters.style().polish(self.b_filters)
+        self.b_filters.setToolTip("Which files show in the grid and how: images, videos, "
+                                  "sounds, uncategorised only, removed files, names, "
+                                  "grades, blind marking, autoplay and marking time")
+
     def _build_center(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
         lay.setContentsMargins(3, 6, 3, 6)
 
-        # las casillas bajan a otra linea si la ventana se estrecha
+        # cabecera del navegador de medios: el recuento a la izquierda y, en la
+        # esquina derecha, el tamano y el desplegable Filters con todas las
+        # casillas (siguen siendo QCheckBox: todo lo que las usa no cambia)
         top = QHBoxLayout()
+        top.setContentsMargins(4, 0, 2, 2)
         self.lbl_count = QLabel("0 images")
-        top.addWidget(self.lbl_count, 0, Qt.AlignmentFlag.AlignTop)
-        bar = FlowLayout(hspace=14, derecha=True)
-        top.addLayout(bar, 1)
+        self.lbl_count.setProperty("role", "header")
+        top.addWidget(self.lbl_count)
+        top.addStretch(1)
+        self.filters_panel = QWidget()
+        self.filters_panel.setObjectName("filtersPanel")
+        bar = QVBoxLayout(self.filters_panel)
+        bar.setContentsMargins(10, 8, 14, 8)
+        bar.setSpacing(5)
 
         self.chk_preview = QCheckBox("Preview below")
         themed(self.chk_preview, icon="preview")
@@ -17760,13 +17988,55 @@ class MainWindow(QMainWindow):
         tam_lay = QHBoxLayout(tam)
         tam_lay.setContentsMargins(0, 0, 0, 0)
         tam_lay.addWidget(QLabel("Size"))
-        self.slider = QSlider(Qt.Orientation.Horizontal)
+        class _Tamano(QSlider):
+            """140 px si hay sitio; si el centro se estrecha, cede hasta 60."""
+            def sizeHint(self):
+                return QSize(140, super().sizeHint().height())
+
+        self.slider = _Tamano(Qt.Orientation.Horizontal)
         self.slider.setRange(64, 420)
         self.slider.setValue(160)
-        self.slider.setFixedWidth(180)
+        self.slider.setMinimumWidth(60)
+        self.slider.setMaximumWidth(140)
+        self.slider.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.slider.valueChanged.connect(self.on_icon_size)
         tam_lay.addWidget(self.slider)
-        bar.addWidget(tam)
+        top.addWidget(tam)
+        top.addSpacing(8)
+
+        # en el panel, por grupos y en este orden
+        while bar.count():
+            bar.takeAt(0)
+        for titulo, casillas in (
+                ("FILE TYPES", (self.chk_images, self.chk_videos, self.chk_sounds)),
+                ("FILTER", (self.chk_unassigned, self.chk_removed)),
+                ("VIEW", (self.chk_preview, self.chk_names, self.chk_notes,
+                          self.chk_blind)),
+                ("PLAYBACK & TIME", (self.chk_autoplay, self.chk_time))):
+            rot = QLabel(titulo)
+            rot.setProperty("role", "section")
+            bar.addWidget(rot)
+            for c in casillas:
+                bar.addWidget(c)
+        # el desplegable: un menu con el panel de casillas dentro. Marcar una
+        # no lo cierra, asi se cambian varias seguidas
+        self.b_filters = QToolButton()
+        self.b_filters.setText(" Filters")
+        self.b_filters.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.b_filters.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.b_filters.setProperty("role", "filters")
+        self.b_filters.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        themed(self.b_filters, icon="filter")
+        menu = QMenu(self.b_filters)
+        accion = QWidgetAction(menu)
+        accion.setDefaultWidget(self.filters_panel)
+        menu.addAction(accion)
+        self.b_filters.setMenu(menu)
+        top.addWidget(self.b_filters)
+        for c in (self.chk_unassigned, self.chk_removed, self.chk_images, self.chk_videos,
+                  self.chk_sounds):
+            c.toggled.connect(self._sync_filters_button)
+        self._sync_filters_button()
         lay.addLayout(top)
 
         self.model = ThumbModel(self)
@@ -17819,8 +18089,8 @@ class MainWindow(QMainWindow):
         self.preview = PreviewPane()
         self.preview.edit_for = self.preview_edit_of
         self.preview.note_for = self.visible_note_of
-        self.preview.attach_notes(self, self.preview_notes)
-        self.preview.on_notes_toggled = self._remember_preview_notes
+        # la nota y el comentario se escriben en la columna derecha: bajo la
+        # vista previa ya no hay barra de notas (la ventana grande si la tiene)
         self._before = False
         HoldKey("before", self, self.set_before)
         self.preview.marks_for = self.marks_of
@@ -18045,10 +18315,6 @@ class MainWindow(QMainWindow):
                 pane.sync_notes_ui()
         self.view.viewport().update()
         self.preview.refresh_note()
-        self.touch()
-
-    def _remember_preview_notes(self, visible: bool):
-        self.preview_notes = visible
         self.touch()
 
     def _sync_notes_tip(self):
@@ -21505,6 +21771,7 @@ class MainWindow(QMainWindow):
             "edit_zone_widths": self.edit_zone_widths,
             "onion": dict(PreviewPane.onion_prefs),
             "review_smooth": PreviewPane.review_smooth,
+            "show_comments": PreviewPane.show_comments,
             "review_hold": PreviewPane.review_hold,
             "video_loop": PreviewPane.loop_default,
             "edit_smooth": EditorDialog.smooth,
@@ -21608,6 +21875,9 @@ class MainWindow(QMainWindow):
         self.edit_zones = clean_edit_zones(data.get("edit_zones"), data.get("edit_zones_rev"))
         PreviewPane.onion_prefs.update(clean_onion(data.get("onion")))
         PreviewPane.review_smooth = clean_smooth(data.get("review_smooth"))
+        PreviewPane.show_comments = data.get("show_comments") is not False
+        for pane in list(PreviewPane._panes):
+            pane._sync_comments_ui()
         PreviewPane.review_hold = clean_hold(data.get("review_hold"))
         PreviewPane.loop_default = bool(data.get("video_loop", True))
         self.preview.set_loop(PreviewPane.loop_default)
@@ -21631,7 +21901,6 @@ class MainWindow(QMainWindow):
             if isinstance(h, (int, float)):
                 self.set_note_height(compacta, int(h), guardar=False)
         self.preview_notes = bool(data.get("preview_notes", True))
-        self.preview.b_notes.setChecked(self.preview_notes)
         self.set_show_notes(bool(data.get("show_notes", True)))
         self.slider.setValue(int(data.get("icon", 160)))
         if isinstance(data.get("splitter"), list) and len(data["splitter"]) == 3:

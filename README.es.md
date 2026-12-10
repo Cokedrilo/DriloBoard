@@ -150,13 +150,24 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
 - El deslizador *Size* va de 64 a 420 px. Las miniaturas crecen o menguan un
   poco para que las columnas llenen todo el ancho, también al cambiar el
   tamaño de la ventana o plegar un lateral.
+- **Filters**, en la esquina de arriba a la derecha de las miniaturas, es un
+  desplegable con todas las casillas: tipos de archivo (*Images*, *Videos*,
+  *Sounds*), filtros (*Uncategorised only*, *Show removed*), vista (*Preview
+  below*, *Names*, *Grades*, *Blind*) y *Autoplay* y *Time*. Marcar una no lo
+  cierra, y si algún filtro está quitando archivos el botón lo dice, por ejemplo
+  *Filters (1)*.
 - *Preview below* (o la tecla `V`) parte la columna en dos: las
   miniaturas arriba y la imagen seleccionada, grande, debajo. La divisoria se
   arrastra para dar más sitio a una u otra, y se recuerda al cerrar.
   - Basta con moverse por las miniaturas con las flechas: la de abajo va
     siguiendo la selección.
-  - Rueda para zoom, arrastrar para mover, botón *Fit* o tecla `0` para
-    reencuadrar.
+  - La **cabecera del visor**, encima de la imagen, lleva el zoom a la
+    izquierda: *Fit* (o la tecla `0`) la encuadra entera, *100%* la pone a su
+    tamaño real, y **−** y **+** alejan y acercan a pasos, con el porcentaje en
+    medio. La rueda también hace zoom y arrastrando se mueve. Al lado, el
+    **bocadillo** muestra u oculta en todos los visores los comentarios y dibujos
+    de los fotogramas de vídeo (tachado: ocultos; ocultar no borra nada, y
+    anotando se ven siempre). El nombre del archivo va en medio.
   - Carga a **resolución completa**, así que puedes ampliar sobre un detalle
     sin que se emborrone. La decodificación va en segundo plano: mientras se
     abre una foto grande la ventana sigue respondiendo y el pie pone
@@ -164,7 +175,8 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
     última.
   - Solo se reduce si la imagen pasa de 80 megapíxeles, para no agotar la
     memoria; en ese caso el pie lo avisa.
-  - *Open large* abre la misma imagen a pantalla completa.
+  - El botón de la derecha de la cabecera abre la misma imagen en la ventana
+    grande.
 - **Comparar dos imágenes**: elige una miniatura y pulsa *Mark A* (o la
   tecla `A`); elige otra y pulsa *Mark B* (tecla `B`). Al marcar la segunda
   la comparación arranca sola: se superponen y aparece un deslizador de
@@ -186,7 +198,7 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
 
   ![Comparando dos láminas con el deslizador de opacidad](docs/compare.png)
 
-- **Qué se lista**: tres casillas sobre las miniaturas, *Images* (**puesta por
+- **Qué se lista**: tres casillas del desplegable *Filters*, *Images* (**puesta por
   defecto**, con los GIF), *Videos* y *Sounds* (**apagadas por defecto**). Se
   recuerdan al cerrar. Con *Images* quitada, las carpetas no se marcan solas como
   corregidas.
@@ -369,7 +381,7 @@ lo que ya ves. `Intro` salta al primer resultado. En modo ciego se apaga.
 - Al lado, la caja **General comment** es del alumno, no de un archivo: cada
   carpeta es un alumno (en una carpeta de clase, sus subcarpetas). Si pinchas
   una carpeta sin elegir ningún archivo, solo se puede escribir ahí. Sale igual
-  bajo la vista previa y en la ventana grande, se guarda en la biblioteca y se
+  en la ventana grande, se guarda en la biblioteca y se
   puede deshacer. El banco de frases escribe en la caja que tocaste la última.
 - Elige uno o varios archivos y pulsa un número del **1** al **9**: esa es su
   nota (un solo paso de deshacer).
@@ -383,7 +395,9 @@ lo que ya ves. `Intro` salta al primer resultado. En modo ciego se apaga.
   se recuerda y vale para todas las cajas del mismo sitio.
 - Los botones **A+ / A−** (o `Ctrl` + rueda del ratón sobre la caja) agrandan o
   achican la letra del comentario en todas las cajas a la vez, y se recuerda.
-  **¶ Paragraph** añade un salto de línea donde esté el cursor.
+  **¶** añade un salto de línea donde esté el cursor. Los botones del
+  comentario (*Phrases*, *Rubric*, *Translate to EN*, *Rewrite formally*, ¶,
+  quitar la nota, A− y A+) van justo debajo de su caja.
 - **Banco de frases** (como Feedback 3000): botón *Phrases* bajo el comentario,
   `Ctrl+Shift+F` o *View ▸ Comment bank*. Tus frases hechas en dos columnas de
   tarjetas de color, con título y categoría. **Un clic en una tarjeta** y su
@@ -520,10 +534,10 @@ lo que ya ves. `Intro` salta al primer resultado. En modo ciego se apaga.
 - `Ctrl+Z` deshace notas y comentarios como todo lo demás (por pausas al
   escribir, no letra a letra), y viajan con *Export library…*. Al importar
   fundiendo, tu nota y tu comentario no se pisan: solo se rellena lo que falte.
-- **Desde el reproductor**: la vista previa y el visor grande llevan debajo de
-  la imagen la misma barra de nota y comentario, que sigue al archivo que ves
-  (también al pasar con `←` `→` en el visor grande). El botón *Grade*, junto a
-  *Fit*, la muestra u oculta, y se recuerda; en el visor grande, `N` la abre y
+- **Desde el reproductor**: con la vista previa, la nota y el comentario se
+  escriben en la columna derecha. El visor grande lleva debajo de la imagen su
+  barra de nota y comentario, que sigue al archivo que ves (también al pasar con
+  `←` `→`). Su botón *Grade* la muestra u oculta, y se recuerda; `N` la abre y
   te lleva a la nota. Escribir en ella no pasa de imagen ni reproduce.
 - **Exportar a un documento**: *Library* ▸ *Export grades and comments…* (o
   *Export to a document…* debajo del panel). Entran los archivos **que ves en la
@@ -747,7 +761,9 @@ nunca se abre más grande que la pantalla.
 
 El botón **Light / Dark** de arriba a la derecha, el menú *View* o `Ctrl+T`
 cambian toda la aplicación, editor incluido. Se recuerda al cerrar; la
-primera vez sigue al tema del sistema.
+primera vez sigue al tema del sistema. El oscuro va al estilo de un programa de
+montaje: grises neutros, los huecos entre paneles más oscuros, el visor casi
+negro y controles planos y compactos.
 
 ## Ajustes
 

@@ -161,24 +161,19 @@ assert "note" in dict((i, k) for i, _t, k in visor.SHORTCUT_DEFS)
 print("   N lleva a la casilla de la nota")
 
 print("\n6b. NOTA DESDE LA VISTA PREVIA Y LA VENTANA GRANDE")
-caja = pv.notes_box
-assert caja is not None and caja.isVisible() and pv.b_notes.isChecked(), \
-    "la barra de nota de la vista previa deberia verse"
+# bajo la vista previa ya no hay barra de nota: se escribe en la columna derecha
+assert pv.notes_box is None and not pv.b_notes.isVisible(), \
+    "la vista previa no deberia llevar barra de nota"
 w.view.setCurrentIndex(w.model.index(2))
-assert caja.path == p2 and caja.spn.value() < 0
-caja.spn.setValue(7.25)
-caja.txt.setPlainText("desde la vista previa")
-caja.commit()
-assert w.notes[p2] == {"grade": 7.25, "comment": "desde la vista previa"}, w.notes[p2]
-assert w.spn_grade.value() == 7.25 and w.txt_comment.toPlainText() == "desde la vista previa", \
-    "el panel de la derecha no se entero"
+w.spn_grade.setValue(7.25)
+w.txt_comment.setPlainText("desde la columna derecha")
+w.commit_note()
+assert w.notes[p2] == {"grade": 7.25, "comment": "desde la columna derecha"}, w.notes[p2]
 assert espera(lambda: "Grade 7.25" in pv.caption.text())
-pasos = len(w._undo)
 w.undo()
-assert p2 not in w.notes and caja.spn.value() < 0 and caja.path == p2, \
-    "deshacer no llego a la barra de la vista previa"
+assert p2 not in w.notes and w.spn_grade.value() < 0
 w.redo()
-assert w.notes[p2]["grade"] == 7.25 and caja.spn.value() == 7.25
+assert w.notes[p2]["grade"] == 7.25 and w.spn_grade.value() == 7.25
 
 v = visor.ImageViewer(w.model.paths(), 0, w)
 v.show()
@@ -212,7 +207,7 @@ assert w.notes[p1]["grade"] == 5.0, w.notes[p1]
 assert vb not in w.note_editors
 w.commit_note()                             # sin restos del editor cerrado
 assert w.notes[p1]["grade"] == 5.0
-print("   barra en la vista previa y en la ventana grande, enlazadas con el panel")
+print("   columna derecha y barra de la ventana grande, enlazadas")
 w.store_note(p1, {"grade": 4.0})            # como estaban, para lo que sigue
 w.store_note(p2, {})
 
@@ -223,8 +218,7 @@ w.txt_comment.setFocus()
 w.chk_notes.setChecked(False)               # la casilla
 assert not w.show_notes and not w.act_notes.isChecked(), "el menu no siguio a la casilla"
 assert not w.note_panel.isVisible(), "el panel deberia esconderse"
-assert not pv.notes_box.isVisible() and not pv.b_notes.isVisible(), \
-    "la barra de la vista previa deberia esconderse"
+assert not pv.b_notes.isVisible(), "el boton de nota de la vista previa no deberia verse"
 assert QApplication.focusWidget() is not w.txt_comment, "se quedo escribiendo en un panel oculto"
 assert w.model.data(w.model.index(0), Qt.ItemDataRole.ToolTipRole) == p0, "el bocadillo ensena la nota"
 assert w.visible_note_of(p0) is None and w.note_of(p0), "ocultar no deberia borrar nada"

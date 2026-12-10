@@ -83,9 +83,11 @@ assert not w.chk_unassigned.isVisible() and not w.chk_unassigned.isChecked(), \
 for clave in visor.UI_PART_KEYS:
     w.set_ui_part(clave, False)
 app.processEvents()
-for pieza in (w.chk_images, w.size_box, w.b_edit, w.b_assign, w.chk_recursive,
+for pieza in (w.size_box, w.b_edit, w.b_assign, w.chk_recursive,
               w.lbl_progress, w.search_box, w.cat_tree, w.note_panel):
     assert not pieza.isVisible(), pieza
+# las casillas van dentro del desplegable Filters: escondidas, aunque se abra
+assert w.chk_images.isHidden()
 assert w.model.rowCount() == 1, "esconder mandos no quita archivos"
 w.set_show_notes(False)
 w.set_show_notes(True)
@@ -113,9 +115,10 @@ w._settings.b_defaults.click()
 app.processEvents()
 assert resalte() == de_fabrica and w.ui == visor.clean_ui({})
 assert visor.theme_color("grid") == visor.BASE_THEMES["dark"]["grid"]
-for pieza in (w.chk_images, w.chk_unassigned, w.b_edit, w.search_box, w.cat_tree,
-              w.note_panel, w.lbl_progress):
+for pieza in (w.b_edit, w.search_box, w.cat_tree, w.note_panel, w.lbl_progress):
     assert pieza.isVisible(), pieza
+for pieza in (w.chk_images, w.chk_unassigned):     # en el desplegable Filters
+    assert not pieza.isHidden(), pieza
 w._settings.chk_left.setChecked(False)
 assert not w.side_left.abierto
 w._settings.chk_left.setChecked(True)

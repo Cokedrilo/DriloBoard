@@ -134,8 +134,11 @@ assert p.b_play.iconSize().width() == base and p.video_row.styleSheet() == "", \
     "al 100 % queda como estaba antes"
 assert espera(lambda: p.b_play.height() < alto_120), "los botones encogen sin reiniciar"
 alto_100 = p.b_play.height()
+# Windows sin pantalla (la maquina de GitHub) no tiene ninguna letra: QFontInfo
+# da -1 y familia vacia, asi que alli no hay tamanos de letra que comparar
+hay_letras = p._font_base > 0
 # al 100 % no lleva hoja: la letra de siempre, la que sirve de base al 120 %
-assert p.lbl_time.fontInfo().pixelSize() == p._font_base < letra_120, \
+assert not hay_letras or p.lbl_time.fontInfo().pixelSize() == p._font_base < letra_120, \
     (p.lbl_time.fontInfo().pixelSize(), p._font_base, letra_120)
 assert p.sld_vol.width() < ancho_vol, (p.sld_vol.width(), ancho_vol)
 w.set_player_size(2.0)
@@ -143,13 +146,14 @@ app.processEvents()
 assert p.b_play.iconSize().width() == base * 2 and guardado()["player_buttons"] == 2.0
 assert espera(lambda: p.b_play.height() >= alto_100 + base - 2), (p.b_play.height(), alto_100)
 
-# esperando: la hoja de la barra puede tardar un ciclo en llegar a cada rotulo
-assert espera(lambda: letra(p.lbl_time) > letra_120), \
-    ("los rotulos crecen con los botones", al_120, como_va(p.lbl_time))
-assert espera(lambda: letra(p.lbl_key) == letra(p.lbl_time)), \
-    ("tambien los que van en negrita", como_va(p.lbl_key), como_va(p.lbl_time))
-assert espera(lambda: letra(p.b_annotate) == letra(p.lbl_time)), \
-    (como_va(p.b_annotate), como_va(p.lbl_time))
+if hay_letras:
+    # esperando: la hoja de la barra puede tardar un ciclo en llegar a cada rotulo
+    assert espera(lambda: letra(p.lbl_time) > letra_120), \
+        ("los rotulos crecen con los botones", al_120, como_va(p.lbl_time))
+    assert espera(lambda: letra(p.lbl_key) == letra(p.lbl_time)), \
+        ("tambien los que van en negrita", como_va(p.lbl_key), como_va(p.lbl_time))
+    assert espera(lambda: letra(p.b_annotate) == letra(p.lbl_time)), \
+        (como_va(p.b_annotate), como_va(p.lbl_time))
 assert s.cmb_player.currentData() == 2.0, "Settings sigue lo que hay"
 for _b, n, op in p._onion_ui:
     assert n.height() == 48 and n.width() == 148 and op.width() == 184, (n.size(), op.size())

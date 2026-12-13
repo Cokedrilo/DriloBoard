@@ -132,12 +132,24 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
   seleccionado se ven todas las carpetas.
 - *Include subfolders*: cada carpeta principal (en negrita) pasa a ser un
   desplegable con las subcarpetas dentro, a cualquier profundidad. Se abren
-  solas al marcar la casilla. El número de la principal es el total contando
-  lo que hay dentro; el de cada subcarpeta, lo suyo.
-  - Solo salen las subcarpetas que tienen imágenes; las ocultas se ignoran.
+  solas al marcar la casilla y se recuerda cuáles dejas desplegadas. El número de
+  la principal es el total contando lo que hay dentro; el de cada subcarpeta, lo
+  suyo.
+  - Solo salen las subcarpetas que tienen archivos; las ocultas y los archivos
+    ocultos (`.*`, `._*` de macOS) se ignoran.
   - Al elegir una carpeta entran también sus subcarpetas. Elige una
     subcarpeta para ver únicamente ese tema.
   - *Remove* solo funciona sobre las carpetas principales.
+- **Carpetas virtuales y colores**: clic derecho en el panel ▸ *New virtual
+  folder…* (o *New virtual folder inside…*) crea carpetas solo dentro de
+  DriloBoard para agrupar carpetas reales (por curso, asignatura o convocatoria)
+  sin tocar el disco. Arrastra carpetas dentro o fuera (o usa *Move to virtual
+  folder*); borrar una carpeta virtual mantiene intactas las carpetas reales de
+  dentro. Clic derecho ▸ *Folder colour* tiñe cualquier carpeta real o virtual.
+- **Reubicar una carpeta movida**: si una carpeta cambió de sitio o de nombre en
+  el disco (aparece *not found*), clic derecho ▸ *Relocate folder…* la reapunta
+  junto con todas sus notas, comentarios, categorías, ediciones, anotaciones y
+  rúbricas de un golpe.
 - Las filas alternan de color para seguir bien una lista larga.
 - Debajo de la lista, un contador dice cuánto llevas corregido de las carpetas
   seleccionadas (de todas si no hay ninguna): archivos con nota sobre el total,
@@ -149,8 +161,8 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
   quieras), *A → Z* o *Z → A*. Arrastrar con un orden alfabético puesto vuelve
   solo a *Manual*. Las subcarpetas no se arrastran — su orden lo pone el
   disco — pero siguen el sentido elegido.
-- El orden de esta columna manda en el de las miniaturas cuando tienes varias
-  carpetas seleccionadas.
+- El orden de esta columna manda en el de las miniaturas por defecto cuando
+  tienes varias carpetas seleccionadas.
 
 **Columna central — Miniaturas y vista previa**
 - El deslizador *Size* va de 64 a 420 px. Las miniaturas crecen o menguan un
@@ -163,9 +175,22 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
   Al lado se dice cuántos archivos hay vacíos o quitados y si hay una búsqueda.
 - **Filters**, en la esquina de arriba a la derecha de las miniaturas, es un
   desplegable con las demás casillas: filtros (*Uncategorised only*, *Show
-  removed*), vista (*Preview below*, *Names*, *Grades*, *Blind*) y *Autoplay* y
-  *Time*. Marcar una no lo cierra, y si algún filtro está quitando archivos el
-  botón lo dice, por ejemplo *Filters (1)*.
+  removed*, *Ungraded only*, *Graded only*, *Below 5*, *Edited only*, *With
+  comments* y *Clear filters* para apagar todos de golpe), vista (*Preview
+  below*, *Names*, *Grades*, *Blind*) y *Autoplay* y *Time*. Marcar una no lo
+  cierra, y si algún filtro está quitando archivos el botón lo dice, por ejemplo
+  *Filters (1)*.
+- **Ordenar la rejilla**: junto a la barra de miniaturas puedes cambiar el orden
+  entre *Folder & name* (por defecto), *Grade (high → low)*, *Grade (low →
+  high)*, *Modified (newest)*, *File type* y *Random (shuffle)*. En orden
+  aleatorio el botón *Shuffle* baraja de nuevo y el orden se mantiene estable
+  mientras corriges (útil junto a *Blind* para evitar sesgos alfabéticos).
+- **Previsualización al pasar el ratón (vídeos y GIF)**: pasa el cursor en
+  horizontal sobre la miniatura de un vídeo o un GIF animado para recorrerlo
+  directamente en la rejilla (una línea roja vertical sigue el puntero y abajo a
+  la izquierda sale el tiempo o el fotograma); si dejas el ratón quieto un
+  instante, se reproduce solo en silencio. Al salir vuelve a su miniatura normal
+  y libera el archivo.
 - *Preview below* (o la tecla `V`) parte la columna en dos: las
   miniaturas arriba y la imagen seleccionada, grande, debajo. La divisoria se
   arrastra para dar más sitio a una u otra, y se recuerda al cerrar.
@@ -189,8 +214,12 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
     grande.
 - **Comparar dos imágenes**: elige una miniatura y pulsa *Mark A* (o la
   tecla `A`); elige otra y pulsa *Mark B* (tecla `B`). Al marcar la segunda
-  la comparación arranca sola: se superponen y aparece un deslizador de
-  **opacidad**: a 0 % ves solo A, a 100 % solo B, y en medio la mezcla.
+  la comparación arranca sola, con tres modos elegibles (en la vista previa y en
+  el visor grande):
+  - **Overlay**: se superponen con el deslizador de **opacidad** (a 0 % ves solo
+    A, a 100 % solo B, y en medio la mezcla).
+  - **Side by side**: una al lado de la otra con zoom y encuadre sincronizados.
+  - **Split wipe**: cortinilla divisoria vertical controlable con el deslizador.
   - Las marcadas llevan una insignia **A** azul o **B** naranja en la
     esquina, así que siempre sabes cuáles son aunque estén lejos en la
     rejilla o en carpetas distintas.
@@ -201,10 +230,10 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
     quieras. *Clear the A/B marks* está en el clic derecho.
   - Atajo: si no hay marcas puestas y tienes exactamente dos seleccionadas,
     *Compare A/B* usa esas dos.
-  - *Swap* cambia cuál va encima. *Exit compare* vuelve a la imagen suelta.
+  - *Swap* cambia cuál va encima o a la izquierda. *Exit compare* vuelve a la imagen suelta.
   - Si son de distinto tamaño, B se encaja dentro de A centrada y sin
     deformarse.
-  - *Open large* se lleva la pareja y la opacidad tal cual.
+  - *Open large* se lleva la pareja, el modo de comparación y la opacidad tal cual.
 
   ![Comparando dos láminas con el deslizador de opacidad](docs/compare.png)
 
@@ -215,10 +244,11 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
   marca sola como corregida: a esos archivos aún les puede faltar la nota.
 - **Sonidos** (casilla *Sounds*): al marcarla entran en la rejilla los mp3, wav,
   m4a, flac, ogg, aiff… con una nota musical y su duración. La barra de debajo de
-  la vista previa y del visor grande reproduce y pausa (`Espacio`), mueve por el
-  sonido, lo repite (`L`, apagado de entrada), lo silencia y regula el volumen;
-  con **Autoplay** suena en cuanto lo pinchas. Se califican, comentan, clasifican
-  y se exportan tal cual; no se editan ni se comparan.
+  la vista previa y del visor grande muestra la **forma de onda (waveform)** del
+  audio, reproduce y pausa (`Espacio`), mueve por el sonido, lo repite (`L`,
+  apagado de entrada), lo silencia y regula el volumen; con **Autoplay** suena
+  en cuanto lo pinchas. Se califican, comentan, clasifican y se exportan tal
+  cual; no se editan ni se comparan.
 - **Vídeos** (casilla *Videos*, **apagada por defecto**): al marcarla se buscan
   también mp4, mov, webm, mkv, avi… y entran en la rejilla con un distintivo
   ▶ y su duración. La casilla se recuerda al cerrar.
@@ -235,15 +265,16 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
     punto.
   - Un vídeo **grabado con el móvil en vertical** se ve de pie y a todo el
     alto de la vista, también mientras arrastras la barra de tiempo.
-  - **La barra de tiempo es una regla de fotogramas.** Al **arrastrar** por
-    ella el vídeo te sigue fotograma a fotograma: siempre cae en un fotograma
-    entero y, al soltar, te quedas en pausa en él (si estaba reproduciendo,
-    sigue desde ahí). Con `Mayús` el arrastre es **fino**: un fotograma cada
-    pocos píxeles, dure lo que dure el vídeo; y la **rueda** sobre la barra
-    avanza o retrocede de uno en uno. A los pocos segundos de abrir un vídeo
-    sus fotogramas están en memoria (la **línea verde** bajo la barra enseña
-    hasta dónde): desde ese momento arrastrar y pasar fotogramas es
-    inmediato, hacia delante y hacia atrás.
+  - **La barra de tiempo es una regla de fotogramas** (y dibuja detrás la **forma
+    de onda** si el vídeo tiene audio). Al **arrastrar** por ella el vídeo te
+    sigue fotograma a fotograma: siempre cae en un fotograma entero y, al
+    soltar, te quedas en pausa en él (si estaba reproduciendo, sigue desde ahí).
+    Con `Mayús` el arrastre es **fino**: un fotograma cada pocos píxeles, dure
+    lo que dure el vídeo; y la **rueda** sobre la barra avanza o retrocede de
+    uno en uno. A los pocos segundos de abrir un vídeo sus fotogramas están en
+    memoria (la **línea verde** bajo la barra enseña hasta dónde, compartida
+    entre la vista previa y el visor grande): desde ese momento arrastrar y
+    pasar fotogramas es inmediato, hacia delante y hacia atrás.
   - **Velocidad**: el botón junto al tiempo (1×) reproduce a 0,25×, 0,5×,
     1,5× o 2×; `J` y `K` la bajan y la suben.
   - **Papel cebolla (onion skin)**, con `S` o el botón de los tres círculos:
@@ -268,12 +299,25 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
     vídeo vuelva al principio.
   - **Anotar, como en SyncSketch**: el botón **Annotate**, junto al volumen,
     abre la barra de anotar. Pausa en un fotograma, dibuja encima (lápiz,
-    línea recta —con `Mayús`, en pasos de 45°—, flecha, rectángulo, elipse,
-    texto; cinco colores y grosores) y escribe un
-    comentario. **Smooth** estabiliza el lápiz: con 0 sigue a la mano tal
-    cual; al subirlo, la línea va detrás del puntero como tirada por un hilo
-    y un pulso tembloroso sale limpio. Si hay sitio, herramientas y
-    comentario van en una sola fila, para que el vídeo se quede con el alto.
+    **puntero láser**, **arc tracker**, **motion path**, línea recta —con
+    `Mayús`, en pasos de 45°—, flecha, rectángulo, elipse, texto; cinco colores
+    y grosores) y escribe un comentario.
+    - **Laser pointer**: trazos brillantes temporales que se desvanecen solos a
+      los 2 segundos (no se guardan), pensados para señalar explicando en clase.
+    - **Arc tracker**: pincha un punto en cada fotograma para trazar los arcos
+      de movimiento y comprobar el espaciado (`Mayús`+clic empieza un arco nuevo
+      y clic derecho borra el último punto).
+    - **Motion path (curva Bézier)**: coloca puntos y pulsa `Intro` para crear
+      una curva Bézier con tiradores (`Alt`+arrastrar rompe una tangente),
+      subdivisiones de **Steps** (espaciado/timing), una figura seguidora
+      animada (círculo, cubo o triángulo) y **`% Ease in` / `Ease out` en el
+      fotograma seleccionado**: muévete por la barra de tiempo o haz clic
+      directamente sobre cualquier marca de espaciado de la curva para elegir
+      ese fotograma y regular su desaceleración al entrar o salir.
+    - **Smooth** estabiliza el lápiz: con 0 sigue a la mano tal
+      cual; al subirlo, la línea va detrás del puntero como tirada por un hilo
+      y un pulso tembloroso sale limpio. Si hay sitio, herramientas y
+      comentario van en una sola fila, para que el vídeo se quede con el alto.
   - **Aguantar una anotación (Hold)**: la barra *Hold* dice cuánto se queda
     en pantalla el dibujo y el comentario de un fotograma: solo ese fotograma
     (1), un número de fotogramas o, con el botón de la flecha de al lado,
@@ -294,7 +338,9 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
     `Ctrl+Z`. Por MCP: `delete_video_annotations`.
   - **Exportar el vídeo con las anotaciones**: el botón **Video** de la
     barra de anotar escribe una copia en MP4 con tus dibujos y comentarios
-    encima, cada uno mientras aguanta, y con su sonido. El archivo original
+    encima, cada uno mientras aguanta, y con su sonido. Puedes elegir entre tres
+    perfiles de calidad/tamaño: *High* (resolución original), *Compact* (hasta
+    1080p) y *Light* (hasta 720p, archivo más ligero). El archivo original
     no se toca nunca. La marca de tiempo queda delante del comentario:
     `[0:03.3 · frame 50] Revisa el arco`. Un globito rosa en la barra de tiempo
     señala cada fotograma comentado y los botones ◀ ▶ saltan de uno a otro;
@@ -357,10 +403,12 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
 **Columna derecha — Buscador y categorías**
 
 Arriba hay un **buscador de archivos** (`Ctrl+F` lo enfoca): escribe parte del nombre
-del archivo o de su carpeta (el alumno) y la rejilla muestra solo lo que coincide.
-Varias palabras valen en cualquier orden, sin mayúsculas ni acentos. La casilla
-*In all the folders* busca en todas las carpetas añadidas; sin marcar, solo filtra
-lo que ya ves. `Intro` salta al primer resultado. En modo ciego se apaga.
+del archivo, de su carpeta (el alumno) o de un comentario escrito y la rejilla muestra
+solo lo que coincide. Varias palabras valen en cualquier orden, sin mayúsculas ni
+acentos. También admite filtros directos de evaluación como `<5`, `<=5`, `>7`, `>=8`,
+`=10`, `ungraded`, `graded` y `edited`. La casilla *In all the folders* busca en todas
+las carpetas añadidas; sin marcar, solo filtra lo que ya ves. `Intro` salta al primer
+resultado. En modo ciego se apaga.
 
 - *New* crea al primer nivel; *Subcategory* crea dentro de la que tengas
   seleccionada. *Rename* / *Delete* (borrar no toca ninguna imagen del
@@ -435,16 +483,20 @@ lo que ya ves. `Intro` salta al primer resultado. En modo ciego se apaga.
     la ventana grande sale a la derecha de la imagen. Escribe en el comentario
     que tocaste el último. Las frases se guardan en `frases.json`, junto a
     `biblioteca.json`.
-- **Traducir al inglés** (opcional): botón *Translate to EN* bajo el comentario.
+- **Traducir con DeepL** (opcional): botón *Translate* bajo el comentario.
   Envía el comentario (o solo el texto seleccionado) a
-  [DeepL](https://www.deepl.com/pro-api) y lo sustituye por la versión en
-  inglés; `Ctrl+Z` devuelve el español. La primera vez pide tu clave de
-  **DeepL API Free** (gratis, 500.000 caracteres al mes; las claves Free acaban
-  en `:fx`) y avisa de que el texto sale de tu ordenador: el plan Free no
-  promete que DeepL no lo conserve. Es, junto con *Redactar* y con importar una rúbrica (abajo), lo único de DriloBoard
-  que usa internet, y solo al pulsar el botón. La clave se guarda en `traduccion.json`, junto a
-  `biblioteca.json`, nunca dentro de la biblioteca ni en git. Con clic derecho en el botón puedes cambiar u olvidar la clave. Si cambias de
-  archivo o editas mientras espera, la traducción se descarta para no pisarte.
+  [DeepL](https://www.deepl.com/pro-api) y lo sustituye por la traducción;
+  `Ctrl+Z` devuelve el texto original. Admite tanto **DeepL API Free** (gratis,
+  500.000 caracteres al mes; claves acabadas en `:fx`) como **DeepL API Pro**
+  (se detecta automáticamente según la clave). Al configurar una clave Free avisa
+  de que el plan Free no promete que DeepL no conserve el texto. Con clic derecho
+  en el botón puedes elegir el **idioma destino** (*Target language*) y el
+  **idioma origen** (*Source language*), además de cambiar u olvidar la clave.
+  Es, junto con *Redactar* y con importar una rúbrica (abajo), lo único de DriloBoard
+  que usa internet, y solo al pulsar el botón. La clave y los idiomas se guardan en
+  `traduccion.json`, junto a `biblioteca.json`, nunca dentro de la biblioteca ni en
+  git. Si cambias de archivo o editas mientras espera, la traducción se descarta
+  para no pisarte.
 - **Redactar en formal con Claude** (opcional): dicta el comentario tal como lo
   dirías (con el dictado de macOS, por ejemplo) y pulsa *Rewrite formally* bajo el
   comentario. Claude lo convierte en un comentario limpio para el alumno, escrito
@@ -459,14 +511,21 @@ lo que ya ves. `Intro` salta al primer resultado. En modo ciego se apaga.
     el resto lo escribe con el mismo estilo.
   - Clic derecho en el botón → *Instructions, style example and model…*: pega un
     comentario que hayas redactado tú en formal (el del primer alumno, por
-    ejemplo) y Claude copia su tono y su extensión, nunca su contenido. Ahí
-    cambias también las instrucciones (por defecto: conservar exactamente el
-    contenido, sin añadir, suavizar ni quitar nada) y el modelo (Sonnet).
+    ejemplo) y Claude copia su tono y su extensión, nunca su contenido. Marca la
+    casilla de perfil por banco para guardar instrucciones y ejemplo de estilo
+    propios para cada banco de frases (por asignatura o idioma). Ahí cambias
+    también las instrucciones (por defecto: conservar exactamente el contenido,
+    sin añadir, suavizar ni quitar nada) y el modelo (Sonnet).
   - Solo sale texto (el comentario, tus instrucciones, el ejemplo y las frases),
     a Anthropic, y solo al pulsar el botón; las imágenes, dibujos y notas nunca.
-    Tarda unos segundos; si editas el comentario o cambias de archivo mientras
-    tanto, la respuesta se descarta. Revisa cada resultado antes de exportar: una
-    frase dictada puede ser ambigua.
+    Corre en segundo plano sin congelar la ventana; si editas el comentario o
+    cambias de archivo mientras tanto, la respuesta se descarta. Revisa cada
+    resultado antes de exportar: una frase dictada puede ser ambigua.
+  - **En lote para varios archivos o una carpeta**: clic derecho sobre varios
+    archivos o sobre una carpeta ▸ *Rewrite comments with Claude…* o *Translate
+    comments…* procesa todos los comentarios escritos en una ventana con vista
+    **antes / después**, te deja marcar cuáles aplicar y mete todos los cambios
+    en un solo paso de `Ctrl+Z`.
   - Las preferencias van en `redaccion.json`, junto a `biblioteca.json`. En
     Windows funciona igual si Claude Code está instalado y con la sesión iniciada.
   - Flujo típico: corriges el primer alumno y redactas tú su comentario en
@@ -556,10 +615,20 @@ lo que ya ves. `Intro` salta al primer resultado. En modo ciego se apaga.
   barra de nota y comentario, que sigue al archivo que ves (también al pasar con
   `←` `→`). Su botón *Grade* la muestra u oculta, y se recuerda; `N` la abre y
   te lleva a la nota. Escribir en ella no pasa de imagen ni reproduce.
+- **Estadísticas de clase**: *Library ▸ Class statistics…* muestra el resumen de
+  las carpetas en vista: alumnos y archivos corregidos, media, mediana, mínima,
+  máxima, aprobados y suspensos, un histograma visual de notas, el desglose por
+  criterios de rúbrica y un botón para exportar un **CSV para campus virtual
+  (LMS)** con una fila por alumno.
+- **Detectar duplicados o imágenes parecidas**: *Library ▸ Find duplicate /
+  similar files…* compara las imágenes de la vista actual por huella perceptual
+  (`dHash`) con umbral ajustable, agrupa las copias idénticas o casi iguales y
+  permite seleccionarlas o quitarlas de DriloBoard.
 - **Exportar a un documento**: *Library* ▸ *Export grades and comments…* (o
   *Export to a document…* debajo del panel). Entran los archivos **que ves en la
-  rejilla** y que tienen nota o comentario, en el mismo orden; elige el formato
-  al guardar:
+  rejilla** y que tienen nota o comentario, en el mismo orden, además del
+  comentario general del alumno, su nota de entrega entera y el desglose de
+  rúbrica; elige el formato al guardar:
   - **PDF con miniaturas**: para leer o imprimir, con la media arriba.
   - **Hoja de cálculo (CSV)**: carpeta, archivo, nota, comentario y ruta, una
     fila por archivo. Con el sistema en español usa `;` y coma decimal, que es
@@ -586,11 +655,12 @@ lo que ya ves. `Intro` salta al primer resultado. En modo ciego se apaga.
 ## Importar y exportar la biblioteca
 
 Menú **Library** ▸ *Export library…* guarda en un archivo `.driloboard` **toda
-la información que has ido creando**: carpetas, categorías con su anidamiento,
-qué imagen está en cada una, las ediciones con sus dibujos, las notas y los
-comentarios (también el comentario general de cada alumno), los archivos *Not
-submitted*, los quitados, las carpetas marcadas como corregidas y el tiempo de
-corrección. Las imágenes no van dentro — solo la clasificación.
+la información que has ido creando**: carpetas, carpetas virtuales y colores de
+carpeta, categorías con su anidamiento, qué imagen está en cada una, las
+ediciones con sus dibujos, las notas y los comentarios (también el comentario
+general de cada alumno), los archivos *Not submitted*, los quitados, las
+carpetas marcadas como corregidas, los arcos y trayectorias de vídeo y el tiempo
+de corrección. Las imágenes no van dentro — solo la clasificación.
 
 **Las rutas se guardan relativas a una carpeta raíz común**, así que el archivo
 sirve en otro ordenador o después de mover las imágenes de sitio. Al importar,
@@ -738,7 +808,9 @@ después.
     un solo paso, no como cien.
 - **Ediciones rápidas sin abrir el editor**: clic derecho ▸ *Edit* ▸ rotar o
   voltear. Se aplican a **todas las imágenes seleccionadas** de golpe, útil
-  para enderezar una tanda de fotos.
+  para enderezar una tanda de fotos. En el mismo menú, **Copy edit** copia la
+  receta de una imagen y **Paste edit** o **Paste adjustments only** la pega
+  sobre una o varias imágenes seleccionadas en un solo paso de `Ctrl+Z`.
 - Las imágenes editadas llevan un **marco verde** en la rejilla, para que
   sepas que lo que ves no es lo que hay en el archivo.
 - **Exportar** (botón *Export…*): eliges una carpeta y se escriben ahí las
@@ -749,7 +821,10 @@ después.
   arriba) o *PDF, one image per page*, que también está en el menú del botón
   derecho. El PDF lleva las imágenes seleccionadas con la edición aplicada,
   una por página, y marcas para añadir debajo el **nombre**, la **nota** y los
-  **comentarios**. Con **The original next to the edited one**, cada archivo
+  **comentarios** (los comentarios largos continúan automáticamente en páginas
+  adicionales sin cortarse). Con **Smaller file size (compressed images for
+  LMS)** se reduce la resolución y compresión JPEG para subir fácilmente al
+  campus virtual; se recuerda. Con **The original next to the edited one**, cada archivo
   editado sale con la original al lado (o encima, si son apaisadas), cada una
   con su rótulo: *Original* / *Edited* (puedes cambiarlos): así
   el alumno ve el cambio. Vale también para el PDF por alumno y se recuerda.
@@ -759,9 +834,12 @@ después.
 - **Un PDF por alumno**: *Export…* ▸ *One PDF per folder (per student)*
   (también en el botón derecho y en *Library*). Elige la carpeta de la clase,
   con una subcarpeta por alumno: cada subcarpeta sale como
-  `Nombre de la carpeta.pdf`. En el diálogo puedes poner un **prefijo** y un
+  `Nombre de la carpeta.pdf`. Si el alumno tiene nota de entrega entera,
+  comentario general o desglose de rúbrica, se añaden en una **portada** al
+  principio de su PDF. En el diálogo puedes poner un **prefijo** y un
   **sufijo** al nombre del alumno, con vista previa (por ejemplo
-  `Composición - Ana Pérez - Ej 1.pdf`); se recuerdan. Lleva todo lo que tenga dentro (también lo que esté
+  `Composición - Ana Pérez - Ej 1.pdf`); se recuerdan. Una barra de progreso
+  muestra el avance y permite cancelar a mitad. Lleva todo lo que tenga dentro (también lo que esté
   en carpetas más hondas, como `intento_1`). Si hay varias imágenes
   seleccionadas, solo van esas. Si ya existe alguno, pregunta antes de
   sustituirlo.
@@ -894,19 +972,23 @@ claude mcp add driloboard -- /ruta/a/DriloBoard.app/Contents/MacOS/DriloBoard --
 - **Trabaja sobre la ventana abierta**: ves las carpetas que elige, las notas
   que pone y lo que dibuja. Si DriloBoard estaba cerrada, se abre sola a la
   primera orden.
-- **Qué puede hacer** (37 herramientas): ver el estado y lo que hay en
-  pantalla; listar carpetas, archivos y categorías; **mirar** una imagen con
+- **Qué puede hacer** (47 herramientas, con arranque instantáneo del puente
+  `--mcp` sin cargar Qt ni NumPy): ver el estado y lo que hay en
+  pantalla; listar carpetas, carpetas virtuales, archivos (con filtros por rango
+  de nota, comentarios y estado de edición) y categorías; **mirar** una imagen con
   sus ediciones o los fotogramas de un vídeo (y una captura de la ventana);
   poner notas y comentarios a muchos archivos de una vez; el comentario
-  general de un alumno; listar las rúbricas, asignarlas a una carpeta y
-  puntuar con ellas un archivo o la entrega de un alumno; marcar carpetas
-  como corregidas; crear, renombrar,
-  borrar y asignar categorías; quitar y recuperar archivos; girar, recortar y
-  ajustar imágenes; dibujar flechas, cajas, elipses, trazos y texto sobre una
-  imagen o sobre un fotograma de un vídeo, con su comentario; fotogramas
-  clave; comparar A/B; exportar las notas (PDF, CSV, Word), un PDF de una
-  selección, un PDF por alumno, la imagen editada y la revisión de un vídeo
-  (PDF o MP4); deshacer y rehacer.
+  general de un alumno; añadir archivos *Not submitted*; listar, crear, asignar
+  y puntuar rúbricas; leer y añadir frases del banco; gestionar carpetas virtuales;
+  marcar carpetas como corregidas; crear, renombrar,
+  borrar y asignar categorías; quitar y recuperar archivos; girar, recortar,
+  ajustar y copiar ediciones de imágenes; dibujar flechas, cajas, elipses, trazos
+  y texto sobre una imagen o sobre un fotograma de un vídeo, con su comentario (y
+  borrar fotogramas dibujados); fotogramas clave; comparar A/B en modo *Overlay*,
+  *Side by side* o *Split wipe*; consultar las estadísticas de clase; exportar las
+  notas (PDF, CSV, Word), un PDF de una selección o un PDF por alumno (también en
+  modo compacto), la imagen editada, la revisión de un vídeo (PDF o MP4), el
+  tiempo de corrección y la biblioteca `.driloboard`; deshacer y rehacer.
 - **Todo se deshace**: cada cosa que hace es un paso de `Ctrl+Z`, como si la
   hubieras hecho tú. Tus archivos no se tocan, y al exportar nunca pisa un
   archivo que ya existe salvo que se lo digas; y el trabajo de un alumno, ni
@@ -935,13 +1017,15 @@ claude mcp add driloboard -- /ruta/a/DriloBoard.app/Contents/MacOS/DriloBoard --
   miniatura, tema y posición de la ventana. En `biblioteca.json`, junto al programa — cópialo y llevas contigo
   toda la clasificación.
 - **Nada se pierde sin avisar.** Al primer guardado de cada sesión queda
-  `biblioteca.json.bak`, la biblioteca tal como estaba al abrir. Si
-  `biblioteca.json` estuviera dañado, se aparta como
-  `biblioteca.json.damaged-<fecha>` en vez de sobrescribirlo. Una carpeta que
-  no está (el USB sin enchufar, OneDrive sin sincronizar) sale en gris como
-  *not found* y conserva todo: al conectarla, *Refresh*. En el editor, `Esc`,
+  `biblioteca.json.bak`, la biblioteca tal como estaba al abrir, además de hasta
+  5 copias históricas rotativas en `backups/`. Si `biblioteca.json` estuviera
+  dañado, se aparta como `biblioteca.json.damaged-<fecha>` en vez de
+  sobrescribirlo. Una carpeta que no está (el USB sin enchufar, OneDrive sin
+  sincronizar) sale en gris como *not found* y conserva todo: al conectarla,
+  *Refresh* (o *Relocate folder…* si cambió de ruta). En el editor, `Esc`,
   la X o *Cancel* preguntan antes de tirar lo dibujado.
-- Las miniaturas se cachean en la carpeta `cache\` del programa. Se puede
+- Las miniaturas se cachean en la carpeta `cache\` del programa (en JPEG para
+  fotos opacas y PNG cuando hay transparencia, vídeo o sonido). Se puede
   borrar sin miedo: se regenera sola.
 - **Límites pensados para bibliotecas grandes** (constantes al principio de
   `driloboard.py`, por si quieres tocarlos):

@@ -54,8 +54,12 @@ When you want real edited files, **Export ▸ Images with the edits applied**
 writes copies at full resolution into a folder you choose, and leaves the
 originals alone. **Export ▸ PDF** puts the selected images in a PDF, one per
 page, with the edits applied and, if you tick them, the file name, the grade
-and the comments underneath. **Export ▸ One PDF per folder** makes a PDF for
-each student folder in view, named after the folder. Both can put **the original
+and the comments underneath (long comments continue automatically onto extra
+pages instead of being clipped, and *Smaller file size* compresses images for
+LMS uploads). **Export ▸ One PDF per folder** makes a PDF for
+each student folder in view, named after the folder, with a cover summary for
+the whole-submission grade, general comment and rubric breakdown, and a
+cancellable progress bar. Both can put **the original
 next to the edited image**, so the student sees the change. Videos go in too: one
 page per frame you drew on or commented, with the drawing on top and the comment
 below, or the **first and last frame** if the video has no annotations.
@@ -65,13 +69,14 @@ click one and it goes into the comment, followed by a line break so the next one
 starts below; a `{}` asks you for a piece of data.
 Several banks, import / export as .json (the files of Feedback 3000 open as they are).
 
-**Translate to English** (optional): the *Translate to EN* button under a comment sends it
+**Translate with DeepL** (optional): the *Translate* button under a comment sends it
 (or just the selected text) to [DeepL](https://www.deepl.com/pro-api) and replaces it with
-the English version; `Ctrl+Z` brings the Spanish back. The first time it asks for your
-**DeepL API Free** key (free, 500,000 characters a month; Free keys end in `:fx`) and warns
-you that the text leaves your computer — the Free plan does not promise DeepL won't keep it.
+the translated version; `Ctrl+Z` brings the original back. It supports both
+**DeepL API Free** (free, 500,000 characters a month; Free keys end in `:fx`) and
+**DeepL API Pro** (detected automatically from the key), and warns on Free keys
+that DeepL does not promise not to keep the text.
 Together with *Rewrite formally* and importing a rubric (below), this is the only thing in DriloBoard that goes online, and only when you press the button.
-The key lives in `traduccion.json` next to the program, never in `biblioteca.json`. Right-click the button to change or forget the key.
+The key and language settings live in `traduccion.json` next to the program, never in `biblioteca.json`. Right-click the button to choose the **Target language** and **Source language**, or to change or forget the key.
 
 **Rewrite formally with Claude** (optional): dictate the comment as you would say it (macOS
 dictation, for instance) and press *Rewrite formally* under the comment. Claude turns it into
@@ -85,12 +90,17 @@ dictated. Select part of the text first to rewrite only that part.
   where a point matches a phrase, Claude uses it almost word for word, and writes the rest in the same style.
 - Right-click the button → *Instructions, style example and model…*: paste a comment you wrote
   formally yourself (the first student's, say) and Claude copies its tone and length, never its
-  content. You can also change the instructions (by default: keep exactly the content, add,
-  soften or remove nothing) and the model (Sonnet by default).
+  content. Tick the per-bank profile checkbox to save separate instructions and style examples
+  for each phrase bank (per subject or language). You can also change the instructions (by
+  default: keep exactly the content, add, soften or remove nothing) and the model (Sonnet by default).
 - Only text leaves the computer (the comment, your instructions, the example and the phrases),
   to Anthropic, and only when you press the button; images, drawings and grades never do. It
-  takes a few seconds; if you edit the comment or change file meanwhile, the answer is
-  discarded. Read each result before exporting: a dictated sentence can be ambiguous.
+  runs asynchronously in the background without freezing the window; if you edit the comment or
+  change file meanwhile, the answer is discarded. Read each result before exporting: a dictated
+  sentence can be ambiguous.
+- **Batch rewrite and translate**: right-click several files or a folder ▸ *Rewrite comments
+  with Claude…* or *Translate comments…* to process every written comment in one before/after
+  review dialog, pick which ones to apply, and commit them in one `Ctrl+Z` step.
 - The settings live in `redaccion.json` next to the program. Works the same on Windows if
   Claude Code is installed and signed in there.
 
@@ -142,7 +152,13 @@ average grade.
 
 **Folders (left column)**
 Drag folders in from the file manager. Tick *Include subfolders* and each one
-becomes a tree at any depth; empty and hidden subfolders are left out. After
+becomes a tree at any depth; empty and hidden subfolders (and hidden files such
+as `.*` / macOS `._*`) are left out, and expanded branches are remembered.
+Create **virtual folders** (right-click ▸ *New virtual folder…*) to group real
+folders inside DriloBoard without touching the disk, drag folders in or out, and
+tint real or virtual folders with *Folder colour*. If a folder was moved or
+renamed on disk (*not found*), right-click ▸ *Relocate folder…* repoints it
+together with all of its grades, comments, categories, edits and rubrics. After
 each folder's name, a small icon and a number say how many images, videos,
 sounds and files not submitted it holds — dimmed for a kind that is not being
 listed, so you can tell a folder has videos before ticking *Videos*. Order them by hand or A→Z / Z→A. Files are sorted
@@ -155,16 +171,24 @@ has a grade (a class folder's subfolders count as its students).
 **Thumbnails and preview (centre)**
 Adjustable size (64–420 px) that fits the width: the thumbnails grow or shrink a
 little so the columns fill the window, also when you resize it. Generated in
-background threads with an on-disk cache. *Preview below* splits the column and shows the selected image large
+background threads with an on-disk cache (JPEG for opaque photos, PNG when alpha,
+video or audio is needed). **Hover over a video or animated GIF thumbnail** to
+scrub horizontally through it right in the grid (with a red vertical indicator
+and time/frame badge at the bottom left), or pause the pointer briefly for silent
+auto-play. *Preview below* splits the column and shows the selected image large
 underneath at full resolution — arrow through the thumbnails and the preview
 follows. Double-click opens a large window with zoom, pan and fullscreen.
 In the **top-left corner** of the thumbnails, three tick boxes choose what is
 listed — *Images*, *Videos* and *Sounds* — each with its icon and its count: the
-files in view when ticked, the ones the chosen folders hold when not. The other
-tick boxes of the grid (*Uncategorised only*, *Show removed*, *Preview below*,
-*Names*, *Grades*, *Blind*, *Autoplay*, *Time*) live in the **Filters** drop-down
-in the top-right corner; ticking one does not close it, and the button says how
-many filters are hiding files, as in *Filters (1)*.
+files in view when ticked, the ones the chosen folders hold when not. A **grid
+order** drop-down sorts by *Folder & name*, *Grade (high → low)*, *Grade (low →
+high)*, *Modified (newest)*, *File type* or *Random (shuffle)* (with a *Shuffle*
+button; stays stable while grading, ideal with *Blind* marking). The other
+tick boxes of the grid (*Uncategorised only*, *Show removed*, *Ungraded only*,
+*Graded only*, *Below 5*, *Edited only*, *With comments*, plus *Clear filters*,
+and *Preview below*, *Names*, *Grades*, *Blind*, *Autoplay*, *Time*) live in the
+**Filters** drop-down in the top-right corner; ticking one does not close it,
+and the button says how many filters are hiding files, as in *Filters (1)*.
 The **viewer header**, above the picture, has the zoom on its left — *Fit* (`0`),
 *100%*, **−** and **+**, with the percentage in between — and a **speech bubble**
 that shows or hides the comments and drawings on video frames in every viewer
@@ -194,9 +218,14 @@ what the box shows; a dot marks the tab that has something written. Click a fold
 without choosing a file and the General tab opens by itself; choose a file and it goes
 back to File, while a tab you click yourself stays as you move between files. The
 comment bank, ¶, *Translate*, *Rewrite* and *Clear* work on the tab you see (on
-General, *Clear* removes only the general comment). *Library ▸ Export grades and comments…*
-writes the files in view to a **PDF with thumbnails**, a **spreadsheet (CSV)**
-or a **Word document**.
+General, *Clear* removes only the general comment). *Library ▸ Class statistics…* summarises the folders in view with mean, median,
+min/max, pass/fail counts, a grade histogram, per-criterion rubric averages and
+one-row-per-student **LMS CSV export**. *Library ▸ Find duplicate / similar
+files…* detects duplicates or near-duplicates by perceptual hash (`dHash`) with
+an adjustable threshold. *Library ▸ Export grades and comments…* writes the
+files in view — together with each student's general comment, whole-submission
+grade and rubric breakdown — to a **PDF with thumbnails**, a **spreadsheet
+(CSV)** or a **Word document**.
 Untick *Grades* (or `Ctrl+G`) to hide them all — handy before projecting in
 class; nothing is deleted.
 
@@ -221,17 +250,21 @@ and it is remembered between sessions.
 
 **A/B comparison**
 Mark one image as **A** and another as **B** — the marks stay put while you
-browse other folders — and the two are overlaid with an **opacity slider** to
-cross-fade between them. For before/after restorations, two versions of a
-painting, or a sketch over the finished work. Differently sized images are
-fitted and centred, never stretched.
+browse other folders — and compare them in three modes (in both the preview and
+the large window): **Overlay** (cross-fade with an **opacity slider**), **Side by
+side** (synchronised zoom and pan) and **Split wipe** (a movable vertical
+curtain). For before/after restorations, two versions of a painting, or a sketch
+over the finished work. Differently sized images are fitted and centred, never
+stretched.
 
 ![Comparing two images with the opacity slider](docs/compare.png)
 
 **Categories (right column)**
-A **search box** at the top finds files by name (or by the name of their folder:
-the student): words in any order, no need for capitals or accents, in every folder
-you added or only in what you see. `Ctrl+F` focuses it. Create them, **nest them by dragging one onto another**, reorder them. A
+A **search box** at the top finds files by name, folder name (the student) or
+written comment, and also understands evaluation filters (`<5`, `<=5`, `>7`,
+`>=8`, `=10`, `ungraded`, `graded`, `edited`): words in any order, no need for
+capitals or accents, in every folder you added or only in what you see. `Ctrl+F`
+focuses it. Create them, **nest them by dragging one onto another**, reorder them. A
 parent's count includes its children without counting an image twice. Assign
 by dragging thumbnails onto a category or with `Ctrl+1` … `Ctrl+9`. *Show this
 category only* turns the centre into that category and everything below it,
@@ -268,8 +301,9 @@ out clean (0 follows your hand exactly).
 Your work is saved when you move to another file, as one undo
 step, and `Ctrl+Z` undoes in the editor while you work in it and in the library
 when you are in the thumbnails. Double-click (or `E`) still opens the editor in
-a window of its own. Right-click rotates or
-flips every selected image at once.
+a window of its own. Right-click rotates or flips every selected image at once; from the same *Edit*
+submenu, **Copy edit**, **Paste edit** and **Paste adjustments only** transfer
+an image's recipe to one or many files in one undo step.
 
 ![The editor, with a plate straightened by a few degrees and annotated](docs/editor.png)
 
@@ -282,10 +316,10 @@ for example) is not ticked as done on its own: those files may still need a grad
 **Sounds**
 Tick *Sounds* and mp3, wav, m4a, flac, ogg, aiff… files join the grid with a
 musical note and their duration. The bar under the preview and the large window
-plays and pauses (`Space`), moves through the sound, loops it (`L`, off by
-default), mutes and sets the volume; *Autoplay* starts a sound as soon as you
-click it. They take grades, comments and categories and export as they are; they
-cannot be edited or compared.
+draws an **audio waveform**, plays and pauses (`Space`), moves through the sound,
+loops it (`L`, off by default), mutes and sets the volume; *Autoplay* starts a
+sound as soon as you click it. They take grades, comments and categories and
+export as they are; they cannot be edited or compared.
 
 **Videos too, if you want them**
 Tick *Videos* in the top-left corner of the thumbnails (off by default) and video files — mp4, mov,
@@ -298,13 +332,15 @@ and fills the height of the view, also while you drag the time bar.
 **Click the video** to play or pause it; in the large window that also makes it the
 active window, so `Space` works right after the click. Click **anywhere on the time bar** (not
 only on its handle) to play from that point.
-The time bar is a **frame ruler**: drag along it and the video follows frame by
+The time bar is a **frame ruler** (with an **audio waveform** behind it when the
+video has sound): drag along it and the video follows frame by
 frame, always landing on a whole frame and staying paused there when you let go;
 hold `Shift` while dragging for fine steps (one frame every few pixels, however
 long the video is) or roll the wheel over it to go one frame at a time. A few
 seconds after a video opens its frames are in memory — the green line under the
-bar shows how far — and from then on scrubbing and stepping are instant, forwards
-and backwards. The speed button next to the time plays at 0.25× to 2× (`J` / `K`).
+bar shows how far, shared between the preview and the large window — and from
+then on scrubbing and stepping are instant, forwards and backwards. The speed
+button next to the time plays at 0.25× to 2× (`J` / `K`).
 **Onion skin** (`S`): while paused, the frames before show through in red and the
 frames after in green, only where something moves, so spacing and arcs are easy
 to read; *Frames* sets how many on each side and *Ghost* how strong, and drawings
@@ -318,8 +354,17 @@ with the library and undo with `Ctrl+Z`. Every button shows its shortcut when
 you hover over it.
 
 **Annotate a video, like SyncSketch.** Press **Annotate** next to the volume,
-pause on a frame and draw on it (pencil, straight line, arrow, rectangle, ellipse, text — five
-colours and thicknesses) and write a comment. **Smooth** steadies the pencil: the
+pause on a frame and draw on it (pencil, **laser pointer**, **arc tracker**,
+**motion path**, straight line, arrow, rectangle, ellipse, text — five
+colours and thicknesses) and write a comment. **Laser pointer** draws bright
+ephemeral strokes that fade out after 2 s without being saved, handy for live
+critiques. **Arc tracker** plots a point per frame to visualise motion arcs and
+spacing (`Shift`+click starts a new arc, right-click removes the last point).
+**Motion path** creates a Bezier curve with handles (click points, press Enter;
+`Alt`+drag breaks a tangent), spacing **Steps**, an animated follower shape
+(circle, cube, triangle) and **`% Ease in / Ease out` at the selected frame**
+(scrub the timeline or click any spacing tick on the curve to pick that frame
+and adjust its slow-in/slow-out). **Smooth** steadies the pencil: the
 line trails behind the pointer on a string, so a shaky hand still draws a clean
 curve (0 turns it off). With room, tools and comment share one row, so the video
 keeps the height.
@@ -342,8 +387,9 @@ imports with it and undoes with `Ctrl+Z`. **Export PDF** writes one page per
 commented frame: a picture of that frame with your drawing on top, the video name
 and the comment, time stamp first. A video with no annotations exports its first
 and last frame. **Video** exports an MP4 copy of the video with the drawings and
-comments burned in, each for as long as it is held, keeping the sound; your
-original file is never modified.
+comments burned in, each for as long as it is held, keeping the sound — pick
+between *High* (original resolution), *Compact* (up to 1080p) and *Light* (up to
+720p) presets; your original file is never modified.
 
 ![A video on a keyframe, with keyframes and a loop fragment on the time bar and its grade below, in the light theme](docs/video.png)
 
@@ -412,9 +458,10 @@ last 40 steps, and the status bar says what was undone.
 
 **Portable library**
 *Library ▸ Export library…* saves the whole classification to one file:
-folders, categories, edits and drawings, grades and comments (each student's
-general comment too), *Not submitted* files, removed files, folders ticked as
-done and the marking time. Paths are stored **relative to a common root**, so it
+folders, virtual folders and folder colours, categories, edits and drawings,
+grades and comments (each student's general comment too), *Not submitted* files,
+removed files, folders ticked as done, video arcs/motion paths and the marking
+time. Paths are stored **relative to a common root**, so it
 survives moving to another computer or another drive. On import DriloBoard asks
 where the images are now and repoints everything; you can *Replace* or *Merge*,
 and merging never overwrites your own edits or general comments. Marking time and
@@ -543,12 +590,17 @@ On Windows the command is `DriloBoard.exe --mcp`; from source,
 
 - It works on the **open window** — you watch it pick folders, set grades and
   draw — and opens DriloBoard by itself if it was closed.
-- 37 tools: read the state, folders, files and categories; **look** at an image
+- 47 tools (with an instant lightweight `--mcp` bridge startup that loads neither
+  Qt nor NumPy): read the state, folders, virtual folders, files (with filters
+  by grade range, comments and edit status) and categories; **look** at an image
   or at the frames of a video; set grades and comments in bulk; students'
-  general comments; rubrics (list them, assign one to a folder, score a file
-  or a student's submission); categories; non-destructive edits; arrows, boxes, strokes
-  and text on images and on video frames; keyframes; A/B comparison; every
-  export; undo and redo.
+  general comments; add *Not submitted* empty files; rubrics (list, create,
+  assign to a folder, score a file or a student's submission); phrase bank;
+  categories and virtual folders; non-destructive edits and copy-edit; arrows,
+  boxes, strokes and text on images and on video frames (plus deleting drawn
+  frames); keyframes; A/B comparison (*Overlay*, *Side by side*, *Split wipe*);
+  class statistics; every export (including compact PDFs, marking time and the
+  `.driloboard` library); undo and redo.
 - Every change is **one Ctrl+Z step**. Files are never modified, and exports
   never replace an existing file unless told to — and never a student's work,
   even then (the original, any file in the library's folders, anything with
@@ -573,6 +625,7 @@ Everything sits next to the program:
 |---|---|
 | `biblioteca.json` | folders, categories, assignments, edits and drawings |
 | `biblioteca.json.bak` | the library as it was when you opened the program, written on the first save of each session |
+| `backups/` | up to 5 rolling timestamped backups of `biblioteca.json` |
 | `mcp.json` | where the open DriloBoard listens for an AI assistant; rewritten at every start |
 | `traduccion.json` | your DeepL key, if you use the translate button — private, never exported or committed |
 | `redaccion.json` | the instructions, style example and model of *Rewrite formally* — never exported or committed |
@@ -605,7 +658,7 @@ Constants at the top of `driloboard.py`:
 ## Development
 
 ```bash
-.venv/bin/python tests/correr_tests.py     # twelve suites, ~40 s, no windows opened
+.venv/bin/python tests/correr_tests.py     # headless test suites, no windows opened
 ```
 
 The suites run headless (`QT_QPA_PLATFORM=offscreen`) and use their own state

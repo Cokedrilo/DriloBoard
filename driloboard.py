@@ -14,17 +14,20 @@ import csv
 import datetime
 import getpass
 import hashlib
+import heapq
 import html
 import json
 import math
 import ntpath
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unicodedata
 import time
 import weakref
@@ -32,88 +35,9 @@ import zipfile
 from collections import OrderedDict, deque
 from pathlib import Path
 
-try:                      # sin numpy el color (tono/saturacion/luz) no se aplica
-    import numpy as np
-except ImportError:       # pragma: no cover
-    np = None
-
-from PySide6.QtCore import (QAbstractListModel, QBuffer, QByteArray, QEvent, QEventLoop,
-                            QCoreApplication, QItemSelectionModel, QLocale, QMetaObject, Q_ARG,
-                            QMarginsF, QMimeData, QModelIndex,
-                            QObject, QPoint, QPointF, QProcess, QProcessEnvironment,
-                            QRect, QRectF, QRunnable, QSize, QSizeF,
-                            Qt, QThreadPool, QTimer, QUrl, Signal, Slot)
-from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFont, QFontInfo,
-                           QGuiApplication, QIcon,
-                           QContextMenuEvent, QInputDevice, QMouseEvent, QPointingDevice,
-                           QImage, QImageReader, QPageLayout, QPageSize, QPdfWriter,
-                           QTextDocument,
-                           QImageWriter, QKeySequence, QPainter, QPainterPath,
-                           QPainterPathStroker, QPalette, QPen, QPixmap, QPolygonF, QShortcut,
-                           QFontMetricsF,
-                           QTextCursor, QTransform)
-from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, QBoxLayout, QCheckBox, QLayout,
-                               QComboBox,
-                               QDialog, QDialogButtonBox, QDoubleSpinBox, QStyleOptionViewItem,
-                               QFileDialog, QFrame, QGraphicsItem, QGraphicsPixmapItem,
-                               QGraphicsScene,
-                               QGraphicsView, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
-                               QLineEdit, QListView, QListWidget, QListWidgetItem, QMainWindow,
-                               QMenu, QMessageBox, QPlainTextEdit, QProgressDialog, QPushButton,
-                               QScrollArea, QSizePolicy, QSlider, QSplitter, QSplitterHandle,
-                               QStackedWidget, QAbstractSlider, QTabBar,
-                               QButtonGroup, QColorDialog, QGraphicsPathItem, QWidgetAction,
-                               QSpinBox, QStyle, QStyledItemDelegate, QStyleOptionSlider,
-                               QTextBrowser, QTableWidget, QTableWidgetItem, QHeaderView, QKeySequenceEdit,
-                               QToolButton,
-                               QTreeWidget,
-                               QTreeWidgetItem, QVBoxLayout, QWidget)
-from PySide6.QtNetwork import (QLocalServer, QNetworkAccessManager, QNetworkReply,
-                               QNetworkRequest, QSslSocket)
-
-# El video es opcional: QtMultimedia viene en PySide6-Addons, no en Essentials.
-# Sin el, DriloBoard sigue siendo un visor de imagenes y la casilla se apaga.
-try:
-    from PySide6.QtMultimedia import QAudioOutput, QMediaMetaData, QMediaPlayer, QVideoSink
-    from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
-    HAS_VIDEO = True
-    VIDEO_IMPORT_ERROR = ""
-except ImportError as _e:                               # pragma: no cover
-    HAS_VIDEO = False
-    VIDEO_IMPORT_ERROR = str(_e)
-
-def qt_call(obj, metodo: str, *args):
-    """Llama a un slot de un objeto de Qt (reproductor, salida de sonido,
-    grabador) sin tener cogido el cerrojo de Python. args: (tipo, valor).
-
-    Por que: obj.setPosition(x) llamado tal cual se ejecuta con el cerrojo de
-    Python (el GIL) cogido. El reproductor, al saltar, parar o cambiar de
-    archivo, deshace sus hilos y espera por ellos; y esos hilos, al
-    deshacerse, avisan a objetos creados desde Python (el QAudioOutput), para
-    lo que necesitan ese mismo cerrojo. Cada uno espera al otro y la ventana
-    se queda congelada para siempre: pasaba pocas veces, al mover la barra de
-    tiempo, pasar fotogramas o tocar el volumen justo despues de un salto.
-
-    Aqui la llamada se deja en la cola de eventos del objeto y se despacha en
-    el acto con sendPostedEvents, que suelta el cerrojo mientras Qt trabaja:
-    hace lo mismo y en el mismo momento, pero sin el abrazo mortal."""
-    QMetaObject.invokeMethod(obj, metodo, Qt.ConnectionType.QueuedConnection,
-                             *[Q_ARG(tipo, valor) for tipo, valor in args])
-    QCoreApplication.sendPostedEvents(obj, QEvent.Type.MetaCall.value)
-
-
-# Grabar video (exportar un video con sus anotaciones) pide las entradas de
-# fotogramas y de sonido de Qt 6.8; con un Qt mas viejo el boton se apaga.
-try:
-    from PySide6.QtMultimedia import (QAudioBufferInput, QAudioBuffer, QAudioDecoder,
-                                      QMediaCaptureSession, QMediaFormat, QMediaRecorder,
-                                      QVideoFrame, QVideoFrameInput)
-    HAS_VIDEO_EXPORT = HAS_VIDEO
-except ImportError:                                     # pragma: no cover
-    HAS_VIDEO_EXPORT = False
-
 APP_NAME = "DriloBoard"
-VERSION = "2.16.2"
+VERSION = "3.0.0"
+MAC = sys.platform == "darwin"
 
 
 def app_dir() -> Path:
@@ -174,6 +98,774 @@ def data_dir() -> Path:
 APP_DIR = app_dir()
 DATA_DIR = data_dir()
 
+
+# --------------------------------------------------------------------------- #
+#  MCP: que una IA maneje DriloBoard
+#
+#  Dos piezas. La app, abierta, escucha en un socket local (QLocalServer: un
+#  socket de Unix o una tuberia con nombre de Windows, solo para este usuario;
+#  no abre ningun puerto de red) y atiende llamadas a herramientas en el hilo
+#  de la interfaz, por los mismos caminos que los botones: lo que cambia se
+#  deshace con Ctrl+Z. Y `DriloBoard --mcp` es un servidor MCP por stdio (lo
+#  que hablan Claude, Cursor, VS Code, Codex, Gemini CLI...) que no crea
+#  ventana: contesta el mismo a initialize y tools/list, y pasa cada tools/call
+#  a la app, abriendola si hace falta. El puente solo usa la biblioteca estandar.
+# --------------------------------------------------------------------------- #
+MCP_FILE = DATA_DIR / "mcp.json"            # donde escucha la app abierta
+MCP_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
+MCP_LAUNCH_WAIT_S = 45                      # lo que se espera a que la app arranque
+MCP_VIEW_SIDE = (256, 1024, 2048)           # lado de lo que se ensena: minimo, normal, maximo
+MCP_FRAMES_MAX = 8                          # fotogramas de un video por llamada
+MCP_SHAPES = {"arrow": "flecha", "line": "linea", "rect": "rect", "ellipse": "elipse",
+              "stroke": "trazo", "text": "texto"}
+MCP_INSTRUCTIONS = (
+    "DriloBoard is a teacher's board for reviewing images, videos and sounds: folders on the left "
+    "(each folder is a student; a class folder holds one subfolder per student), thumbnails "
+    "in the middle, categories on the right. Every file can carry a grade (0 to 10) and a "
+    "comment, each student a general comment, each video comments and drawings on single "
+    "frames. A folder may have a rubric (list_rubrics): then score_rubric gives the grade, "
+    "per file or for the student's whole submission. DriloBoard never modifies the files on disk: categories, edits and drawings "
+    "are instructions kept in its library, and every change you make is one step the user "
+    "can undo (the undo tool, or Ctrl+Z). Only the export_* tools write files, and they "
+    "never replace an existing one unless told to. Start with get_status and list_folders; "
+    "use view_file to actually look at a piece of work before judging it. Paths are "
+    "absolute. The window is live: the user sees what you do. If get_status says "
+    "blind_marking is on, the user is grading without knowing whose work it is: do not "
+    "tell them file or student names.")
+
+
+def _mcp_tool(nombre: str, texto: str, props: dict | None = None, required=(),
+              lee: bool = False) -> dict:
+    return {"name": nombre, "description": " ".join(texto.split()),
+            "inputSchema": {"type": "object", "properties": props or {},
+                            "required": list(required)},
+            "annotations": {"readOnlyHint": lee, "destructiveHint": False,
+                            "openWorldHint": False}}
+
+
+def _mcp_tools() -> list[dict]:
+    ruta = {"type": "string", "description": "Absolute path of the file."}
+    rutas = {"type": "array", "items": {"type": "string"},
+             "description": "Absolute paths of the files."}
+    pisar = {"type": "boolean",
+             "description": "Replace the destination if it already exists (default false)."}
+    formas = {
+        "type": "array",
+        "description": "Drawings. Points are fractions of what view_file shows: [0,0] is the "
+                       "top left corner and [1,1] the bottom right.",
+        "items": {"type": "object", "required": ["type", "points"], "properties": {
+            "type": {"type": "string", "enum": list(MCP_SHAPES)},
+            "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}},
+                       "description": "arrow and line: start and end (the arrow points at the "
+                                      "end). rect and ellipse: two opposite corners. stroke: "
+                                      "the path. text: where the text starts (its baseline)."},
+            "text": {"type": "string", "description": "What a 'text' drawing says."},
+            "color": {"type": "string", "description": "CSS colour, default #e6542f."},
+            "width": {"type": "number", "description": "Pen size from 1 to 5 (default 2); "
+                                                       "for text, its size."}}}}
+    return [
+        # ---- mirar --------------------------------------------------------- #
+        _mcp_tool("get_status", """What DriloBoard has open right now: version, library
+                  file, options (subfolders, videos, grades shown, blind marking, theme),
+                  what the window shows (selected folders, category filter, search, the
+                  file in the preview, the selected files), marking progress and the last
+                  step that can be undone.""", lee=True),
+        _mcp_tool("list_folders", """The folders in the library with their file counts,
+                  how many files are graded, the average grade, whether the folder is
+                  ticked as done and the student's general comment. With 'Include
+                  subfolders' on, each folder comes with its subfolders.""", lee=True),
+        _mcp_tool("list_files", """Files with their grade, comment, categories and whether
+                  they are edited. Without 'folder' or 'category' it lists what the grid
+                  shows now. 'folder' lists everything under that folder.""", {
+            "folder": {"type": "string", "description": "A library folder or one below it."},
+            "category": {"type": "string",
+                         "description": "Category name (its subcategories are included)."},
+            "search": {"type": "string",
+                       "description": "Words that the file or folder name must contain."},
+            "graded": {"type": "string", "enum": ["any", "graded", "ungraded"]},
+            "min_grade": {"type": "number",
+                          "description": "Only files with a grade >= this value (0 to 10)."},
+            "max_grade": {"type": "number",
+                          "description": "Only files with a grade <= this value (0 to 10)."},
+            "has_comment": {"type": "boolean",
+                            "description": "true: only files with a comment; false: without one."},
+            "comment_search": {"type": "string",
+                               "description": "Words that the file's comment must contain."},
+            "edited_only": {"type": "boolean",
+                            "description": "Only files with non-destructive edits or drawings."},
+            "kind": {"type": "string", "enum": ["any", "image", "video", "audio", "empty"],
+                     "description": "'empty': the empty files (work not handed in)."},
+            "include_removed": {"type": "boolean",
+                                "description": "Also the files removed from DriloBoard."},
+            "limit": {"type": "integer", "description": "Default 200."},
+            "offset": {"type": "integer"}}, lee=True),
+        _mcp_tool("get_file", """Everything DriloBoard knows about one file: grade,
+                  comment, categories, size, the edit recipe, keyframes and frame
+                  comments of a video, the student folder and its general comment, and
+                  the marking time.""", {"path": ruta}, ["path"], lee=True),
+        _mcp_tool("view_file", """Look at a file: returns the picture itself. An image
+                  comes with its edits and drawings applied (original=true for the
+                  untouched file). For a video give time_ms (one time or up to 8) and you
+                  get those frames with their annotations drawn on, plus the duration and
+                  the frame rate; time_ms -1 is the last frame.""", {
+            "path": ruta,
+            "time_ms": {"description": "Video only: a time in milliseconds, or a list of "
+                                       "up to 8. Default 0.",
+                        "anyOf": [{"type": "number"},
+                                  {"type": "array", "items": {"type": "number"}}]},
+            "original": {"type": "boolean",
+                         "description": "Without edits, drawings or annotations."},
+            "max_side": {"type": "integer",
+                         "description": "Longest side in pixels, 256 to 2048 (default 1024)."}},
+                  ["path"], lee=True),
+        _mcp_tool("screenshot", """A picture of the DriloBoard window as the user sees
+                  it now.""", {"max_side": {"type": "integer",
+                                            "description": "Default 1600."}}, lee=True),
+        _mcp_tool("list_categories", """The category tree: name, colour and how many
+                  files each one holds.""", lee=True),
+        _mcp_tool("list_phrases", """The user's comment bank: the ready-made phrases they
+                  use when writing comments. Useful to write in their voice.""", lee=True),
+        _mcp_tool("add_phrase", """Add a phrase to the comment bank (active bank by default,
+                  or a named bank).""", {
+            "title": {"type": "string", "description": "Short heading shown on the card."},
+            "text": {"type": "string", "description": "The text inserted into the comment."},
+            "category": {"type": "string", "description": "Optional tag or category label."},
+            "color": {"type": "string",
+                      "enum": ["white", "info", "success", "warning", "error",
+                               "purple", "pink", "orange", "gray"],
+                      "description": "Card colour key (default 'white')."},
+            "bank": {"type": "string",
+                     "description": "Name of the phrase bank (default: the active bank)."},
+            "column": {"type": "integer", "enum": [1, 2],
+                       "description": "Column 1 (left, default) or 2 (right)."}},
+            ["text"]),
+        _mcp_tool("get_marking_time", """The time the user has spent marking, per student
+                  and per file (only if they track it).""", lee=True),
+        _mcp_tool("get_class_stats", """Class grading statistics: averages, median, min/max,
+                  standard deviation, pass rate, 0-10 histogram bins and rubric criteria
+                  breakdown. Uses the current grid view, or everything under 'folder'.""", {
+            "folder": {"type": "string",
+                       "description": "Optional library folder to compute statistics for."},
+            "include_students": {"type": "boolean",
+                                 "description": "Include per-student rows (default false)."}},
+            lee=True),
+        _mcp_tool("list_virtual_folders", """The virtual folders tree used to organise real
+                  library folders inside DriloBoard: id, name, colour, items and all real
+                  folders contained inside.""", lee=True),
+        _mcp_tool("manage_virtual_folder", """Create, rename, delete, recolour or change the
+                  folders inside a virtual folder (inside DriloBoard only; disk folders are
+                  never moved or deleted). Every action is one undo step.""", {
+            "action": {"type": "string",
+                       "enum": ["create", "rename", "delete", "add_folders",
+                                "remove_folders", "set_color"]},
+            "id": {"type": "string",
+                   "description": "Virtual folder id (or name) from list_virtual_folders."},
+            "name": {"type": "string", "description": "Name for create or rename."},
+            "parent": {"type": "string",
+                       "description": "Parent virtual folder id (or name) when creating one."},
+            "paths": {"type": "array", "items": {"type": "string"},
+                      "description": "Real folder paths (or virtual folder ids) to add/remove."},
+            "color": {"type": "string",
+                      "description": "CSS colour (e.g. #ff9500), or '' to clear."}},
+            ["action"]),
+        # ---- moverse por la ventana ---------------------------------------- #
+        _mcp_tool("show", """Drive the window: choose folders in the left column, filter
+                  by a category, search, and select files in the grid (the first one
+                  opens in the preview). Only the keys you give change.""", {
+            "folders": {"type": "array", "items": {"type": "string"},
+                        "description": "Folders to select; an empty list shows them all."},
+            "category": {"type": ["string", "null"],
+                         "description": "Show only this category; null or '' removes the "
+                                        "filter."},
+            "uncategorised_only": {"type": "boolean"},
+            "search": {"type": "string", "description": "'' clears the search."},
+            "files": {"type": "array", "items": {"type": "string"},
+                      "description": "Files to select in the grid."}}),
+        _mcp_tool("compare", """Put two images in the preview as A and B to compare them
+                  (overlay, side by side, or split wipe). stop=true ends the comparison.""", {
+            "a": {"type": "string"},
+            "b": {"type": "string"},
+            "mode": {"type": "string", "enum": ["overlay", "side", "wipe"],
+                     "description": "Comparison mode: 'overlay' (default), 'side' or 'wipe'."},
+            "opacity": {"type": "integer",
+                        "description": "Slider value 0 to 100 (opacity in overlay, split in wipe)."},
+            "stop": {"type": "boolean"}}),
+        _mcp_tool("set_options", """Switch options of the window. Only the keys you give
+                  change.""", {
+            "include_subfolders": {"type": "boolean"},
+            "show_images": {"type": "boolean",
+                            "description": "Off hides the image files."},
+            "show_videos": {"type": "boolean",
+                            "description": "Videos are only listed when this is on."},
+            "show_sounds": {"type": "boolean",
+                            "description": "Sound files are only listed when this is on."},
+            "show_grades": {"type": "boolean",
+                            "description": "Off hides grades and comments everywhere."},
+            "blind_marking": {"type": "boolean", "description": "Hide the file names."},
+            "preview": {"type": "boolean", "description": "The preview below the grid."},
+            "track_time": {"type": "boolean"},
+            "theme": {"type": "string", "enum": ["dark", "light"]}}),
+        # ---- carpetas ------------------------------------------------------ #
+        _mcp_tool("add_folders", "Add folders to the library.",
+                  {"paths": {"type": "array", "items": {"type": "string"}}}, ["paths"]),
+        _mcp_tool("remove_folders", """Take top-level folders out of the library. Nothing
+                  is deleted from the disk, and their grades stay stored.""",
+                  {"paths": {"type": "array", "items": {"type": "string"}}}, ["paths"]),
+        _mcp_tool("refresh", "Re-read the folders from the disk."),
+        _mcp_tool("set_folder_done", "Tick or untick a folder as done (marked).", {
+            "folder": {"type": "string"}, "done": {"type": "boolean"}}, ["folder", "done"]),
+        # ---- notas y comentarios ------------------------------------------- #
+        _mcp_tool("set_notes", """Set the grade and/or the comment of one or many files,
+                  as a single undo step. Leave a key out to keep what the file has.""", {
+            "notes": {"type": "array", "items": {
+                "type": "object", "required": ["path"], "properties": {
+                    "path": ruta,
+                    "grade": {"type": ["number", "null"],
+                              "description": "0 to 10, two decimals at most; null clears it."},
+                    "comment": {"type": ["string", "null"],
+                                "description": "The whole comment; '' or null clears it."},
+                    "append": {"type": "boolean",
+                               "description": "Add the comment below the one it has."}}}}},
+                  ["notes"]),
+        _mcp_tool("set_student_comment", """The general comment of a student (of a
+                  folder), the one that heads their PDF. '' clears it.""", {
+            "folder": {"type": "string",
+                       "description": "The student's folder, or any file or folder in it."},
+            "comment": {"type": "string"}}, ["folder", "comment"]),
+        # ---- rubricas ------------------------------------------------------ #
+        _mcp_tool("list_rubrics", """The grading rubrics the user keeps (criteria with their
+                  weight, and the levels of each with their points and descriptor) and the
+                  folders each one is assigned to. A rubric covers everything inside its
+                  folder and scores each file (scope 'file') or the whole submission of each
+                  student (scope 'student').""", lee=True),
+        _mcp_tool("create_rubric", """Create and save a grading rubric with its criteria and
+                  levels. Returns the created rubric with its id.""", {
+            "name": {"type": "string", "description": "Name of the rubric."},
+            "criteria": {
+                "type": "array",
+                "description": "Criteria to score, each with name, optional weight, and levels.",
+                "items": {
+                    "type": "object",
+                    "required": ["name", "levels"],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "description": {"type": "string"},
+                        "weight": {"type": "number",
+                                   "description": "Relative weight (default: max level points)."},
+                        "levels": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["name", "points"],
+                                "properties": {
+                                    "name": {"type": "string"},
+                                    "points": {"type": "number"},
+                                    "description": {"type": "string"},
+                                    "text": {"type": "string"}}}}}}}},
+            ["name", "criteria"]),
+        _mcp_tool("assign_rubric", """Assign a rubric to a folder (normally the class
+                  folder, so it covers every student in it), or take it away with
+                  rubric=''. One undo step.""", {
+            "folder": {"type": "string"},
+            "rubric": {"type": "string",
+                       "description": "Name or id of the rubric (list_rubrics); '' removes it."},
+            "scope": {"type": "string", "enum": ["file", "student"],
+                      "description": "'file' (default): each file gets its own grade. "
+                                     "'student': one grade for the whole submission."}},
+            ["folder", "rubric"]),
+        _mcp_tool("score_rubric", """Score with the rubric of the folder: one level per
+                  criterion. path is the file; with a rubric of scope 'student' it may be
+                  the student's folder or any file in it. Once every criterion has a level
+                  the grade (0 to 10) is worked out and set: on the file, or as the grade of
+                  the student's submission. One undo step. Look at the work first
+                  (view_file).""", {
+            "path": {"type": "string",
+                     "description": "Absolute path of the file, or of the student's folder."},
+            "levels": {"type": "object",
+                       "description": "Criterion (name or id) -> level (name, id, or its "
+                                      "position counting from 1); null clears that criterion. "
+                                      "Criteria you leave out keep what they have."},
+            "clear": {"type": "boolean",
+                      "description": "Remove every level chosen and the grade."}}, ["path"]),
+        # ---- categorias ---------------------------------------------------- #
+        _mcp_tool("create_category", "Create a category (names are unique in the tree).", {
+            "name": {"type": "string"},
+            "parent": {"type": "string", "description": "Make it a subcategory of this one."},
+            "color": {"type": "string", "description": "CSS colour; by default the next "
+                                                       "one of the palette."}}, ["name"]),
+        _mcp_tool("rename_category", "Rename a category.", {
+            "name": {"type": "string"}, "new_name": {"type": "string"}}, ["name", "new_name"]),
+        _mcp_tool("delete_category", """Delete a category and its subcategories. No file
+                  is deleted.""", {"name": {"type": "string"}}, ["name"]),
+        _mcp_tool("assign_category", """Put files in a category (a file can be in several),
+                  or take them out with remove=true.""", {
+            "category": {"type": "string"}, "paths": rutas,
+            "remove": {"type": "boolean"}}, ["category", "paths"]),
+        _mcp_tool("remove_files", """Hide files from DriloBoard (they stay on the disk),
+                  or bring them back with restore=true. An empty file is deleted
+                  instead, with its grade (undo brings it back).""", {
+            "paths": rutas, "restore": {"type": "boolean"}}, ["paths"]),
+        _mcp_tool("add_empty_file", """Add an empty file to a student's folder: a
+                  placeholder for work the student did not hand in (kind 'empty'). It
+                  is graded like any file (set_notes, or 'grade' here) and counts in the
+                  folder's average, so that average is the real one. Nothing is written
+                  to the disk. Name it after the missing work, e.g. 'Exercise 3'.""", {
+            "folder": {"type": "string", "description": "The student's folder."},
+            "name": {"type": "string", "description": "Default 'Not submitted N'."},
+            "grade": {"type": "number", "description": "0 to 10, two decimals at most."},
+            "comment": {"type": "string"}}, ["folder"]),
+        # ---- editar y anotar ----------------------------------------------- #
+        _mcp_tool("edit_image", """Change the non-destructive edit of an image. Only the
+                  keys you give change; reset=true starts from the untouched image.""", {
+            "path": ruta,
+            "reset": {"type": "boolean", "description": "Drop every edit and drawing first."},
+            "rotation": {"type": "integer", "enum": [0, 90, 180, 270],
+                         "description": "Quarter turns, clockwise."},
+            "angle": {"type": "number", "description": "Free straighten angle in degrees."},
+            "flip_h": {"type": "boolean"}, "flip_v": {"type": "boolean"},
+            "gray": {"type": "boolean"},
+            "brightness": {"type": "integer", "description": "-100 to 100."},
+            "contrast": {"type": "integer", "description": "-100 to 100."},
+            "hue": {"type": "integer", "description": "-180 to 180."},
+            "saturation": {"type": "integer", "description": "-100 to 100."},
+            "lightness": {"type": "integer", "description": "-100 to 100."},
+            "blur": {"type": "integer", "description": "0 to 50."},
+            "crop": {"description": "[x, y, width, height] as fractions (0 to 1) of the "
+                                    "ORIGINAL image, the one view_file gives with "
+                                    "original=true; null removes the crop.",
+                     "anyOf": [{"type": "array", "items": {"type": "number"}},
+                               {"type": "null"}]},
+            "clear_drawings": {"type": "boolean"}}, ["path"]),
+        _mcp_tool("annotate_image", """Draw on an image: arrows, lines, rectangles,
+                  ellipses, freehand strokes and text. The drawings are added to the ones
+                  it has (replace=true drops those first) and can be moved or deleted
+                  later in the editor.""", {
+            "path": ruta, "shapes": formas,
+            "replace": {"type": "boolean"}}, ["path", "shapes"]),
+        _mcp_tool("copy_edit", """Copy the non-destructive edit recipe of one image onto one
+                  or more target images in a single undo step.""", {
+            "source": ruta,
+            "targets": rutas,
+            "mode": {"type": "string", "enum": ["all", "adjust", "geometry"],
+                     "description": "What part to copy: 'all' (default), 'adjust' or 'geometry'."}},
+            ["source", "targets"]),
+        _mcp_tool("annotate_video", """Comment and/or draw on one frame of a video. The
+                  time snaps to the frame it falls in; giving a frame that already has an
+                  annotation changes it. delete=true removes the annotation of that
+                  frame.""", {
+            "path": ruta,
+            "time_ms": {"type": "number"},
+            "comment": {"type": "string", "description": "The whole comment of the frame."},
+            "shapes": formas,
+            "replace": {"type": "boolean",
+                        "description": "Drop the drawings the frame already has."},
+            "hold": {"description": "How long it stays on screen: a number of frames "
+                                    "(default 1) or 'next' (until the next annotation).",
+                     "anyOf": [{"type": "integer"}, {"type": "string", "enum": ["next"]}]},
+            "delete": {"type": "boolean"}}, ["path", "time_ms"]),
+        _mcp_tool("delete_video_annotations", """Delete the drawn or commented frames of
+                  a video in one undo step: the ones in 'frames' (their frame numbers,
+                  as list_files or get_file give them), or all of them without it.""", {
+            "path": ruta,
+            "frames": {"type": "array", "items": {"type": "integer"},
+                       "description": "Frame numbers; leave it out to delete them all."}},
+                  ["path"]),
+        _mcp_tool("set_keyframes", """Set the keyframes of a video (the marks on its time
+                  bar), replacing the ones it has. An empty list clears them.""", {
+            "path": ruta,
+            "times_ms": {"type": "array", "items": {"type": "number"}}}, ["path", "times_ms"]),
+        _mcp_tool("undo", "Undo the last change (yours or the user's)."),
+        _mcp_tool("redo", "Redo what was just undone."),
+        # ---- exportar ------------------------------------------------------ #
+        _mcp_tool("export_grades", """Write the grades and comments to a document: .pdf
+                  (with thumbnails), .csv or .docx, chosen by the extension. Without
+                  'paths', the files the grid shows.""", {
+            "destination": {"type": "string"}, "paths": rutas, "overwrite": pisar},
+                  ["destination"]),
+        _mcp_tool("export_pdf", """One PDF with a page per file: the picture with its
+                  edits, the grade and the comment (videos give their annotated
+                  frames).""", {
+            "paths": rutas, "destination": {"type": "string"},
+            "before_after": {"type": "boolean",
+                             "description": "Edited images next to their original."},
+            "compact": {"type": "boolean",
+                        "description": "Smaller PDF with compressed images."},
+            "overwrite": pisar}, ["paths", "destination"]),
+        _mcp_tool("export_student_pdfs", """One PDF per student folder, named after the
+                  folder, into a directory. Without 'paths', the files the grid
+                  shows.""", {
+            "directory": {"type": "string"}, "paths": rutas,
+            "prefix": {"type": "string"}, "suffix": {"type": "string"},
+            "before_after": {"type": "boolean"},
+            "compact": {"type": "boolean",
+                        "description": "Smaller PDFs with compressed images."},
+            "overwrite": pisar}, ["directory"]),
+        _mcp_tool("export_image", """Write a copy of an image with its edits and drawings
+                  applied, at full resolution.""", {
+            "path": ruta, "destination": {"type": "string"}, "overwrite": pisar},
+                  ["path", "destination"]),
+        _mcp_tool("export_video", """Write the review of a video: a .pdf with a page per
+                  annotated frame, or a .mp4 copy with the annotations burnt in (this
+                  one takes about as long as the video lasts).""", {
+            "path": ruta, "destination": {"type": "string"}, "overwrite": pisar},
+                  ["path", "destination"]),
+        _mcp_tool("export_marking_time", """Export the marking time log to a file (.csv, .md
+                  or .json, chosen by the extension). For .csv, kind='summary' (default)
+                  writes one row per file plus student totals; kind='sessions' writes one
+                  row per timed session.""", {
+            "destination": {"type": "string"},
+            "kind": {"type": "string", "enum": ["summary", "sessions"],
+                     "description": "CSV only: 'summary' (default) or 'sessions'."},
+            "overwrite": pisar}, ["destination"]),
+        _mcp_tool("export_library", """Export the current library (folders, virtual folders,
+                  categories, edits, grades, comments, rubrics and video annotations) to a
+                  portable .driloboard file.""", {
+            "destination": {"type": "string",
+                            "description": "Path ending in .driloboard."},
+            "overwrite": pisar}, ["destination"]),
+    ]
+
+
+MCP_TOOLS = _mcp_tools()
+MCP_TOOL_NAMES = {t["name"] for t in MCP_TOOLS}
+MCP_READ_ONLY = {t["name"] for t in MCP_TOOLS if t["annotations"]["readOnlyHint"]}
+
+
+def mcp_socket_name() -> str:
+    """Donde escucha esta copia de DriloBoard: un nombre por carpeta de datos,
+    asi dos copias (la del Dock y la del USB) no se pisan."""
+    marca = hashlib.sha1(str(DATA_DIR).encode("utf-8")).hexdigest()[:12]
+    if sys.platform.startswith("win"):
+        return "\\\\.\\pipe\\driloboard-%s" % marca
+    ruta = os.path.join(tempfile.gettempdir(), "driloboard-%s.sock" % marca)
+    if len(ruta.encode("utf-8")) > 100:         # un socket de Unix no admite rutas largas
+        ruta = "/tmp/driloboard-%d-%s.sock" % (os.getuid(), marca)
+    return ruta
+
+
+def mcp_text(texto: str, error: bool = False) -> dict:
+    return {"content": [{"type": "text", "text": texto}], "isError": error}
+
+
+# ---- el puente: `DriloBoard --mcp`, sin ventana y sin Qt ------------------- #
+class _McpWire:
+    """Un socket de Unix o una tuberia con nombre de Windows, leidos por lineas."""
+
+    def __init__(self, direccion: str):
+        self._sock = self._pipe = None
+        self._resto = b""
+        if sys.platform.startswith("win"):
+            self._pipe = open(direccion, "r+b", buffering=0)
+        else:
+            self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                self._sock.connect(direccion)
+            except OSError:
+                self._sock.close()
+                raise
+
+    def send(self, datos: bytes):
+        if self._sock is not None:
+            self._sock.sendall(datos)
+        else:
+            self._pipe.write(datos)
+
+    def readline(self) -> bytes:
+        while b"\n" not in self._resto:
+            trozo = self._sock.recv(1 << 16) if self._sock is not None \
+                else self._pipe.read(1 << 16)
+            if not trozo:
+                raise OSError("DriloBoard closed the connection")
+            self._resto += trozo
+        linea, _sep, self._resto = self._resto.partition(b"\n")
+        return linea
+
+    def close(self):
+        for c in (self._sock, self._pipe):
+            try:
+                if c is not None:
+                    c.close()
+            except OSError:
+                pass
+
+
+def mcp_address() -> str:
+    """Donde escucha la app: lo que ella dejo apuntado o, si no, lo calculado."""
+    try:
+        d = json.loads(MCP_FILE.read_text(encoding="utf-8"))
+        if isinstance(d, dict) and isinstance(d.get("socket"), str) and d["socket"]:
+            return d["socket"]
+    except (OSError, ValueError):
+        pass
+    return mcp_socket_name()
+
+
+def mcp_alive(direccion: str) -> bool:
+    try:
+        _McpWire(direccion).close()
+        return True
+    except OSError:
+        return False
+
+
+def mcp_command() -> list[str]:
+    """La orden que arranca el puente con ESTA copia de DriloBoard."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--mcp"]
+    return [sys.executable, os.path.abspath(__file__), "--mcp"]
+
+
+def mcp_launch_app():
+    """Abre DriloBoard (sin heredar la entrada ni la salida del puente, que son
+    el canal de MCP)."""
+    if getattr(sys, "frozen", False):
+        exe = Path(sys.executable).resolve()
+        if MAC and exe.parent.name == "MacOS" and exe.parents[2].suffix == ".app":
+            args = ["open", str(exe.parents[2])]        # como desde el Finder
+        else:
+            args = [str(exe)]
+    else:
+        args = [sys.executable, os.path.abspath(__file__)]
+    extra = {"creationflags": 0x00000008 | 0x00000200} if sys.platform.startswith("win") \
+        else {"start_new_session": True}        # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, close_fds=True, **extra)
+
+
+class McpLink:
+    """El puente hablando con la app: la abre si no esta y reconecta si la
+    cierran y la vuelven a abrir."""
+
+    def __init__(self, direccion: str | None = None, launch=mcp_launch_app,
+                 espera_s: float = MCP_LAUNCH_WAIT_S):
+        self._fija = direccion                  # las pruebas dan la suya
+        self._launch = launch
+        self._espera = espera_s
+        self._wire: _McpWire | None = None
+        self._n = 0
+
+    def _connect(self):
+        if self._wire is not None:
+            return
+        try:
+            self._wire = _McpWire(self._fija or mcp_address())
+            return
+        except OSError:
+            pass
+        if self._launch is None:
+            raise OSError("DriloBoard is not open")
+        self._launch()
+        limite = time.time() + self._espera
+        while time.time() < limite:
+            time.sleep(0.25)
+            try:
+                self._wire = _McpWire(self._fija or mcp_address())
+                return
+            except OSError:
+                continue
+        raise OSError("DriloBoard did not answer in %d seconds (if its window is already "
+                      "open it may be an older copy, or a second window: close it and try "
+                      "again)" % self._espera)
+
+    def close(self):
+        if self._wire is not None:
+            self._wire.close()
+            self._wire = None
+
+    def call(self, nombre: str, args: dict) -> dict:
+        self._n += 1
+        pedido = (json.dumps({"id": self._n, "tool": nombre, "arguments": args})
+                  + "\n").encode("utf-8")
+        for intento in (0, 1):
+            try:
+                self._connect()
+                self._wire.send(pedido)
+                break
+            except OSError as e:
+                # la app se cerro desde la ultima llamada: se vuelve a conectar
+                # (abriendola) una vez. Aun no le habia llegado nada: no se repite nada
+                self.close()
+                if intento:
+                    return mcp_text("Could not reach DriloBoard: %s." % e, True)
+        try:
+            return json.loads(self._wire.readline().decode("utf-8"))["result"]
+        except (OSError, ValueError, KeyError) as e:
+            self.close()
+            return mcp_text("DriloBoard went away before answering (%s). The change may or "
+                            "may not have been made: check with get_status." % e, True)
+
+
+def mcp_handle(msg, link: McpLink) -> dict | None:
+    """Un mensaje JSON-RPC de MCP -> su respuesta (None si no lleva)."""
+    if not isinstance(msg, dict) or not isinstance(msg.get("method"), str):
+        return None                             # una respuesta del cliente: nada que hacer
+    if "id" not in msg:
+        return None                             # un aviso (notifications/initialized...)
+    ident, metodo = msg["id"], msg["method"]
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+    def ok(resultado):
+        return {"jsonrpc": "2.0", "id": ident, "result": resultado}
+
+    def mal(codigo, texto):
+        return {"jsonrpc": "2.0", "id": ident, "error": {"code": codigo, "message": texto}}
+    if metodo == "initialize":
+        pedida = params.get("protocolVersion")
+        return ok({"protocolVersion": pedida if pedida in MCP_PROTOCOLS else MCP_PROTOCOLS[0],
+                   "capabilities": {"tools": {"listChanged": False}},
+                   "serverInfo": {"name": "driloboard", "title": APP_NAME, "version": VERSION},
+                   "instructions": MCP_INSTRUCTIONS})
+    if metodo == "ping":
+        return ok({})
+    if metodo == "tools/list":
+        return ok({"tools": MCP_TOOLS})
+    if metodo == "tools/call":
+        nombre = params.get("name")
+        if nombre not in MCP_TOOL_NAMES:
+            return mal(-32602, "Unknown tool: %s" % nombre)
+        args = params.get("arguments")
+        return ok(link.call(nombre, args if isinstance(args, dict) else {}))
+    return mal(-32601, "Method not found: %s" % metodo)
+
+
+def mcp_bridge() -> int:
+    """`DriloBoard --mcp`: servidor MCP por la entrada y la salida estandar,
+    un mensaje JSON por linea. Lo arranca el cliente de IA, no el usuario."""
+    try:
+        entrada = sys.stdin.buffer if sys.stdin is not None else os.fdopen(0, "rb")
+        salida = sys.stdout.buffer if sys.stdout is not None else os.fdopen(1, "wb")
+    except OSError:
+        return 1                                # sin entrada ni salida no hay con quien hablar
+    link = McpLink()
+
+    def manda(obj):
+        salida.write((json.dumps(obj) + "\n").encode("utf-8"))
+        salida.flush()
+    try:
+        for cruda in iter(entrada.readline, b""):
+            linea = cruda.strip()
+            if not linea:
+                continue
+            try:
+                msg = json.loads(linea.decode("utf-8"))
+            except ValueError:
+                manda({"jsonrpc": "2.0", "id": None,
+                       "error": {"code": -32700, "message": "Parse error"}})
+                continue
+            if isinstance(msg, list):           # un lote (protocolo 2025-03-26)
+                respuestas = [r for r in (mcp_handle(m, link) for m in msg) if r is not None]
+                if respuestas:
+                    manda(respuestas)
+                continue
+            respuesta = mcp_handle(msg, link)
+            if respuesta is not None:
+                manda(respuesta)
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass
+    finally:
+        link.close()
+    return 0
+
+
+def mcp_config_text() -> str:
+    """Lo que se pega en la configuracion de un cliente de IA."""
+    orden = mcp_command()
+    return ('{\n  "mcpServers": {\n    "driloboard": {\n      "command": %s,\n'
+            '      "args": %s\n    }\n  }\n}' % (json.dumps(orden[0]), json.dumps(orden[1:])))
+
+
+def mcp_shell_text() -> str:
+    orden = mcp_command()
+    if sys.platform.startswith("win"):
+        return subprocess.list2cmdline(orden)
+    return " ".join(shlex.quote(x) for x in orden)
+
+
+# Arranque ligero del puente MCP: sale antes de cargar NumPy ni PySide6.
+if __name__ == "__main__" and "--mcp" in sys.argv[1:]:
+    sys.exit(mcp_bridge())
+
+try:                      # sin numpy el color (tono/saturacion/luz) no se aplica
+    import numpy as np
+except ImportError:       # pragma: no cover
+    np = None
+
+from PySide6.QtCore import (QAbstractListModel, QBuffer, QByteArray, QEvent, QEventLoop,
+                            QCoreApplication, QItemSelectionModel, QLocale, QMetaObject, Q_ARG,
+                            QMarginsF, QMimeData, QModelIndex,
+                            QObject, QPoint, QPointF, QProcess, QProcessEnvironment,
+                            QRect, QRectF, QRunnable, QSize, QSizeF,
+                            Qt, QThreadPool, QTimer, QUrl, Signal, Slot)
+from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFont, QFontInfo,
+                           QGuiApplication, QIcon,
+                           QContextMenuEvent, QInputDevice, QMouseEvent, QPointingDevice,
+                           QImage, QImageReader, QPageLayout, QPageSize, QPdfWriter,
+                           QTextDocument,
+                           QImageWriter, QKeySequence, QPainter, QPainterPath,
+                           QPainterPathStroker, QPalette, QPen, QPixmap, QPolygonF, QShortcut,
+                           QFontMetrics, QFontMetricsF,
+                           QTextCursor, QTextLayout, QTextOption, QTransform)
+from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, QBoxLayout, QCheckBox, QLayout,
+                               QComboBox,
+                               QDialog, QDialogButtonBox, QDoubleSpinBox, QStyleOptionViewItem,
+                               QFileDialog, QFrame, QGraphicsItem, QGraphicsLineItem,
+                               QGraphicsPixmapItem,
+                               QGraphicsScene,
+                               QGraphicsView, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
+                               QLineEdit, QListView, QListWidget, QListWidgetItem, QMainWindow,
+                               QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton,
+                               QScrollArea, QSizePolicy, QSlider, QSplitter, QSplitterHandle,
+                               QStackedWidget, QAbstractSlider, QTabBar,
+                               QButtonGroup, QColorDialog, QGraphicsPathItem, QWidgetAction,
+                               QSpinBox, QStyle, QStyledItemDelegate, QStyleOptionSlider,
+                               QTextBrowser, QTableWidget, QTableWidgetItem, QHeaderView, QKeySequenceEdit,
+                               QToolButton,
+                               QTreeWidget,
+                               QTreeWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtNetwork import (QLocalServer, QNetworkAccessManager, QNetworkReply,
+                               QNetworkRequest, QSslSocket)
+
+# El video es opcional: QtMultimedia viene en PySide6-Addons, no en Essentials.
+# Sin el, DriloBoard sigue siendo un visor de imagenes y la casilla se apaga.
+try:
+    from PySide6.QtMultimedia import QAudioOutput, QMediaMetaData, QMediaPlayer, QVideoSink
+    from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
+    HAS_VIDEO = True
+    VIDEO_IMPORT_ERROR = ""
+except ImportError as _e:                               # pragma: no cover
+    HAS_VIDEO = False
+    VIDEO_IMPORT_ERROR = str(_e)
+
+def qt_call(obj, metodo: str, *args):
+    """Llama a un slot de un objeto de Qt (reproductor, salida de sonido,
+    grabador) sin tener cogido el cerrojo de Python. args: (tipo, valor).
+
+    Por que: obj.setPosition(x) llamado tal cual se ejecuta con el cerrojo de
+    Python (el GIL) cogido. El reproductor, al saltar, parar o cambiar de
+    archivo, deshace sus hilos y espera por ellos; y esos hilos, al
+    deshacerse, avisan a objetos creados desde Python (el QAudioOutput), para
+    lo que necesitan ese mismo cerrojo. Cada uno espera al otro y la ventana
+    se queda congelada para siempre: pasaba pocas veces, al mover la barra de
+    tiempo, pasar fotogramas o tocar el volumen justo despues de un salto.
+
+    Aqui la llamada se deja en la cola de eventos del objeto y se despacha en
+    el acto con sendPostedEvents, que suelta el cerrojo mientras Qt trabaja:
+    hace lo mismo y en el mismo momento, pero sin el abrazo mortal."""
+    QMetaObject.invokeMethod(obj, metodo, Qt.ConnectionType.QueuedConnection,
+                             *[Q_ARG(tipo, valor) for tipo, valor in args])
+    QCoreApplication.sendPostedEvents(obj, QEvent.Type.MetaCall.value)
+
+
+# Grabar video (exportar un video con sus anotaciones) pide las entradas de
+# fotogramas y de sonido de Qt 6.8; con un Qt mas viejo el boton se apaga.
+try:
+    from PySide6.QtMultimedia import (QAudioBufferInput, QAudioBuffer, QAudioDecoder,
+                                      QAudioFormat, QMediaCaptureSession, QMediaFormat,
+                                      QMediaRecorder, QVideoFrame, QVideoFrameInput)
+    HAS_VIDEO_EXPORT = HAS_VIDEO
+except ImportError:                                     # pragma: no cover
+    HAS_VIDEO_EXPORT = False
+
 # --------------------------------------------------------------------------- #
 #  Tamano de la interfaz
 #
@@ -195,6 +887,13 @@ def _read_ui_file() -> dict:
     return d if isinstance(d, dict) else {}
 
 
+def _write_ui_file(datos: dict):
+    """Escritura atomica en interfaz.json para no corromperlo ante cortes."""
+    tmp = UI_SCALE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(datos), encoding="utf-8")
+    tmp.replace(UI_SCALE_FILE)
+
+
 def load_ui_scale() -> float:
     try:
         v = float(_read_ui_file().get("scale", 1.0))
@@ -204,7 +903,7 @@ def load_ui_scale() -> float:
 
 
 def save_ui_scale(v: float):
-    UI_SCALE_FILE.write_text(json.dumps(dict(_read_ui_file(), scale=v)), encoding="utf-8")
+    _write_ui_file(dict(_read_ui_file(), scale=v))
 
 
 # --------------------------------------------------------------------------- #
@@ -238,9 +937,7 @@ def load_player_scale() -> float:
 def save_player_scale(v: float) -> bool:
     """False si no se pudo escribir (vale igual hasta cerrar)."""
     try:
-        UI_SCALE_FILE.write_text(json.dumps(dict(_read_ui_file(),
-                                                 player_buttons=clean_player_scale(v))),
-                                 encoding="utf-8")
+        _write_ui_file(dict(_read_ui_file(), player_buttons=clean_player_scale(v)))
     except OSError:
         return False
     return True
@@ -291,8 +988,7 @@ def save_ipad_pref(clave: str, valor) -> bool:
         return False
     _ipad_prefs = dict(ipad_prefs(), **{clave: valor})
     try:
-        UI_SCALE_FILE.write_text(json.dumps(dict(_read_ui_file(), **{clave: valor})),
-                                 encoding="utf-8")
+        _write_ui_file(dict(_read_ui_file(), **{clave: valor}))
     except OSError:
         return False
     return True
@@ -357,6 +1053,7 @@ THUMB_RAM_MB = 256                   # tope de miniaturas guardadas en memoria
 THUMB_KEEP_MIN = 120                 # nunca se baja de tantas, aunque se pase
 THUMB_QUEUE_MAX = 400                # peticiones en cola; las viejas se descartan
 CACHE_MAX_MB = 500                   # tope de la cache de miniaturas en disco
+BACKUP_KEEP = 5                      # copias rotativas de la biblioteca en backups/
 EDIT_PREVIEW_MAX = 2400              # resolucion a la que trabaja el editor
 UNDO_LIMIT = 40                      # pasos de deshacer que se recuerdan
 ZOOM_MIN, ZOOM_MAX = 5, 800          # porcentaje de zoom en el editor
@@ -402,8 +1099,6 @@ SCRUB_SETTLE_MS = 130                # parado este rato sobre un fotograma, se p
 STEP_SETTLE_MS = 70
 LOOP_COLOR = "#2d8fd5"               # el tramo en bucle, sobre la barra de tiempo
 REVIEW_MARK_COLOR = "#e0457b"        # comentarios y dibujos de un video, en la barra
-
-MAC = sys.platform == "darwin"
 
 
 def keys_text(texto: str) -> str:
@@ -883,18 +1578,81 @@ def fold_text(texto: str) -> str:
     return "".join(c for c in d if not unicodedata.combining(c))
 
 
+_SEARCH_GRADE_RE = re.compile(r"^(<=|>=|<|>|=)(\d+(?:[.,]\d+)?)$")
+
+GRID_SORTS = (
+    ("default", "Folder & name"),
+    ("grade_desc", "Grade (high \u2192 low)"),
+    ("grade_asc", "Grade (low \u2192 high)"),
+    ("mtime_desc", "Modified (newest)"),
+    ("kind", "File type"),
+    ("random", "Random (shuffle)"),
+)
+
+
+def _shuffle_key(seed: int, path: str) -> bytes:
+    """Clave determinista para barajar la rejilla sin que puntuar o etiquetar
+    haga saltar de sitio las miniaturas."""
+    return hashlib.blake2b(
+        ("%d\0%s" % (seed, path)).encode("utf-8", "surrogateescape"),
+        digest_size=16,
+    ).digest()
+
+
 def search_terms(consulta: str) -> list[str]:
     return fold_text(consulta).split()
 
 
-def matches_search(path: str, terms: list[str]) -> bool:
-    """Todas las palabras, en cualquier orden, en el nombre del archivo o en el
-    de su carpeta (el alumno, cuando las entregas van una carpeta por alumno)."""
+def matches_search(path: str, terms: list[str], note: dict | None = None,
+                   *, edited: bool = False) -> bool:
+    """Todas las palabras, en cualquier orden, en el nombre del archivo, en el
+    de su carpeta o en su comentario; admite filtros rapidos (<5, >=8, =10,
+    ungraded/sinnota, graded/connota, edited/editada)."""
     if not terms:
         return True
-    carpeta, nombre = os.path.split(path)
-    texto = fold_text(os.path.basename(carpeta) + " " + nombre)
-    return all(t in texto for t in terms)
+    nota_val = note.get("grade") if isinstance(note, dict) else None
+    texto: str | None = None
+    for raw in terms:
+        t = fold_text(raw).strip()
+        if not t:
+            continue
+        m = _SEARCH_GRADE_RE.match(t)
+        if m:
+            if nota_val is None:
+                return False
+            op, num = m.group(1), float(m.group(2).replace(",", "."))
+            if op == "<" and not (nota_val < num):
+                return False
+            if op == "<=" and not (nota_val <= num):
+                return False
+            if op == ">" and not (nota_val > num):
+                return False
+            if op == ">=" and not (nota_val >= num):
+                return False
+            if op == "=" and not (abs(nota_val - num) < 1e-6):
+                return False
+            continue
+        if t in ("ungraded", "sinnota"):
+            if nota_val is not None:
+                return False
+            continue
+        if t in ("graded", "connota"):
+            if nota_val is None:
+                return False
+            continue
+        if t in ("edited", "editada"):
+            if not edited:
+                return False
+            continue
+        if texto is None:
+            carpeta, nombre = os.path.split(path)
+            partes = [os.path.basename(carpeta), nombre]
+            if isinstance(note, dict) and note.get("comment"):
+                partes.append(str(note["comment"]))
+            texto = fold_text(" ".join(partes))
+        if t not in texto:
+            return False
+    return True
 
 
 def natural_key(s: str):
@@ -937,12 +1695,13 @@ def scan_folder(folder: str, recursive: bool, exts: set[str]) -> list[str]:
             for root, dirs, files in os.walk(folder):
                 dirs[:] = sorted(d for d in dirs if not d.startswith("."))
                 for f in files:
-                    if os.path.splitext(f)[1].lower() in exts:
+                    if not f.startswith(".") and os.path.splitext(f)[1].lower() in exts:
                         out.append(canon_path(os.path.join(root, f)))
         else:
             with os.scandir(folder) as it:
                 for e in it:
-                    if e.is_file() and os.path.splitext(e.name)[1].lower() in exts:
+                    if not e.name.startswith(".") and e.is_file() \
+                            and os.path.splitext(e.name)[1].lower() in exts:
                         out.append(canon_path(e.path))
     except OSError:
         return []
@@ -952,11 +1711,10 @@ def scan_folder(folder: str, recursive: bool, exts: set[str]) -> list[str]:
 
 
 def build_tree(root: str, exts: set[str], tipos: dict | None = None) -> dict:
-    """Recorre 'root' una sola vez y devuelve el arbol de subcarpetas.
+    """Recorre 'root' una sola vez (top-down con os.scandir) y devuelve el arbol.
 
-    Cada nodo: {path, name, own (imagenes propias), total (con subcarpetas),
-    children}. Se omiten las carpetas ocultas y las que no tienen ninguna
-    imagen ni arriba ni abajo, para no llenar la columna de ruido.
+    Cada nodo: {path, name, exists, own, total, files_own, children}. Poda
+    carpetas ocultas antes de entrar y omite archivos ocultos y ramas vacias.
 
     Con tipos ({tipo: extensiones}) cada nodo lleva ademas kinds_own y kinds:
     cuantos archivos de cada tipo tiene, propios y con subcarpetas, ESTEN O NO
@@ -966,49 +1724,129 @@ def build_tree(root: str, exts: set[str], tipos: dict | None = None) -> dict:
     tipos = tipos or {}
     de_que = {e: t for t, es in tipos.items() for e in es}
     root = canon_path(os.path.normpath(root))
-    nodes: dict[str, dict] = {}
-    try:
-        walker = os.walk(root, topdown=False, onerror=None)
-        for dirpath, dirnames, filenames in walker:
-            dirpath = canon_path(os.path.normpath(dirpath))
-            rel = os.path.relpath(dirpath, root)
-            if rel != "." and any(part.startswith(".")
-                                  for part in rel.split(os.sep)):
-                continue                       # dentro de una carpeta oculta
-            own = 0
-            suyos = dict.fromkeys(tipos, 0)
-            for f in filenames:
-                ext = os.path.splitext(f)[1].lower()
-                if ext in exts:
-                    own += 1
-                if ext in de_que:
-                    suyos[de_que[ext]] += 1
-            todos = dict(suyos)
-            children = []
-            for d in sorted(dirnames, key=natural_key):
-                if d.startswith("."):
-                    continue
-                kid = nodes.get(os.path.join(dirpath, canon_path(d)))
-                if kid:
-                    for t, cuantos in kid["kinds"].items():     # tambien las que no salen
-                        todos[t] += cuantos
-                if kid and kid["total"]:
-                    children.append(kid)
-            nodes[dirpath] = {
-                "path": dirpath,
-                "name": os.path.basename(dirpath) or dirpath,
-                "own": own,
-                "total": own + sum(k["total"] for k in children),
-                "children": children,
-                "kinds_own": suyos,
-                "kinds": todos,
-            }
-    except OSError:
-        pass
-    return nodes.get(root, {"path": root, "name": os.path.basename(root) or root,
-                            "own": 0, "total": 0, "children": [],
-                            "kinds_own": dict.fromkeys(tipos, 0),
-                            "kinds": dict.fromkeys(tipos, 0)})
+
+    def _scan(dirpath: str) -> dict | None:
+        files_own: list[str] = []
+        suyos = dict.fromkeys(tipos, 0)
+        subdirs: list[str] = []
+        try:
+            with os.scandir(dirpath) as it:
+                for e in it:
+                    name = e.name
+                    if name.startswith("."):
+                        continue               # poda carpetas y archivos ocultos antes de bajar
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            subdirs.append(canon_path(e.path))
+                        elif e.is_file(follow_symlinks=True):
+                            ext = os.path.splitext(name)[1].lower()
+                            if ext in exts:
+                                files_own.append(canon_path(e.path))
+                            if ext in de_que:
+                                suyos[de_que[ext]] += 1
+                    except OSError:
+                        continue
+        except OSError:
+            return None
+        files_own.sort(key=lambda p: natural_key(os.path.basename(p)))
+        todos = dict(suyos)
+        children: list[dict] = []
+        subdirs.sort(key=lambda p: natural_key(os.path.basename(p)))
+        for dpath in subdirs:
+            kid = _scan(dpath)
+            if kid is None:
+                continue
+            for t, cuantos in kid["kinds"].items():     # tambien las que no salen
+                todos[t] += cuantos
+            if kid["total"]:
+                children.append(kid)
+        own = len(files_own)
+        return {
+            "path": dirpath,
+            "name": os.path.basename(dirpath) or dirpath,
+            "exists": True,
+            "own": own,
+            "total": own + sum(k["total"] for k in children),
+            "files_own": files_own,
+            "children": children,
+            "kinds_own": suyos,
+            "kinds": todos,
+        }
+
+    nodo = _scan(root)
+    if nodo is None:
+        return {
+            "path": root,
+            "name": os.path.basename(root) or root,
+            "exists": os.path.isdir(root),
+            "own": 0,
+            "total": 0,
+            "files_own": [],
+            "children": [],
+            "kinds_own": dict.fromkeys(tipos, 0),
+            "kinds": dict.fromkeys(tipos, 0),
+        }
+    return nodo
+
+
+def _collect_node_files(node: dict, recursive: bool) -> list[str]:
+    """Recolecta las rutas de archivos ya cacheadas en un nodo de build_tree."""
+    if not recursive or not node.get("children"):
+        return list(node.get("files_own") or ())
+    out: list[str] = []
+    pila = [node]
+    while pila:
+        n = pila.pop()
+        out.extend(n.get("files_own") or ())
+        pila.extend(reversed(n.get("children") or ()))
+    out.sort(key=lambda p: (natural_key(os.path.dirname(p)),
+                            natural_key(os.path.basename(p))))
+    return out
+
+
+_MISSING = object()
+
+
+def _share_dict(live: dict, prev: dict | None) -> dict:
+    """Copia un dict reutilizando subarboles congelados sin cambios (structural sharing).
+
+    Ningun valor devuelto comparte referencia con 'live', asi mutar 'live' in-place
+    nunca corrompe snapshots previos.
+    """
+    if prev is not None and prev is not live and len(prev) == len(live) and prev == live:
+        return prev
+    out = {}
+    if prev:
+        for k, v in live.items():
+            pv = prev.get(k, _MISSING)
+            out[k] = pv if (pv is not _MISSING and pv is not v and pv == v) else copy.deepcopy(v)
+    else:
+        for k, v in live.items():
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def _restore_dict(live: dict, snap: dict) -> dict:
+    """Restaura un dict desde un snapshot sin crear aliasing con 'snap'."""
+    if live is not snap and len(live) == len(snap) and live == snap:
+        return live
+    out = {}
+    for k, v in snap.items():
+        lv = live.get(k, _MISSING)
+        out[k] = lv if (lv is not _MISSING and lv is not v and lv == v) else copy.deepcopy(v)
+    return out
+
+
+def _share_value(live, prev):
+    if prev is not None and prev is not live and prev == live:
+        return prev
+    return copy.deepcopy(live)
+
+
+def _restore_value(live, snap):
+    if live is not snap and live == snap:
+        return live
+    return copy.deepcopy(snap)
 
 
 def reordered(order: list, moved: list, target, below: bool) -> list:
@@ -1024,6 +1862,208 @@ def reordered(order: list, moved: list, target, below: bool) -> list:
         return rest + moved
     i = rest.index(target) + (1 if below else 0)
     return rest[:i] + moved + rest[i:]
+
+
+# --------------------------------------------------------------------------- #
+#  Carpetas virtuales (solo dentro de DriloBoard, sin tocar Finder/disco).
+#  Cada una: {"id": "vfolder:...", "name": str, "color": str, "items": [str|dict]}
+#  En items van rutas de carpetas reales (str) o subcarpetas virtuales (dict).
+# --------------------------------------------------------------------------- #
+VFOLDER_PREFIX = "vfolder:"
+
+
+def is_virtual_folder(key) -> bool:
+    return isinstance(key, str) and key.startswith(VFOLDER_PREFIX)
+
+
+def new_vfolder_id() -> str:
+    return VFOLDER_PREFIX + new_layer_id()
+
+
+def iter_vfolders(vfolders: list, depth: int = 0):
+    for vf in vfolders:
+        if isinstance(vf, dict):
+            yield vf, depth
+            sub = [x for x in vf.get("items") or [] if isinstance(x, dict)]
+            yield from iter_vfolders(sub, depth + 1)
+
+
+def find_vfolder(vfolders: list, vid: str) -> dict | None:
+    for vf, _ in iter_vfolders(vfolders):
+        if vf.get("id") == vid:
+            return vf
+    return None
+
+
+def locate_vfolder_item(vfolders: list, key: str):
+    """Busca key (id de carpeta virtual o ruta real) dentro de vfolders.
+    Devuelve (lista_items, indice, padre_vf_o_None) o None."""
+    for i, item in enumerate(vfolders):
+        if isinstance(item, dict):
+            if item.get("id") == key:
+                return vfolders, i, None
+            res = _locate_in_vf(item, key)
+            if res is not None:
+                return res
+        elif isinstance(item, str) and item == key:
+            return vfolders, i, None
+    return None
+
+
+def _locate_in_vf(parent: dict, key: str):
+    items = parent.get("items") or []
+    for i, item in enumerate(items):
+        if isinstance(item, dict):
+            if item.get("id") == key:
+                return items, i, parent
+            res = _locate_in_vf(item, key)
+            if res is not None:
+                return res
+        elif isinstance(item, str) and item == key:
+            return items, i, parent
+    return None
+
+
+def vfolder_contains(vf: dict, key: str) -> bool:
+    """Dice si key es vf o cuelga de vf a cualquier profundidad."""
+    if vf.get("id") == key:
+        return True
+    for item in vf.get("items") or []:
+        if isinstance(item, dict):
+            if vfolder_contains(item, key):
+                return True
+        elif isinstance(item, str) and item == key:
+            return True
+    return False
+
+
+def vfolder_real_folders(vf: dict) -> list[str]:
+    """Rutas reales dentro de vf y sus subcarpetas virtuales, en orden sin duplicados."""
+    out, seen = [], set()
+
+    def walk(grupo):
+        for item in grupo.get("items") or []:
+            if isinstance(item, dict):
+                walk(item)
+            elif isinstance(item, str) and item not in seen:
+                seen.add(item)
+                out.append(item)
+    walk(vf)
+    return out
+
+
+def all_vfolder_real_folders(vfolders: list) -> set[str]:
+    seen = set()
+    for vf, _ in iter_vfolders(vfolders):
+        for item in vf.get("items") or []:
+            if isinstance(item, str):
+                seen.add(item)
+    return seen
+
+
+def clean_virtual_folders(crudo, valid_folders: set[str] | None = None,
+                          raiz: str | None = None) -> list[dict]:
+    """Limpia carpetas virtuales leidas de json (y convierte rutas portables si hay raiz)."""
+    if not isinstance(crudo, list):
+        return []
+    vistos_id: set[str] = set()
+    vistas_rutas: set[str] = set()
+
+    def limpia_uno(d) -> dict | None:
+        if not isinstance(d, dict):
+            return None
+        name = d.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return None
+        vid = d.get("id")
+        if not isinstance(vid, str) or not vid.startswith(VFOLDER_PREFIX) or vid in vistos_id:
+            vid = new_vfolder_id()
+        vistos_id.add(vid)
+        color = d.get("color")
+        color = color if isinstance(color, str) and color and QColor(color).isValid() else ""
+        items = []
+        for it in d.get("items") or []:
+            if isinstance(it, dict):
+                sub = limpia_uno(it)
+                if sub is not None:
+                    items.append(sub)
+            elif isinstance(it, str) and it:
+                ruta = canon_path(from_portable(it, raiz) if raiz is not None else it)
+                if ruta in vistas_rutas:
+                    continue
+                if valid_folders is not None and ruta not in valid_folders:
+                    continue
+                vistas_rutas.add(ruta)
+                items.append(ruta)
+        return {"id": vid, "name": name.strip(), "color": color, "items": items}
+
+    out = []
+    for elem in crudo:
+        vf = limpia_uno(elem)
+        if vf is not None:
+            out.append(vf)
+    return out
+
+
+def export_virtual_folders(vfolders: list[dict], raiz: str) -> list[dict]:
+    def conv(vf: dict) -> dict:
+        return {
+            "id": vf["id"],
+            "name": vf["name"],
+            "color": vf.get("color") or "",
+            "items": [conv(it) if isinstance(it, dict) else to_portable(it, raiz)
+                      for it in vf.get("items") or []],
+        }
+    return [conv(vf) for vf in vfolders if isinstance(vf, dict)]
+
+
+def merge_virtual_folders(mias: list[dict], nuevas: list[dict]) -> list[dict]:
+    """Funde dos listas de carpetas virtuales sin duplicar ids ni rutas ya agrupadas."""
+    out = copy.deepcopy(mias)
+    vistos_id = {vf["id"] for vf, _ in iter_vfolders(out)}
+    vistas_rutas = all_vfolder_real_folders(out)
+
+    def filtrar(vf: dict) -> dict | None:
+        if vf["id"] in vistos_id:
+            return None
+        vistos_id.add(vf["id"])
+        items = []
+        for it in vf.get("items") or []:
+            if isinstance(it, dict):
+                sub = filtrar(it)
+                if sub is not None:
+                    items.append(sub)
+            elif isinstance(it, str) and it not in vistas_rutas:
+                vistas_rutas.add(it)
+                items.append(it)
+        return {"id": vf["id"], "name": vf["name"], "color": vf.get("color") or "",
+                "items": items}
+
+    for vf in nuevas:
+        res = filtrar(vf)
+        if res is not None:
+            out.append(res)
+    return out
+
+
+def clean_folder_colors(crudo, raiz: str | None = None) -> dict[str, str]:
+    if not isinstance(crudo, dict):
+        return {}
+    out = {}
+    for k, v in crudo.items():
+        if not isinstance(k, str) or not k or not isinstance(v, str) or not v:
+            continue
+        if not QColor(v).isValid():
+            continue
+        clave = k if is_virtual_folder(k) else canon_path(
+            from_portable(k, raiz) if raiz is not None else k)
+        out[clave] = QColor(v).name()
+    return out
+
+
+def export_folder_colors(colors: dict[str, str], raiz: str) -> dict[str, str]:
+    return {(k if is_virtual_folder(k) else to_portable(k, raiz)): v
+            for k, v in colors.items() if v}
 
 
 # --------------------------------------------------------------------------- #
@@ -1332,17 +2372,42 @@ def shape_hardness(forma: dict) -> int:
         return 100
 
 
+SOFT_CACHE_MAX_BYTES = 48 * 1024 * 1024
+SOFT_CACHE_MAX_ITEMS = 64
+_SOFT_CACHE: OrderedDict[tuple, tuple[QImage, QPoint, int]] = OrderedDict()
+_SOFT_CACHE_BYTES = 0
+_SOFT_CACHE_LOCK = threading.Lock()
+
+
 def soft_layer(forma: dict, t: QTransform, area: QRect):
     """Un trazo con el borde blando, como un pincel: pasadas del borde hacia
     dentro, cada una mas estrecha y mas opaca, que se pisan (modo Source). Con
     dureza 100 todo es nucleo; con 0, el degradado va del centro al borde.
     Devuelve (imagen, esquina) en coordenadas de lo que se ve, o None. La
     opacidad de la capa se aplica al pegarla."""
+    global _SOFT_CACHE_BYTES
     estira = math.sqrt(abs(t.determinant())) or 1.0
     h = shape_hardness(forma) / 100
     caja = t.mapRect(shape_box(forma)).toAlignedRect().adjusted(-3, -3, 3, 3).intersected(area)
     if caja.width() < 2 or caja.height() < 2:
         return None
+    cache_key = None
+    try:
+        cache_key = (
+            json.dumps(forma, sort_keys=True, separators=(",", ":")),
+            round(t.m11(), 4), round(t.m12(), 4),
+            round(t.m21(), 4), round(t.m22(), 4),
+            round(t.dx(), 4), round(t.dy(), 4),
+            area.x(), area.y(), area.width(), area.height(),
+        )
+    except (TypeError, ValueError):
+        cache_key = None
+    if cache_key is not None:
+        with _SOFT_CACHE_LOCK:
+            hit = _SOFT_CACHE.get(cache_key)
+            if hit is not None:
+                _SOFT_CACHE.move_to_end(cache_key)
+                return hit[0], QPoint(hit[1])
     capa = QImage(caja.size(), QImage.Format.Format_ARGB32_Premultiplied)
     capa.fill(Qt.GlobalColor.transparent)
     q = QPainter(capa)
@@ -1359,38 +2424,53 @@ def soft_layer(forma: dict, t: QTransform, area: QRect):
         q.setTransform(t, True)
         paint_shape(q, dict(forma, alpha=255, opacidad=100, dureza=100))
         q.end()
-        return _blur(capa, radio), caja.topLeft()
-    g = max(0.1, float(forma.get("grosor", 4)))
-    nucleo = g * h
-    pasos = int(max(3, min(32, (g - nucleo) / 2 * estira)))
-    path = shape_path(forma)
-    if forma.get("relleno"):
-        relleno = QColor(color)
-        relleno.setAlpha(85)
-        q.fillPath(path, relleno)
-    q.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-    q.setBrush(Qt.BrushStyle.NoBrush)
-    con_presion = shape_pressure(forma) is not None
+        capa = _blur(capa, radio)
+    else:
+        g = max(0.1, float(forma.get("grosor", 4)))
+        nucleo = g * h
+        pasos = int(max(3, min(32, (g - nucleo) / 2 * estira)))
+        path = shape_path(forma)
+        if forma.get("relleno"):
+            relleno = QColor(color)
+            relleno.setAlpha(85)
+            q.fillPath(path, relleno)
+        q.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        q.setBrush(Qt.BrushStyle.NoBrush)
+        con_presion = shape_pressure(forma) is not None
 
-    def pasada(c: QColor, ancho: float):
-        if con_presion:                     # grosor variable: se rellena su contorno
-            q.fillPath(pressure_outline(forma, ancho), c)
-            return
-        pen = QPen(c, ancho)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        q.setPen(pen)
-        q.drawPath(path)
+        def pasada(c: QColor, ancho: float):
+            if con_presion:                 # grosor variable: se rellena su contorno
+                q.fillPath(pressure_outline(forma, ancho), c)
+                return
+            pen = QPen(c, ancho)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            q.setPen(pen)
+            q.drawPath(path)
 
-    for k in range(1, pasos + 1):
-        ancho = g - (g - nucleo) * (k - 1) / pasos
-        c = QColor(color)
-        c.setAlpha(round(255 * k / pasos))
-        pasada(c, max(0.1, ancho))
-    if nucleo >= 0.5:
-        pasada(QColor(color), nucleo)
-    q.end()
-    return capa, caja.topLeft()
+        for k in range(1, pasos + 1):
+            ancho = g - (g - nucleo) * (k - 1) / pasos
+            c = QColor(color)
+            c.setAlpha(round(255 * k / pasos))
+            pasada(c, max(0.1, ancho))
+        if nucleo >= 0.5:
+            pasada(QColor(color), nucleo)
+        q.end()
+    esquina = caja.topLeft()
+    if cache_key is not None:
+        nbytes = capa.sizeInBytes()
+        if nbytes <= SOFT_CACHE_MAX_BYTES:
+            with _SOFT_CACHE_LOCK:
+                viejo = _SOFT_CACHE.pop(cache_key, None)
+                if viejo is not None:
+                    _SOFT_CACHE_BYTES -= viejo[2]
+                _SOFT_CACHE[cache_key] = (capa, QPoint(esquina), nbytes)
+                _SOFT_CACHE_BYTES += nbytes
+                while (len(_SOFT_CACHE) > SOFT_CACHE_MAX_ITEMS
+                       or _SOFT_CACHE_BYTES > SOFT_CACHE_MAX_BYTES) and _SOFT_CACHE:
+                    _k, exp = _SOFT_CACHE.popitem(last=False)
+                    _SOFT_CACHE_BYTES -= exp[2]
+    return capa, esquina
 
 
 def paint_shape(p: QPainter, forma: dict):
@@ -1729,6 +2809,32 @@ def is_empty_edit(edit: dict | None) -> bool:
     return all(edit.get(k, v) == v for k, v in d.items())
 
 
+EDIT_ADJUST_KEYS = ("gray", "bright", "contrast", "hue", "sat", "light", "blur")
+EDIT_GEOMETRY_KEYS = ("rot", "angle", "flip_h", "flip_v", "crop", "pad", "resize")
+
+
+def extract_edit_parts(edit: dict | None, mode: str = "all") -> dict:
+    """Extrae las claves de una receta de edicion segun el modo:
+    'all' (receta entera), 'adjust' (solo color/luz/desenfoque) o
+    'geometry' (solo rotacion, volteo, recorte, relleno y tamano)."""
+    base = dict(empty_edit(), **(edit or {}))
+    if mode == "adjust":
+        claves = EDIT_ADJUST_KEYS
+    elif mode == "geometry":
+        claves = EDIT_GEOMETRY_KEYS
+    else:
+        claves = tuple(empty_edit().keys())
+    return {k: copy.deepcopy(base[k]) for k in claves}
+
+
+def merge_edit_paste(base: dict | None, copied: dict, mode: str = "all") -> dict:
+    """Mezcla la receta copiada sobre 'base' segun el modo ('all', 'adjust' o
+    'geometry'), sin mutar ninguno de los dos diccionarios."""
+    out = copy.deepcopy(dict(empty_edit(), **(base or {})))
+    out.update(extract_edit_parts(copied, mode))
+    return out
+
+
 def edit_signature(edit: dict | None) -> str:
     if is_empty_edit(edit):
         return ""
@@ -1747,13 +2853,32 @@ def edit_signature(edit: dict | None) -> str:
 def _brightness_contrast(img: QImage, bright: int, contrast: int) -> QImage:
     """Tabla de 256 entradas aplicada de golpe: en Python pixel a pixel no vale."""
     img = img.convertToFormat(QImage.Format.Format_RGB32)
+    w, h = img.width(), img.height()
+    if w <= 0 or h <= 0:
+        return img
     k = (contrast + 100) / 100.0            # -100 -> plano, +100 -> el doble
     off = bright * 2.55
+    if np is not None:
+        lut = np.fromiter(
+            (min(255, max(0, int((i - 127.5) * k + 127.5 + off))) for i in range(256)),
+            dtype=np.uint8, count=256,
+        )
+        out = QImage(w, h, QImage.Format.Format_RGB32)
+        src_bpl, dst_bpl = img.bytesPerLine(), out.bytesPerLine()
+        src = np.frombuffer(img.constBits(), np.uint8, count=h * src_bpl).reshape(h, src_bpl)
+        dst = np.frombuffer(out.bits(), np.uint8, count=h * dst_bpl).reshape(h, dst_bpl)
+        if src_bpl == dst_bpl == w * 4:
+            np.take(lut, src, out=dst)
+            dst[:, 3::4] = 255
+        else:
+            np.take(lut, src[:, :w * 4], out=dst[:, :w * 4])
+            dst[:, 3:w * 4:4] = 255
+        return out
     tabla = bytes(min(255, max(0, int((i - 127.5) * k + 127.5 + off)))
                   for i in range(256))
     datos = bytes(img.constBits()).translate(tabla)
     # en RGB32 el cuarto byte se ignora al pintar, asi que traducirlo es inocuo
-    return QImage(datos, img.width(), img.height(), img.bytesPerLine(),
+    return QImage(datos, w, h, img.bytesPerLine(),
                   QImage.Format.Format_RGB32).copy()
 
 
@@ -1766,8 +2891,12 @@ def _hsl_adjust(img: QImage, hue: int, sat: int, light: int) -> QImage:
         return img
     img = img.convertToFormat(QImage.Format.Format_RGB32)
     w, h = img.width(), img.height()
-    a = np.frombuffer(bytes(img.constBits()), np.uint8).reshape(h, -1, 4).copy()
-    rgb = a[:, :w, 2::-1].astype(np.float32)          # la memoria es B,G,R,A
+    if w <= 0 or h <= 0:
+        return img
+    src_bpl = img.bytesPerLine()
+    src = np.frombuffer(img.constBits(), np.uint8, count=h * src_bpl).reshape(h, src_bpl)
+    src_px = src[:, :w * 4].reshape(h, w, 4)
+    rgb = src_px[:, :, 2::-1].astype(np.float32)      # la memoria es B,G,R,A
     s = 1.0 + sat / 100.0
     lum = np.array([[0.213, 0.715, 0.072]] * 3, np.float32)
     msat = s * np.eye(3, dtype=np.float32) + (1 - s) * lum
@@ -1777,14 +2906,19 @@ def _hsl_adjust(img: QImage, hue: int, sat: int, light: int) -> QImage:
         [.213 - c * .213 + n * .143, .715 + c * .285 + n * .140, .072 - c * .072 - n * .283],
         [.213 - c * .213 - n * .787, .715 - c * .715 + n * .715, .072 + c * .928 + n * .072],
     ], np.float32)
-    out = rgb @ (mhue @ msat).T
+    res = rgb @ (mhue @ msat).T
     if light > 0:
-        out += (255 - out) * (light / 100.0)
+        res += (255 - res) * (light / 100.0)
     elif light < 0:
-        out *= 1 + light / 100.0
-    a[:, :w, :3] = np.clip(out, 0, 255).astype(np.uint8)[:, :, ::-1]
-    return QImage(a.tobytes(), w, h, a.shape[1] * 4,
-                  QImage.Format.Format_RGB32).copy()
+        res *= 1 + light / 100.0
+    np.clip(res, 0, 255, out=res)
+    out = QImage(w, h, QImage.Format.Format_RGB32)
+    dst_bpl = out.bytesPerLine()
+    dst = np.frombuffer(out.bits(), np.uint8, count=h * dst_bpl).reshape(h, dst_bpl)
+    dst_px = dst[:, :w * 4].reshape(h, w, 4)
+    dst_px[:, :, :3] = res[:, :, ::-1].astype(np.uint8)
+    dst_px[:, :, 3] = 255
+    return out
 
 
 def _blur(img: QImage, radio: int) -> QImage:
@@ -1836,14 +2970,22 @@ def apply_edit(img: QImage, edit: dict | None) -> QImage:
     if crop:
         img = crop_canvas(img, crop, edit.get("pad"))
     rot = edit.get("rot", 0) % 360
-    if rot:
-        img = img.transformed(QTransform().rotate(rot),
-                              Qt.TransformationMode.SmoothTransformation)
-    if edit.get("flip_h") or edit.get("flip_v"):
-        img = img.transformed(
-            QTransform().scale(-1 if edit.get("flip_h") else 1,
-                               -1 if edit.get("flip_v") else 1),
-            Qt.TransformationMode.SmoothTransformation)
+    fh, fv = bool(edit.get("flip_h")), bool(edit.get("flip_v"))
+    if rot or fh or fv:
+        if rot in (0, 90, 180, 270):
+            t = QTransform()
+            if rot:
+                t = t * QTransform().rotate(rot)
+            if fh or fv:
+                t = t * QTransform().scale(-1 if fh else 1, -1 if fv else 1)
+            img = img.transformed(t, Qt.TransformationMode.FastTransformation)
+        else:
+            img = img.transformed(QTransform().rotate(rot),
+                                  Qt.TransformationMode.SmoothTransformation)
+            if fh or fv:
+                img = img.transformed(
+                    QTransform().scale(-1 if fh else 1, -1 if fv else 1),
+                    Qt.TransformationMode.FastTransformation)
     # gris, brillo y contraste trabajan sin transparencia: se aparta y se
     # devuelve despues, o las esquinas de una imagen girada saldrian negras
     alfa = None
@@ -2091,6 +3233,243 @@ def write_notes_csv(filas: list[dict], destino: str):
                        + [r.get("rubric", "").replace("\n", "; ")] * rubrica)
 
 
+def class_statistics(paths, notes: dict, groups: list[tuple[str, list[str]]],
+                     folder_grades: dict | None = None,
+                     folder_comments: dict | None = None,
+                     rubric_marks: dict | None = None,
+                     rubrics=None) -> dict:
+    """Resumen estadistico de la clase en vista: medias, mediana, desviacion,
+    aprobados, histograma 0-10, desglose por criterio de rubrica y una fila por
+    alumno lista para exportar al campus virtual."""
+    rutas = list(paths or ())
+    notes = notes or {}
+    grupos = list(groups or ())
+    folder_grades = folder_grades or {}
+    folder_comments = folder_comments or {}
+    rubric_marks = rubric_marks or {}
+
+    rub_by_id: dict[str, dict] = {}
+    if isinstance(rubrics, dict):
+        rub_by_id = rubrics
+    elif rubrics is not None:
+        fuente = getattr(rubrics, "rubrics", rubrics)
+        if isinstance(fuente, (list, tuple)):
+            rub_by_id = {r["id"]: r for r in fuente if isinstance(r, dict) and r.get("id")}
+
+    def _nota_de(p: str) -> float | None:
+        n = notes.get(p)
+        if isinstance(n, dict) and n.get("grade") is not None:
+            return float(n["grade"])
+        return None
+
+    def _rubrica_texto(destino: str) -> str:
+        m = rubric_marks.get(destino)
+        if not isinstance(m, dict):
+            return ""
+        rub = rub_by_id.get(m.get("rubric") or "")
+        return rubric_lines(rub, m.get("levels") or {}, con_texto=False) if rub else ""
+
+    files = len(rutas)
+    graded_files = sum(1 for p in rutas if _nota_de(p) is not None)
+    ungraded_files = files - graded_files
+
+    student_rows: list[dict] = []
+    students_done = 0
+    grades: list[float] = []
+
+    for carpeta, ps in grupos:
+        ps_list = list(ps)
+        notas_ps = [g for g in (_nota_de(p) for p in ps_list) if g is not None]
+        fg = folder_grades.get(carpeta)
+        if fg is not None:
+            nota_al = float(fg)
+            grades.append(nota_al)
+        elif notas_ps:
+            nota_al = round(sum(notas_ps) / len(notas_ps), 2)
+            grades.extend(notas_ps)
+        else:
+            nota_al = None
+
+        if ps_list and (len(notas_ps) == len(ps_list) or fg is not None):
+            students_done += 1
+
+        comentarios_arch = []
+        for p in ps_list:
+            c = ((notes.get(p) or {}).get("comment") or "").strip()
+            if c:
+                comentarios_arch.append(
+                    "%s: %s" % (os.path.basename(p), c) if len(ps_list) > 1 else c
+                )
+
+        rub_txt = _rubrica_texto(carpeta)
+        if not rub_txt:
+            trozos_rub = []
+            for p in ps_list:
+                rt = _rubrica_texto(p)
+                if rt:
+                    trozos_rub.append(
+                        "[%s] %s" % (os.path.basename(p), rt.replace("\n", "; "))
+                        if len(ps_list) > 1 else rt
+                    )
+            rub_txt = "\n".join(trozos_rub)
+
+        student_rows.append({
+            "student": os.path.basename(os.path.normpath(carpeta)) or carpeta,
+            "folder": carpeta,
+            "grade": nota_al,
+            "graded_files": len(notas_ps),
+            "total_files": len(ps_list),
+            "general_comment": (folder_comments.get(carpeta) or "").strip(),
+            "file_comments": "\n".join(comentarios_arch),
+            "rubric": rub_txt,
+        })
+
+    if not grupos and rutas:
+        grades = [g for g in (_nota_de(p) for p in rutas) if g is not None]
+
+    bins = [0] * 10
+    for g in grades:
+        idx = min(9, max(0, int(math.floor(g))))
+        bins[idx] += 1
+
+    if grades:
+        orden = sorted(grades)
+        n = len(orden)
+        media_raw = sum(orden) / n
+        mid = n // 2
+        mediana = orden[mid] if n % 2 else (orden[mid - 1] + orden[mid]) / 2.0
+        var = sum((x - media_raw) ** 2 for x in orden) / n
+        passed = sum(1 for g in orden if g >= 5.0)
+        failed = n - passed
+        avg_v = round(media_raw, 2)
+        med_v = round(mediana, 2)
+        min_v = orden[0]
+        max_v = orden[-1]
+        stdev_v = round(math.sqrt(var), 2)
+        pass_rate = round(100.0 * passed / n, 1)
+    else:
+        avg_v = med_v = min_v = max_v = stdev_v = pass_rate = None
+        passed = failed = 0
+
+    # estadisticas por criterio de rubrica en los destinos de esta vista
+    destinos: list[str] = []
+    vistos: set[str] = set()
+    for d in [c for c, _ in grupos] + rutas:
+        if d not in vistos:
+            vistos.add(d)
+            destinos.append(d)
+
+    crit_acc: dict[tuple[str, str], dict] = {}
+    crit_order: list[tuple[str, str]] = []
+    for d in destinos:
+        m = rubric_marks.get(d)
+        if not isinstance(m, dict):
+            continue
+        rid = m.get("rubric") or ""
+        niveles = m.get("levels") or {}
+        rub = rub_by_id.get(rid)
+        if not rub:
+            continue
+        for c in rub.get("criteria") or []:
+            cid = c.get("id")
+            lid = niveles.get(cid)
+            if not lid:
+                continue
+            lev = next((l for l in c.get("levels") or [] if l.get("id") == lid), None)
+            if lev is None:
+                continue
+            clave = (rid, cid)
+            if clave not in crit_acc:
+                crit_order.append(clave)
+                crit_acc[clave] = {
+                    "rubric": rub.get("name") or rid,
+                    "criterion": c.get("name") or cid,
+                    "weight": float(c.get("weight") or 0.0),
+                    "max_points": float(rubric_max(c)),
+                    "sum_points": 0.0,
+                    "count": 0,
+                    "levels": {
+                        (l.get("name") or l.get("id") or ""): 0
+                        for l in c.get("levels") or []
+                    },
+                }
+            acc = crit_acc[clave]
+            acc["sum_points"] += float(lev.get("points") or 0.0)
+            acc["count"] += 1
+            lname = lev.get("name") or lev.get("id") or ""
+            acc["levels"][lname] = acc["levels"].get(lname, 0) + 1
+
+    criteria: list[dict] = []
+    for clave in crit_order:
+        acc = crit_acc[clave]
+        cnt = acc["count"]
+        max_pts = acc["max_points"]
+        avg_pts = round(acc["sum_points"] / cnt, 2) if cnt else 0.0
+        avg_pct = round(100.0 * avg_pts / max_pts, 1) if max_pts > 0 else 0.0
+        criteria.append({
+            "rubric": acc["rubric"],
+            "criterion": acc["criterion"],
+            "weight": acc["weight"],
+            "count": cnt,
+            "avg_points": avg_pts,
+            "max_points": max_pts,
+            "avg_pct": avg_pct,
+            "levels": dict(acc["levels"]),
+        })
+
+    return {
+        "files": files,
+        "graded_files": graded_files,
+        "ungraded_files": ungraded_files,
+        "students": len(grupos),
+        "students_done": students_done,
+        "grades": grades,
+        "avg": avg_v,
+        "median": med_v,
+        "min": min_v,
+        "max": max_v,
+        "stdev": stdev_v,
+        "passed": passed,
+        "failed": failed,
+        "pass_rate": pass_rate,
+        "bins": bins,
+        "criteria": criteria,
+        "student_rows": student_rows,
+    }
+
+
+def write_lms_csv(student_rows: list[dict], destino: str):
+    """Exporta un resumen por alumno listo para importar al campus virtual
+    (Moodle, Blackboard, Canvas). Respeta el separador regional (';' con coma
+    decimal) y escribe UTF-8 con BOM."""
+    coma = QLocale().decimalPoint() == ","
+    rubrica = any((r.get("rubric") or "").strip() for r in student_rows)
+    with open(destino, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f, delimiter=";" if coma else ",")
+        w.writerow(
+            ["Student", "Grade", "Graded files", "Total files",
+             "General comment", "File comments", "Folder"]
+            + ["Rubric"] * rubrica
+        )
+        for r in student_rows:
+            g = "" if r.get("grade") is None else format_grade(r["grade"])
+            fc = r.get("file_comments", "")
+            if isinstance(fc, (list, tuple)):
+                fc = "\n".join(str(x) for x in fc if x)
+            w.writerow(
+                [
+                    r.get("student", ""),
+                    g.replace(".", ",") if coma else g,
+                    r.get("graded_files", 0),
+                    r.get("total_files", 0),
+                    r.get("general_comment", ""),
+                    fc,
+                    r.get("folder", ""),
+                ]
+                + [(r.get("rubric") or "").replace("\n", "; ")] * rubrica
+            )
+
+
 def notes_html(filas: list[dict], titulo: str, subtitulo: str, thumbs: list[QImage]) -> str:
     """El documento en el HTML que entiende QTextDocument, para el PDF."""
     def celda_nota(g):
@@ -2280,6 +3659,65 @@ def write_notes_docx(filas: list[dict], destino: str, titulo: str, subtitulo: st
 #  si se pide, el nombre, la nota y el comentario debajo.
 # --------------------------------------------------------------------------- #
 PDF_IMG_MAX = 2400                   # lado mayor de la imagen en el PDF, en px
+PDF_IMG_COMPACT = 1400               # lado mayor en modo compacto (Moodle/Blackboard)
+PDF_JPEG_COMPACT = 72                # calidad JPEG en modo compacto
+
+
+def _compact_pdf_image(img: QImage, lado: int = PDF_IMG_COMPACT,
+                       calidad: int = PDF_JPEG_COMPACT) -> QImage:
+    """Reduce resolucion y re-codifica a JPEG para aligerar mucho el peso del PDF."""
+    if img.isNull():
+        return img
+    if max(img.width(), img.height()) > lado:
+        img = img.scaled(lado, lado, Qt.AspectRatioMode.KeepAspectRatio,
+                         Qt.TransformationMode.SmoothTransformation)
+    buf = QBuffer()
+    buf.open(QBuffer.OpenModeFlag.WriteOnly)
+    if img.save(buf, "JPG", calidad):
+        rec = QImage.fromData(buf.data(), "JPG")
+        if not rec.isNull():
+            return rec
+    return img
+
+
+def _merge_rubric_comment(comment: str, rubric: str) -> str:
+    """Anade el desglose de rubrica al comentario sin duplicar lineas ya pegadas."""
+    comment = (comment or "").strip()
+    rubric = (rubric or "").strip()
+    if not rubric:
+        return comment
+    if not comment:
+        return rubric
+    faltan = [ln for ln in rubric.splitlines() if ln.strip() and ln.strip() not in comment]
+    if not faltan:
+        return comment
+    return comment + "\n\n" + "\n".join(faltan)
+
+
+def _wrap_pdf_lines(texto: str, fuente: QFont, device, ancho: int) -> list[str]:
+    """Parte 'texto' en lineas visuales que caben en 'ancho' sin perder caracteres."""
+    if not texto:
+        return []
+    ancho = max(1, int(ancho))
+    opt = QTextOption()
+    opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+    lineas: list[str] = []
+    for parrafo in texto.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if not parrafo:
+            lineas.append("")
+            continue
+        layout = QTextLayout(parrafo, fuente, device)
+        layout.setTextOption(opt)
+        layout.beginLayout()
+        while True:
+            ln = layout.createLine()
+            if not ln.isValid():
+                break
+            ln.setLineWidth(ancho)
+            ini = ln.textStart()
+            lineas.append(parrafo[ini:ini + ln.textLength()])
+        layout.endLayout()
+    return lineas
 
 
 def pdf_page_image(path: str, edit: dict | None, lado: int = PDF_IMG_MAX) -> QImage:
@@ -2372,54 +3810,270 @@ def before_after_image(antes: QImage, despues: QImage, rotulos=BEFORE_AFTER_LABE
 def write_selection_pdf(items: list[dict], destino: str, titulo: str, *,
                         show_name: bool = True, show_grade: bool = True,
                         show_comment: bool = True, images=None,
-                        before_after: bool = False, labels=BEFORE_AFTER_LABELS):
-    """items: {path, name, grade, comment}. 'images' da la imagen de cada uno
-    (por defecto, la editada); asi las pruebas no dependen de disco. Un hueco
-    (None) en 'images' es la imagen editada de ese archivo."""
+                        before_after: bool = False, labels=BEFORE_AFTER_LABELS,
+                        summary: dict | None = None, compact: bool = False):
+    """items: {path, name, grade, comment, rubric?}. 'images' da la imagen de
+    cada uno (por defecto, la editada); asi las pruebas no dependen de disco.
+    Un hueco (None) en 'images' es la imagen editada de ese archivo.
+    Con 'summary' ({student, grade, comment, rubric}) se anade una portada de
+    resumen antes de los archivos si tiene datos visibles. Con 'compact=True'
+    se reducen resolucion y calidad JPEG para aligerar el PDF."""
     writer = QPdfWriter(destino)
     writer.setTitle(titulo)
     writer.setCreator(APP_NAME)
     writer.setResolution(300)
     margen_mm = 12
-    painter = None
-    for n, it in enumerate(items):
-        img = images[n] if images and images[n] is not None else \
-            pdf_page_image(it["path"], it.get("edit"))
+    lay_port = QPageLayout(QPageSize(QPageSize.PageSizeId.A4),
+                           QPageLayout.Orientation.Portrait,
+                           QMarginsF(margen_mm, margen_mm, margen_mm, margen_mm),
+                           QPageLayout.Unit.Millimeter)
+    lay_land = QPageLayout(QPageSize(QPageSize.PageSizeId.A4),
+                           QPageLayout.Orientation.Landscape,
+                           QMarginsF(margen_mm, margen_mm, margen_mm, margen_mm),
+                           QPageLayout.Unit.Millimeter)
+    area_port = QRect(0, 0, lay_port.paintRectPixels(300).width(),
+                      lay_port.paintRectPixels(300).height())
+    area_land = QRect(0, 0, lay_land.paintRectPixels(300).width(),
+                      lay_land.paintRectPixels(300).height())
+
+    f_titulo, f_sub, f_sec = QFont(), QFont(), QFont()
+    f_titulo.setPointSizeF(18)
+    f_titulo.setBold(True)
+    f_sub.setPointSizeF(10)
+    f_sec.setPointSizeF(11)
+    f_sec.setBold(True)
+    f_nombre, f_texto, f_pie = QFont(), QFont(), QFont()
+    f_nombre.setPointSizeF(12)
+    f_nombre.setBold(True)
+    f_texto.setPointSizeF(11)
+    f_pie.setPointSizeF(8)
+
+    fm_titulo = QFontMetrics(f_titulo, writer)
+    fm_sub = QFontMetrics(f_sub, writer)
+    fm_sec = QFontMetrics(f_sec, writer)
+    fm_nombre = QFontMetrics(f_nombre, writer)
+    fm_texto = QFontMetrics(f_texto, writer)
+
+    pie = fm_texto.height()                              # hueco del numero de pagina
+    alto_nombre = int(fm_nombre.height() * 1.6)
+    linea_h = fm_texto.lineSpacing()
+    alto_sec = fm_sec.lineSpacing() + 10
+    alto_spacer = int(linea_h * 0.7)
+    alto_cab_cont = alto_nombre + 28                     # cabecera de pagina de continuacion
+    lado = PDF_IMG_COMPACT if compact else PDF_IMG_MAX
+
+    def _cargar_imagen(idx: int, it: dict) -> QImage:
+        img = images[idx] if images and images[idx] is not None else \
+            pdf_page_image(it["path"], it.get("edit"), lado)
         if before_after and not is_empty_edit(it.get("edit")) and is_image(it["path"]):
             # la original al lado, para que el alumno vea el cambio
-            img = before_after_image(pdf_page_image(it["path"], None), img, labels)
-        horizontal = img.width() > img.height() * 1.15
-        writer.setPageLayout(QPageLayout(
-            QPageSize(QPageSize.PageSizeId.A4),
-            QPageLayout.Orientation.Landscape if horizontal else QPageLayout.Orientation.Portrait,
-            QMarginsF(margen_mm, margen_mm, margen_mm, margen_mm), QPageLayout.Unit.Millimeter))
+            img = before_after_image(pdf_page_image(it["path"], None, lado), img, labels)
+        if compact:
+            img = _compact_pdf_image(img)
+        return img
+
+    def _partir_comentario(comentario: str, area: QRect, alto_linea: int):
+        """Devuelve (alto_pie, primera, bloques_continuacion) sin cortar lineas."""
+        if not comentario:
+            alto_pie = alto_linea
+            return alto_pie, [], []
+        lineas = _wrap_pdf_lines(comentario, f_texto, writer, area.width())
+        alto_coment = len(lineas) * linea_h
+        tope = int(area.height() * 0.35)
+        alto_pie = min(tope, alto_linea + alto_coment + 20)
+        espacio = alto_pie - alto_linea - 20
+        caben = max(1, espacio // linea_h)
+        if caben >= len(lineas):
+            return alto_pie, lineas, []
+        # ajusta el pie al numero entero de lineas para no dejar huecos ni medias lineas
+        alto_pie = alto_linea + 20 + caben * linea_h
+        primera = lineas[:caben]
+        resto = lineas[caben:]
+        por_pag = max(1, (area.height() - alto_cab_cont - pie - 24) // linea_h)
+        bloques = [resto[k:k + por_pag] for k in range(0, len(resto), por_pag)]
+        return alto_pie, primera, bloques
+
+    # --- 1. Paginas de resumen del alumno (si hay datos visibles)
+    paginas_resumen: list[dict] = []
+    if isinstance(summary, dict):
+        s_grade = summary.get("grade") if show_grade else None
+        s_comment = (summary.get("comment") or "").strip() if show_comment else ""
+        s_rub_raw = (summary.get("rubric") or "").strip() if show_comment else ""
+        s_rubric = "\n".join(ln for ln in s_rub_raw.splitlines()
+                             if ln.strip() and ln.strip() not in s_comment) if s_rub_raw else ""
+        if s_grade is not None or s_comment or s_rubric:
+            s_student = (summary.get("student") or "").strip() if show_name else ""
+            s_titulo = s_student or "Submission summary"
+            # altura ocupada por la cabecera en la primera pagina del resumen
+            y_cab = fm_titulo.height() + 12
+            if s_student:
+                y_cab += fm_sub.height() + 18
+            if s_grade is not None:
+                y_cab += alto_nombre + 22
+            y_cab += 36                                  # linea separadora + aire
+            # elementos del cuerpo (cabeceras de seccion, lineas y separadores)
+            elems: list[tuple[str, str]] = []
+            if s_comment:
+                elems.append(("heading", "General comment"))
+                for ln in _wrap_pdf_lines(s_comment, f_texto, writer, area_port.width()):
+                    elems.append(("line", ln))
+            if s_rubric:
+                if elems:
+                    elems.append(("spacer", ""))
+                elems.append(("heading", "Rubric"))
+                for ln in _wrap_pdf_lines(s_rubric, f_texto, writer, area_port.width()):
+                    elems.append(("line", ln))
+            y_lim = area_port.bottom() - pie - 24
+            actual: list[tuple[str, str]] = []
+            y = y_cab
+            es_primera = True
+            for tipo, txt in elems:
+                if not actual and tipo == "spacer":
+                    continue
+                h_el = alto_sec if tipo == "heading" else (
+                    alto_spacer if tipo == "spacer" else linea_h)
+                # evita dejar un titulo de seccion huerfano al final de la pagina
+                necesita = h_el + (linea_h if tipo == "heading" else 0)
+                if actual and y + necesita > y_lim:
+                    paginas_resumen.append({
+                        "first": es_primera, "student": s_student, "title": s_titulo,
+                        "grade": s_grade, "y_body": y_cab if es_primera else alto_cab_cont,
+                        "elems": actual,
+                    })
+                    actual = []
+                    es_primera = False
+                    y = alto_cab_cont
+                    if tipo == "spacer":
+                        continue
+                actual.append((tipo, txt))
+                y += h_el
+            paginas_resumen.append({
+                "first": es_primera, "student": s_student, "title": s_titulo,
+                "grade": s_grade, "y_body": y_cab if es_primera else alto_cab_cont,
+                "elems": actual,
+            })
+
+    # --- 2. Conteo previo para que el pie 'X / N' sea exacto sin cargar todo en RAM
+    precargadas: dict[int, QImage] = {}
+    planes_item: list[dict] = []
+    tope_min = int(area_land.height() * 0.35)
+    for n, it in enumerate(items):
+        nota = it.get("grade") if show_grade else None
+        comentario = _merge_rubric_comment(
+            it.get("comment") or "", it.get("rubric") or "") if show_comment else ""
+        nombre = (it.get("name") or "") if show_name else ""
+        alto_linea = alto_nombre if (nombre or nota is not None) else 0
+        extra = 0
+        if comentario:
+            l_est = _wrap_pdf_lines(comentario, f_texto, writer, area_port.width())
+            if alto_linea + len(l_est) * linea_h + 20 > tope_min:
+                # puede necesitar paginas de continuacion: medimos con la orientacion real
+                img = _cargar_imagen(n, it)
+                precargadas[n] = img
+                horiz = img.width() > img.height() * 1.15
+                _, _, bloques = _partir_comentario(
+                    comentario, area_land if horiz else area_port, alto_linea)
+                extra = len(bloques)
+        planes_item.append({"nota": nota, "comentario": comentario, "nombre": nombre,
+                            "alto_linea": alto_linea, "extra": extra})
+
+    total_paginas = len(paginas_resumen) + sum(1 + p["extra"] for p in planes_item)
+    if total_paginas == 0:
+        return
+
+    painter = None
+    pagina_num = 0
+
+    def _abrir_pagina(horizontal: bool) -> QRect:
+        nonlocal painter, pagina_num
+        writer.setPageLayout(lay_land if horizontal else lay_port)
         if painter is None:
             painter = QPainter(writer)
         else:
             writer.newPage()
-        area = QRect(0, 0, painter.device().width(), painter.device().height())
-        pie = painter.fontMetrics().height()                 # hueco del numero de pagina
-        nota = it.get("grade") if show_grade else None
-        comentario = (it.get("comment") or "").strip() if show_comment else ""
-        nombre = (it.get("name") or "") if show_name else ""
-        # --- el pie de la imagen: nombre y nota en una linea, comentario debajo
-        f_nombre, f_texto = QFont(), QFont()
-        f_nombre.setPointSizeF(12)
-        f_nombre.setBold(True)
-        f_texto.setPointSizeF(11)
+        pagina_num += 1
+        return QRect(0, 0, painter.device().width(), painter.device().height())
+
+    def _pintar_pie(area: QRect):
+        painter.setFont(f_pie)
+        painter.setPen(QColor("#888888"))
+        painter.drawText(QRect(area.left(), area.bottom() - pie, area.width(), pie),
+                         int(Qt.AlignmentFlag.AlignCenter), "%d / %d" % (pagina_num, total_paginas))
+
+    def _pintar_cab_cont(area: QRect, texto: str):
         painter.setFont(f_nombre)
-        alto_nombre = painter.fontMetrics().height() * 1.6
-        painter.setFont(f_texto)
-        flags = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
-                    | Qt.TextFlag.TextWordWrap)
-        alto_coment = 0
-        if comentario:
-            alto_coment = painter.boundingRect(
-                QRect(0, 0, area.width(), 10 ** 5), flags, comentario).height()
-        alto_linea = int(alto_nombre) if (nombre or nota is not None) else 0
-        tope = int(area.height() * 0.35)
-        alto_pie = min(tope, alto_linea + (alto_coment + 20 if comentario else 0))
-        hueco = int(painter.fontMetrics().height() * 0.8) if alto_pie else 0
+        painter.setPen(QColor("#444444"))
+        painter.drawText(QRect(area.left(), area.top(), area.width(), alto_nombre),
+                         int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                         fm_nombre.elidedText(texto, Qt.TextElideMode.ElideMiddle, area.width()))
+        painter.setPen(QPen(QColor("#dddddd"), 2))
+        y_sep = area.top() + alto_nombre + 8
+        painter.drawLine(area.left(), y_sep, area.right(), y_sep)
+
+    # --- 3. Pintar paginas de resumen
+    for pg in paginas_resumen:
+        area = _abrir_pagina(False)
+        if pg["first"]:
+            y = area.top()
+            painter.setFont(f_titulo)
+            painter.setPen(QColor("#1a1a1a"))
+            painter.drawText(
+                QRect(area.left(), y, area.width(), fm_titulo.height() + 4),
+                int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                fm_titulo.elidedText(pg["title"], Qt.TextElideMode.ElideRight, area.width()))
+            y += fm_titulo.height() + 12
+            if pg["student"]:
+                painter.setFont(f_sub)
+                painter.setPen(QColor("#666666"))
+                painter.drawText(QRect(area.left(), y, area.width(), fm_sub.height() + 4),
+                                 int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                                 "Submission summary")
+                y += fm_sub.height() + 18
+            if pg["grade"] is not None:
+                etiqueta = "Grade  %s / 10" % format_grade(pg["grade"])
+                painter.setFont(f_nombre)
+                ancho = fm_nombre.horizontalAdvance(etiqueta) + 56
+                badge = QRect(area.left(), y, ancho, alto_nombre)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(grade_color(pg["grade"])))
+                painter.drawRoundedRect(badge, 12, 12)
+                painter.setPen(QColor("white"))
+                painter.drawText(badge, int(Qt.AlignmentFlag.AlignCenter), etiqueta)
+                y += alto_nombre + 22
+            painter.setPen(QPen(QColor("#dddddd"), 2))
+            painter.drawLine(area.left(), y + 8, area.right(), y + 8)
+            y = pg["y_body"]
+        else:
+            _pintar_cab_cont(area, pg["title"] + " (continued)")
+            y = pg["y_body"]
+        for tipo, txt in pg["elems"]:
+            if tipo == "heading":
+                painter.setFont(f_sec)
+                painter.setPen(QColor("#444444"))
+                painter.drawText(QPoint(area.left(), y + fm_sec.ascent()), txt)
+                y += alto_sec
+            elif tipo == "spacer":
+                y += alto_spacer
+            else:
+                painter.setFont(f_texto)
+                painter.setPen(QColor("#222222"))
+                painter.drawText(QPoint(area.left(), y + fm_texto.ascent()), txt)
+                y += linea_h
+        _pintar_pie(area)
+
+    # --- 4. Pintar cada archivo (y sus paginas de continuacion si el comentario es largo)
+    for n, (it, plan) in enumerate(zip(items, planes_item)):
+        img = precargadas.pop(n, None)
+        if img is None:
+            img = _cargar_imagen(n, it)
+        horizontal = img.width() > img.height() * 1.15
+        area = _abrir_pagina(horizontal)
+        nota = plan["nota"]
+        comentario = plan["comentario"]
+        nombre = plan["nombre"]
+        alto_linea = plan["alto_linea"]
+        alto_pie, primera, bloques_cont = _partir_comentario(comentario, area, alto_linea)
+        hueco = int(fm_texto.height() * 0.8) if alto_pie else 0
         caja = QRect(area.left(), area.top(), area.width(),
                      area.height() - alto_pie - hueco - pie - 20)
         # --- la imagen, centrada en el resto de la pagina
@@ -2428,15 +4082,15 @@ def write_selection_pdf(items: list[dict], destino: str, titulo: str, *,
         x0 = caja.left() + (caja.width() - w) // 2
         y0 = caja.top() + (caja.height() - h) // 2 if not alto_pie else caja.top()
         painter.drawImage(QRect(x0, y0, w, h), img)
-        # --- el pie
+        # --- el pie bajo la imagen
         y = y0 + h + hueco
         if alto_pie:
             x = area.left()
             if nota is not None:
                 etiqueta = format_grade(nota)
                 painter.setFont(f_nombre)
-                ancho = painter.fontMetrics().horizontalAdvance(etiqueta) + 40
-                badge = QRect(x, y, ancho, int(alto_nombre))
+                ancho = fm_nombre.horizontalAdvance(etiqueta) + 40
+                badge = QRect(x, y, ancho, alto_nombre)
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor(grade_color(nota)))
                 painter.drawRoundedRect(badge, 12, 12)
@@ -2446,24 +4100,31 @@ def write_selection_pdf(items: list[dict], destino: str, titulo: str, *,
             if nombre:
                 painter.setFont(f_nombre)
                 painter.setPen(QColor("#222222"))
-                painter.drawText(QRect(x, y, area.right() - x, int(alto_nombre)),
+                painter.drawText(QRect(x, y, area.right() - x, alto_nombre),
                                  int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-                                 painter.fontMetrics().elidedText(
+                                 fm_nombre.elidedText(
                                      nombre, Qt.TextElideMode.ElideMiddle, area.right() - x))
-            if comentario:
+            if primera:
                 painter.setFont(f_texto)
                 painter.setPen(QColor("#333333"))
-                linea = painter.fontMetrics().lineSpacing()
-                libre = max(linea, (alto_pie - alto_linea - 20) // linea * linea)
-                painter.drawText(QRect(area.left(), y + alto_linea + 20, area.width(), libre),
-                                 flags, comentario)           # sin media linea cortada
-        # --- numero de pagina
-        f_pie = QFont()
-        f_pie.setPointSizeF(8)
-        painter.setFont(f_pie)
-        painter.setPen(QColor("#888888"))
-        painter.drawText(QRect(area.left(), area.bottom() - pie, area.width(), pie),
-                         int(Qt.AlignmentFlag.AlignCenter), "%d / %d" % (n + 1, len(items)))
+                y_txt = y + alto_linea + 20
+                for k, ln in enumerate(primera):
+                    painter.drawText(QPoint(area.left(), y_txt + k * linea_h + fm_texto.ascent()), ln)
+        _pintar_pie(area)
+        # --- paginas de continuacion si el comentario no cupo debajo de la imagen
+        if bloques_cont:
+            cab = (nombre + " (continued)") if nombre else "Comments (continued)"
+            for bloque in bloques_cont:
+                area_c = _abrir_pagina(horizontal)
+                _pintar_cab_cont(area_c, cab)
+                painter.setFont(f_texto)
+                painter.setPen(QColor("#333333"))
+                y_txt = area_c.top() + alto_cab_cont
+                for k, ln in enumerate(bloque):
+                    painter.drawText(
+                        QPoint(area_c.left(), y_txt + k * linea_h + fm_texto.ascent()), ln)
+                _pintar_pie(area_c)
+
     if painter is not None:
         painter.end()
 
@@ -2606,6 +4267,45 @@ class FrameGrabber(QObject):
 #  sonido se decodifica aparte y se le pasa tal cual. Todo con lo que trae Qt:
 #  la version portable no puede contar con un ffmpeg instalado.
 # --------------------------------------------------------------------------- #
+VIDEO_EXPORT_PRESETS = {
+    "high": {
+        "label": "High — original resolution",
+        "max_long": 0,                      # sin reescalado: resolucion nativa
+        "max_short": 0,
+        "quality": "VeryHighQuality",
+    },
+    "compact": {
+        "label": "Compact — up to 1080p",
+        "max_long": 1920,
+        "max_short": 1080,
+        "quality": "NormalQuality",
+    },
+    "light": {
+        "label": "Light — up to 720p (smaller file)",
+        "max_long": 1280,
+        "max_short": 720,
+        "quality": "LowQuality",
+    },
+}
+
+
+def video_export_size(w: int, h: int, preset: str = "high") -> tuple[int, int]:
+    """Resolucion de salida par (para H.264) respetando proporcion y tope del preset."""
+    spec = VIDEO_EXPORT_PRESETS.get(preset) or VIDEO_EXPORT_PRESETS["high"]
+    max_long = spec.get("max_long", 0)
+    max_short = spec.get("max_short", 0)
+    nw, nh = int(w), int(h)
+    if max_long > 0 and max_short > 0 and nw > 0 and nh > 0:
+        largo, corto = max(nw, nh), min(nw, nh)
+        escala = min(1.0, max_long / largo, max_short / corto)
+        if escala < 1.0:
+            nw = max(2, int(round(nw * escala)))
+            nh = max(2, int(round(nh * escala)))
+    nw = max(2, nw - nw % 2)
+    nh = max(2, nh - nh % 2)
+    return nw, nh
+
+
 class AnnotatedVideoWriter(QObject):
     """Escribe en 'destino' una copia de 'path' con las anotaciones de 'lista'
     encima, cada una mientras aguanta. run() espera dentro de un bucle de
@@ -2619,17 +4319,29 @@ class AnnotatedVideoWriter(QObject):
     RATE = 8.0
 
     def __init__(self, path: str, lista: list[dict], destino: str, parent=None,
-                 captions: bool = True, audio: bool = True):
+                 captions: bool = True, audio: bool = True,
+                 arcs: list[dict] | None = None,
+                 splines: list[dict] | None = None,
+                 preset: str = "high"):
         super().__init__(parent)
         self.path, self.destino = path, destino
+        self.preset = preset if preset in VIDEO_EXPORT_PRESETS else "high"
         # se graba aparte y solo al final pasa a llamarse 'destino': si algo
         # falla, lo que ya hubiera con ese nombre sigue intacto
         raiz, ext = os.path.splitext(destino)
         self._out = "%s.writing-%d%s" % (raiz, os.getpid(), ext or ".mp4")
         self.lista = sorted((dict(a) for a in lista), key=lambda a: a["ms"])
+        self.arcs = list(arcs) if arcs else []
+        self.splines = list(splines) if splines else []
+        self._has_arcs = any(bool(a.get("puntos")) for a in self.arcs)
+        self._has_splines = any(bool(s.get("nodes")) for s in self.splines)
         self.captions, self.audio = captions, audio
         self.frames = 0                     # fotogramas escritos
         self.has_audio = False
+        self._ov_key: tuple[int, int, int] | None = None
+        self._ov_img: QImage | None = None
+        self._ov_hits = 0
+        self._ov_builds = 0
         self._vq: deque = deque()
         self._aq: deque = deque()
         self._started = self._loaded = self._ended = False
@@ -2736,11 +4448,54 @@ class AnnotatedVideoWriter(QObject):
             self._dec.error.connect(lambda *_: self._on_audio_end())   # sin sonido, pero con video
             self._a_eos = self._a_done = False
         self._rec.setMediaFormat(fmt)
-        self._rec.setQuality(QMediaRecorder.Quality.VeryHighQuality)
+        q_name = VIDEO_EXPORT_PRESETS[self.preset]["quality"]
+        self._rec.setQuality(getattr(QMediaRecorder.Quality, q_name,
+                                     QMediaRecorder.Quality.VeryHighQuality))
         if fps > 0:
             self._rec.setVideoFrameRate(fps)
         self._rec.setOutputLocation(QUrl.fromLocalFile(self._out))
         self._rec.setAutoStop(True)             # se para solo cuando acaban video y sonido
+
+    def _get_overlay(self, i: int, w: int, h: int) -> QImage | None:
+        """Capa transparente RGBA cacheada para la anotacion 'i' a tamano (w, h)."""
+        clave = (i, w, h)
+        if clave == self._ov_key:
+            self._ov_hits += 1
+            return self._ov_img
+        ov = review_annotation_overlay(self.lista[i], w, h, self.captions)
+        self._ov_key = clave
+        self._ov_img = ov
+        self._ov_builds += 1
+        return ov
+
+    def _compose_frame(self, img: QImage, ms: float) -> QImage:
+        """Ajusta al tamano del preset y pinta anotaciones (reutilizando overlay en Hold)."""
+        w, h = img.width(), img.height()
+        tw, th = video_export_size(w, h, self.preset)
+        if (tw, th) != (w, h):
+            if tw == w - w % 2 and th == h - h % 2:
+                img = img.copy(0, 0, tw, th)
+            else:
+                img = img.scaled(tw, th, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                 Qt.TransformationMode.SmoothTransformation)
+        img = img.convertToFormat(QImage.Format.Format_RGB32)
+        if img.isNull():
+            return img
+        i = review_shown(self.lista, ms, self._frame_ms, self._total_ms)
+        ov = self._get_overlay(i, img.width(), img.height()) if i is not None else None
+        if ov is None and not self._has_arcs and not self._has_splines:
+            return img
+        p = QPainter(img)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if self._has_arcs:
+            paint_arcs(p, self.arcs, img.width(), img.height(), ms,
+                       max(1.0, self._frame_ms / 2))
+        if self._has_splines:
+            paint_splines(p, self.splines, img.width(), img.height(), ms, editing=False)
+        if ov is not None:
+            p.drawImage(0, 0, ov)
+        p.end()
+        return img
 
     def _on_frame(self, frame):
         if self._result is not None or not self._loaded or not frame.isValid() \
@@ -2750,10 +4505,9 @@ class AnnotatedVideoWriter(QObject):
         if img.isNull():
             return
         ms = frame.startTime() / 1000.0
-        i = review_shown(self.lista, ms, self._frame_ms, self._total_ms)
-        img = review_frame_image(img, self.lista[i] if i is not None else None, self.captions)
-        if img.width() % 2 or img.height() % 2:     # H.264 quiere medidas pares
-            img = img.copy(0, 0, img.width() - img.width() % 2, img.height() - img.height() % 2)
+        img = self._compose_frame(img, ms)
+        if img.isNull():
+            return
         nuevo = QVideoFrame(img)
         fin = frame.endTime() if frame.endTime() > frame.startTime() \
             else frame.startTime() + int(self._frame_ms * 1000)
@@ -2831,6 +4585,8 @@ class AnnotatedVideoWriter(QObject):
         self._watch.stop()
         self._vq.clear()
         self._aq.clear()
+        self._ov_key = None
+        self._ov_img = None
         if self._dec is not None:
             qt_call(self._dec, "stop")
         qt_call(self._player, "stop")
@@ -2910,13 +4666,54 @@ def frame_runs(indices) -> list[tuple[int, int]]:
     return tramos
 
 
+_FRAME_CACHE_POOL: dict[tuple[str, int, int], dict] = {}
+
+
+def _frame_cache_key(path: str | None) -> tuple[str, int, int] | None:
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+        return (canon_path(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _new_frame_cache_entry() -> dict:
+    return {
+        "data": {},
+        "bytes": 0,
+        "tried": set(),
+        "min_h": [],
+        "max_h": [],
+        "refs": 0,
+        "peers": set(),
+    }
+
+
+def _release_frame_cache_entry(key: tuple[str, int, int] | None, entry: dict):
+    entry["refs"] = max(0, entry["refs"] - 1)
+    if entry["refs"] <= 0:
+        if key is not None and _FRAME_CACHE_POOL.get(key) is entry:
+            _FRAME_CACHE_POOL.pop(key, None)
+        entry["data"].clear()
+        entry["tried"].clear()
+        entry["min_h"].clear()
+        entry["max_h"].clear()
+        entry["bytes"] = 0
+        entry["peers"].clear()
+
+
 class FrameCache(QObject):
     """Los fotogramas de un video, guardados en memoria segun se van leyendo.
 
     open() lo arranca (con un pequeno retraso, por si el video solo se pasa de
     largo); focus() le dice por donde se anda, para leer primero lo de cerca y,
     si el video no cabe entero, soltar lo de lejos; hold() lo para mientras el
-    visor reproduce. image(i) da el fotograma i, o None si aun no esta."""
+    visor reproduce. image(i) da el fotograma i, o None si aun no esta.
+
+    Varios visores abiertos sobre el mismo archivo comparten los fotogramas
+    comprimidos sin duplicar memoria; al cerrarse el ultimo, se liberan."""
     changed = Signal()                      # hay fotogramas nuevos
 
     def __init__(self, parent=None):
@@ -2925,10 +4722,15 @@ class FrameCache(QObject):
         self.frame_us = 40000.0
         self.count = 0
         self._token = 0
-        self._data: dict[int, QByteArray] = {}
-        self._bytes = 0
-        self._flying: set[int] = set()      # comprimiendose
-        self._tried: set[int] = set()       # pedidos que no existen (fps variable, final)
+        self._pool_key: tuple[str, int, int] | None = None
+        self._entry: dict = _new_frame_cache_entry()
+        self._entry["peers"].add(self)
+        self._finalizer = None
+        self._data: dict[int, QByteArray] = self._entry["data"]
+        self._tried: set[int] = self._entry["tried"]      # pedidos que no existen (fps variable, final)
+        self._min_h: list[int] = self._entry["min_h"]
+        self._max_h: list[int] = self._entry["max_h"]
+        self._flying: set[int] = set()      # comprimiendose en esta instancia
         self._decoded: OrderedDict[int, QImage] = OrderedDict()
         self._runs = None
         self._focus = 0
@@ -2964,6 +4766,17 @@ class FrameCache(QObject):
         self._watch.setInterval(3000)
         self._watch.timeout.connect(self._on_stalled)
 
+    @property
+    def _bytes(self) -> int:
+        return self._entry["bytes"]
+
+    @_bytes.setter
+    def _bytes(self, value: int):
+        self._entry["bytes"] = int(value)
+
+    def _is_flying(self, i: int) -> bool:
+        return any(i in peer._flying for peer in self._entry["peers"])
+
     # --- lo que usa el visor --------------------------------------------------
     def open(self, path: str, frame_us: float, duration_ms: int):
         self.close()
@@ -2972,7 +4785,32 @@ class FrameCache(QObject):
         self.path = path
         self.frame_us = float(frame_us)
         self.count = max(1, int(round(duration_ms * 1000 / frame_us)))
-        self._start.start()
+        key = _frame_cache_key(path)
+        if key is not None:
+            entry = _FRAME_CACHE_POOL.get(key)
+            if entry is None:
+                entry = _new_frame_cache_entry()
+                _FRAME_CACHE_POOL[key] = entry
+            entry["refs"] += 1
+            self._pool_key = key
+            self._entry = entry
+            self._finalizer = weakref.finalize(self, _release_frame_cache_entry, key, entry)
+        else:
+            entry = _new_frame_cache_entry()
+            entry["refs"] = 1
+            self._pool_key = None
+            self._entry = entry
+            self._finalizer = None
+        entry["peers"].add(self)
+        self._data = entry["data"]
+        self._tried = entry["tried"]
+        self._min_h = entry["min_h"]
+        self._max_h = entry["max_h"]
+        self._runs = None
+        if self._data:
+            self.changed.emit()
+        if not self.complete():
+            self._start.start()
 
     def close(self):
         """Lo suelta todo, tambien el archivo (en Windows, abierto no se puede mover)."""
@@ -2986,11 +4824,29 @@ class FrameCache(QObject):
         vacio = not self._data
         self.path = None
         self.count = 0
-        self._data.clear()
         self._decoded.clear()
         self._flying.clear()
-        self._tried.clear()
-        self._bytes = 0
+        old_entry = self._entry
+        old_key = self._pool_key
+        old_entry["peers"].discard(self)
+        if self._finalizer is not None:
+            self._finalizer.detach()
+            self._finalizer = None
+        if old_entry["refs"] > 0:
+            _release_frame_cache_entry(old_key, old_entry)
+        else:
+            old_entry["data"].clear()
+            old_entry["tried"].clear()
+            old_entry["min_h"].clear()
+            old_entry["max_h"].clear()
+            old_entry["bytes"] = 0
+        self._pool_key = None
+        self._entry = _new_frame_cache_entry()
+        self._entry["peers"].add(self)
+        self._data = self._entry["data"]
+        self._tried = self._entry["tried"]
+        self._min_h = self._entry["min_h"]
+        self._max_h = self._entry["max_h"]
         self._runs = None
         self._focus = 0
         self._fails = 0
@@ -3067,7 +4923,7 @@ class FrameCache(QObject):
         self._player.errorOccurred.connect(self._on_error)
 
     def _begin(self):
-        if self.path is None:
+        if self.path is None or self.complete():
             return
         self._ensure_player()
         self._loaded = False
@@ -3085,7 +4941,7 @@ class FrameCache(QObject):
             # lo que faltaba hasta el final no existe: que no se vuelva a pedir
             desde = self._expect if self._expect is not None else self._goal
             self._tried.update(i for i in range(max(0, desde), self.count)
-                               if i not in self._data and i not in self._flying)
+                               if i not in self._data and not self._is_flying(i))
             self._running = False
             QTimer.singleShot(0, self._plan)
         elif estado == S.InvalidMedia:
@@ -3126,7 +4982,7 @@ class FrameCache(QObject):
         return max(0, b - caben + 1), b
 
     def _missing(self, i: int) -> bool:
-        return i not in self._data and i not in self._flying and i not in self._tried
+        return i not in self._data and i not in self._tried and not self._is_flying(i)
 
     def _next_gap(self) -> int | None:
         """El primer fotograma que falta: de donde se esta en adelante y, si no,
@@ -3170,7 +5026,10 @@ class FrameCache(QObject):
 
     def _release_if_done(self):
         """Leido entero: se suelta el archivo (en Windows, abierto no se puede mover)."""
-        if self._loaded and not self._running and not self._flying and self.complete():
+        if self._loaded and not self._flying and self.complete():
+            self._watch.stop()
+            self._running = False
+            qt_call(self._player, "stop")
             qt_call(self._player, "setSource", ("QUrl", QUrl()))
             self._loaded = False
 
@@ -3178,7 +5037,7 @@ class FrameCache(QObject):
         if self.path is None or self._hold:
             return
         if not self._loaded:
-            if self._player is not None and self._player.source().isEmpty() \
+            if (self._player is None or self._player.source().isEmpty()) \
                     and not self.complete() and self._next_gap() is not None:
                 self._begin()               # se habia soltado el archivo y vuelve a hacer falta
             return
@@ -3199,9 +5058,9 @@ class FrameCache(QObject):
         if self._expect is not None and self._expect < i <= self._expect + 600:
             # se salto alguno: en un video de fps variable no todos existen
             self._tried.update(k for k in range(self._expect, i)
-                               if k not in self._data and k not in self._flying)
+                               if k not in self._data and not self._is_flying(k))
         self._expect = i + 1
-        if i not in self._data and i not in self._flying:
+        if i not in self._data and not self._is_flying(i):
             t0 = time.perf_counter()
             img = frame.toImage()
             self._cost += (time.perf_counter() - t0 - self._cost) * 0.2
@@ -3230,25 +5089,240 @@ class FrameCache(QObject):
             self._tried.add(i)
         elif i not in self._data:
             self._data[i] = datos
+            heapq.heappush(self._min_h, i)
+            heapq.heappush(self._max_h, -i)
             self._bytes += datos.size()
-            self._runs = None
             self._trim()
-            if not self._notify.isActive():
-                self._notify.start()
+            for peer in list(self._entry["peers"]):
+                peer._runs = None
+                if not peer._notify.isActive():
+                    peer._notify.start()
         if self._choked and len(self._flying) < 4:
             self._choked = False
             if self._running and not self._hold:
                 qt_call(self._player, "play")
-        self._release_if_done()
+        for peer in list(self._entry["peers"]):
+            peer._release_if_done()
 
     def _trim(self):
         """Por encima del tope de memoria se sueltan los mas lejanos de donde se esta."""
         tope = FRAME_CACHE_MB * 1024 * 1024
-        while self._bytes > tope and len(self._data) > 60:
-            lo, hi = min(self._data), max(self._data)
-            lejos = lo if self._focus - lo >= hi - self._focus else hi
-            self._bytes -= self._data.pop(lejos).size()
-            self._decoded.pop(lejos, None)
+        data = self._data
+        if self._bytes <= tope or len(data) <= 60:
+            return
+        min_h, max_h = self._min_h, self._max_h
+        if len(min_h) < len(data) or len(max_h) < len(data):
+            min_h[:] = list(data)
+            heapq.heapify(min_h)
+            max_h[:] = [-k for k in data]
+            heapq.heapify(max_h)
+        peers = list(self._entry["peers"]) or [self]
+        while self._bytes > tope and len(data) > 60:
+            while min_h and min_h[0] not in data:
+                heapq.heappop(min_h)
+            while max_h and -max_h[0] not in data:
+                heapq.heappop(max_h)
+            if not min_h or not max_h:
+                min_h[:] = list(data)
+                heapq.heapify(min_h)
+                max_h[:] = [-k for k in data]
+                heapq.heapify(max_h)
+                if not min_h:
+                    break
+            lo, hi = min_h[0], -max_h[0]
+            if len(peers) == 1:
+                elegir_lo = (self._focus - lo) >= (hi - self._focus)
+            else:
+                elegir_lo = (min(abs(p._focus - lo) for p in peers)
+                             >= min(abs(p._focus - hi) for p in peers))
+            lejos = heapq.heappop(min_h) if elegir_lo else -heapq.heappop(max_h)
+            val = data.pop(lejos, None)
+            if val is not None:
+                self._bytes -= val.size()
+                for peer in peers:
+                    peer._decoded.pop(lejos, None)
+                    peer._runs = None
+        if len(min_h) > max(128, len(data) * 4):
+            min_h[:] = list(data)
+            heapq.heapify(min_h)
+        if len(max_h) > max(128, len(data) * 4):
+            max_h[:] = [-k for k in data]
+            heapq.heapify(max_h)
+
+
+# --------------------------------------------------------------------------- #
+#  Forma de onda ligera para barras de tiempo
+# --------------------------------------------------------------------------- #
+WAVEFORM_BARS = 160
+WAVEFORM_CACHE_MAX = 128
+WAVEFORM_MAX_US = 600_000_000               # tope: 10 minutos decodificados
+WAVEFORM_MAX_FRAMES = 48_000 * 600
+WAVEFORM_TIMEOUT_MS = 4000
+_WAVEFORM_CACHE: OrderedDict[tuple[str, int, int], list[float]] = OrderedDict()
+
+
+def _waveform_buffer_peaks(buf):
+    """Picos normalizados por bloques de 256 muestras de un QAudioBuffer."""
+    if np is None or not buf.isValid() or buf.byteCount() <= 0:
+        return None
+    fmt = buf.format()
+    sf = fmt.sampleFormat()
+    ch = max(1, fmt.channelCount())
+    SF = QAudioFormat.SampleFormat
+    if sf == SF.Float:
+        dtype, escala, centro = np.float32, 1.0, 0.0
+    elif sf == SF.Int16:
+        dtype, escala, centro = np.int16, 32768.0, 0.0
+    elif sf == SF.Int32:
+        dtype, escala, centro = np.int32, 2147483648.0, 0.0
+    elif sf == SF.UInt8:
+        dtype, escala, centro = np.uint8, 128.0, 128.0
+    else:
+        return None
+    raw = np.frombuffer(buf.constData(), dtype=dtype)
+    frames = raw.size // ch
+    if frames <= 0:
+        return None
+    arr = raw[:frames * ch].reshape(frames, ch)
+    if centro:
+        vals = np.abs(arr.astype(np.float32) - centro) / escala
+    else:
+        vals = np.abs(arr.astype(np.float32)) / escala
+    mono = vals.max(axis=1) if ch > 1 else vals[:, 0]
+    bloque = 256
+    n_blq = mono.size // bloque
+    if n_blq > 0:
+        picos = mono[:n_blq * bloque].reshape(n_blq, bloque).max(axis=1)
+        if mono.size > n_blq * bloque:
+            picos = np.append(picos, mono[n_blq * bloque:].max())
+        return picos.astype(np.float32, copy=False)
+    return np.array([float(mono.max())], dtype=np.float32)
+
+
+def _reduce_waveform(chunks: list, bars: int = WAVEFORM_BARS) -> list[float]:
+    """Resume una lista de bloques de picos en 'bars' barras normalizadas (0..1)."""
+    if not chunks or bars <= 0 or np is None:
+        return []
+    todo = np.concatenate(chunks)
+    if todo.size == 0:
+        return []
+    if todo.size >= bars:
+        idx = np.linspace(0, todo.size, bars + 1, dtype=np.int64)
+        picos = np.array([float(todo[idx[k]:idx[k + 1]].max())
+                          if idx[k + 1] > idx[k] else 0.0
+                          for k in range(bars)], dtype=np.float32)
+    else:
+        xs = np.linspace(0, todo.size - 1, bars)
+        picos = np.interp(xs, np.arange(todo.size), todo).astype(np.float32)
+    tope = float(picos.max())
+    if tope > 1e-6:
+        picos = np.clip(picos / tope, 0.0, 1.0)
+    else:
+        picos = np.zeros(bars, dtype=np.float32)
+    return [round(float(v), 4) for v in picos]
+
+
+class WaveformLoader(QObject):
+    """Decodifica audio en segundo plano con QAudioDecoder para dibujar una
+    forma de onda ligera (~160 barras) en la barra de tiempo, con cache LRU
+    en memoria y cancelacion limpia."""
+    ready = Signal(str, object)             # (ruta, list[float] de picos 0..1)
+
+    def __init__(self, parent=None, bars: int = WAVEFORM_BARS):
+        super().__init__(parent)
+        self.bars = max(8, int(bars))
+        self.peaks: list[float] | None = None
+        self._path: str | None = None
+        self._key: tuple[str, int, int] | None = None
+        self._chunks: list = []
+        self._frames_read = 0
+        self._dec = None
+        self._watch = QTimer(self)
+        self._watch.setSingleShot(True)
+        self._watch.setInterval(WAVEFORM_TIMEOUT_MS)
+        self._watch.timeout.connect(self._on_timeout)
+
+    def active(self) -> bool:
+        return self._path is not None
+
+    def _ensure_decoder(self):
+        if self._dec is not None:
+            return
+        self._dec = QAudioDecoder(self)
+        self._dec.bufferReady.connect(self._on_buffer)
+        self._dec.finished.connect(self._on_finished)
+        self._dec.error.connect(self._on_error)
+
+    def load(self, path: str | None):
+        self.cancel()
+        self.peaks = None
+        if not path or not (HAS_VIDEO_EXPORT and np is not None):
+            return
+        key = _frame_cache_key(path)
+        if key is not None:
+            cached = _WAVEFORM_CACHE.get(key)
+            if cached is not None:
+                _WAVEFORM_CACHE.move_to_end(key)
+                self.peaks = list(cached)
+                self.ready.emit(path, list(cached))
+                return
+        self._ensure_decoder()
+        self._path = path
+        self._key = key
+        self._chunks = []
+        self._frames_read = 0
+        self._watch.start()
+        self._dec.setSource(QUrl.fromLocalFile(path))
+        qt_call(self._dec, "start")
+
+    def cancel(self):
+        self._watch.stop()
+        self._path = None
+        self._key = None
+        self._chunks.clear()
+        self._frames_read = 0
+        if self._dec is not None:
+            qt_call(self._dec, "stop")
+            self._dec.setSource(QUrl())
+
+    def _on_buffer(self):
+        if self._path is None or self._dec is None:
+            return
+        while self._dec.bufferAvailable():
+            buf = self._dec.read()
+            picos = _waveform_buffer_peaks(buf)
+            if picos is not None and picos.size > 0:
+                self._chunks.append(picos)
+            self._frames_read += max(0, buf.frameCount())
+            if buf.startTime() >= WAVEFORM_MAX_US or self._frames_read >= WAVEFORM_MAX_FRAMES:
+                self._complete(cache=True)
+                return
+
+    def _on_finished(self):
+        self._complete(cache=True)
+
+    def _on_timeout(self):
+        self._complete(cache=bool(self._chunks))
+
+    def _on_error(self, *_):
+        self.cancel()
+
+    def _complete(self, cache: bool = True):
+        if self._path is None:
+            return
+        path, key = self._path, self._key
+        chunks = list(self._chunks)
+        self.cancel()                       # suelta el archivo en cuanto termina
+        peaks = _reduce_waveform(chunks, self.bars)
+        if not peaks:
+            return
+        if cache and key is not None:
+            _WAVEFORM_CACHE[key] = list(peaks)
+            _WAVEFORM_CACHE.move_to_end(key)
+            while len(_WAVEFORM_CACHE) > WAVEFORM_CACHE_MAX:
+                _WAVEFORM_CACHE.popitem(last=False)
+        self.peaks = peaks
+        self.ready.emit(path, list(peaks))
 
 
 # --------------------------------------------------------------------------- #
@@ -3580,27 +5654,804 @@ def paint_review_caption(p: QPainter, W: float, H: float, texto: str):
     p.drawText(franja.adjusted(margen, margen, -margen, -margen), flags, texto)
 
 
-def review_frame_image(frame: QImage, a: dict | None, caption: bool = True) -> QImage:
-    """Un fotograma del video con la anotacion que le toca encima (dibujo y,
-    si caption, el comentario abajo), tal como se ve en el visor. Sin
-    anotacion, el fotograma tal cual. Lo dibujado va en las medidas en que se
-    dibujo (a['w'] x a['h']) y se lleva a las del fotograma."""
-    img = frame.convertToFormat(QImage.Format.Format_RGB32)
-    if a is None or img.isNull():
-        return img
-    if review_needs_turn(a, img.width(), img.height()):
-        a = turned_review(a)
-    texto = review_text(a) if caption and (a.get("comment") or "").strip() else ""
-    if not a.get("draw") and not texto:
-        return img
-    w, h = a.get("w") or img.width(), a.get("h") or img.height()
-    p = QPainter(img)
+def catmull_rom_path(pts: list[tuple[float, float]]) -> QPainterPath:
+    """Curva suave Catmull-Rom que pasa exactamente por cada punto marcado."""
+    path = QPainterPath(QPointF(pts[0][0], pts[0][1]))
+    n = len(pts)
+    if n == 2:
+        path.lineTo(pts[1][0], pts[1][1])
+        return path
+    for i in range(n - 1):
+        p0 = pts[i - 1] if i > 0 else pts[i]
+        p1 = pts[i]
+        p2 = pts[i + 1]
+        p3 = pts[i + 2] if i + 2 < n else pts[i + 1]
+        c1x = p1[0] + (p2[0] - p0[0]) / 6.0
+        c1y = p1[1] + (p2[1] - p0[1]) / 6.0
+        c2x = p2[0] - (p3[0] - p1[0]) / 6.0
+        c2y = p2[1] - (p3[1] - p1[1]) / 6.0
+        path.cubicTo(c1x, c1y, c2x, c2y, p2[0], p2[1])
+    return path
+
+
+def paint_arc(p: QPainter, arc: dict, current_ms: float | None = None,
+              tol_ms: float = 20.0):
+    """Pinta un arco de movimiento (curva, puntos de spacing y fotograma actual)."""
+    puntos = arc.get("puntos") or []
+    if not puntos:
+        return
+    base = QColor(arc.get("color") or REVIEW_COLORS[0])
+    g = float(arc.get("grosor") or 4.0)
+    coords = [(float(pt["x"]), float(pt["y"])) for pt in puntos]
+    p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    p.scale(img.width() / w, img.height() / h)
+    if len(coords) >= 2:
+        path = catmull_rom_path(coords)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        sombra = QPen(QColor(0, 0, 0, 120), max(2.0, g * 0.75) + 2.0)
+        sombra.setCapStyle(Qt.PenCapStyle.RoundCap)
+        sombra.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(sombra)
+        p.drawPath(path)
+        linea = QPen(QColor(base.red(), base.green(), base.blue(), 225), max(1.6, g * 0.75))
+        linea.setCapStyle(Qt.PenCapStyle.RoundCap)
+        linea.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(linea)
+        p.drawPath(path)
+    radio = max(3.2, g * 0.85)
+    for pt in puntos:
+        c = QPointF(float(pt["x"]), float(pt["y"]))
+        es_actual = (current_ms is not None and abs(float(pt["ms"]) - current_ms) <= tol_ms)
+        if es_actual:
+            p.setPen(QPen(QColor(0, 0, 0, 190), max(1.5, g * 0.45)))
+            p.setBrush(QColor("white"))
+            p.drawEllipse(c, radio * 1.9, radio * 1.9)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(base)
+            p.drawEllipse(c, radio * 1.15, radio * 1.15)
+        else:
+            p.setPen(QPen(QColor(0, 0, 0, 185), max(1.2, g * 0.3)))
+            p.setBrush(base)
+            p.drawEllipse(c, radio, radio)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 210))
+            p.drawEllipse(c, max(1.2, radio * 0.35), max(1.2, radio * 0.35))
+    p.restore()
+
+
+def paint_arcs(p: QPainter, arcs: list[dict], W: float, H: float,
+               current_ms: float | None = None, tol_ms: float = 20.0):
+    """Pinta todos los arcos escalados a W x H."""
+    if not arcs or W <= 0 or H <= 0:
+        return
+    for arc in arcs:
+        aw, ah = arc.get("w") or W, arc.get("h") or H
+        p.save()
+        if aw > 0 and ah > 0 and (aw != W or ah != H):
+            p.scale(W / aw, H / ah)
+        paint_arc(p, arc, current_ms, tol_ms)
+        p.restore()
+
+
+def clean_arc(d) -> dict | None:
+    """Un arco de movimiento leido de un json, o None si no vale."""
+    if not isinstance(d, dict):
+        return None
+    por_ms = {}
+    for pt in d.get("puntos") or []:
+        if not isinstance(pt, dict):
+            continue
+        ms, x, y = pt.get("ms"), pt.get("x"), pt.get("y")
+        if (not isinstance(ms, (int, float)) or isinstance(ms, bool) or ms < 0
+                or not isinstance(x, (int, float)) or isinstance(x, bool) or not math.isfinite(x)
+                or not isinstance(y, (int, float)) or isinstance(y, bool) or not math.isfinite(y)):
+            continue
+        fr = pt.get("frame")
+        frame = int(fr) if isinstance(fr, (int, float)) and not isinstance(fr, bool) \
+            and 0 <= fr < 10 ** 7 else 0
+        por_ms[int(ms)] = {"ms": int(ms), "frame": frame,
+                           "x": round(float(x), 1), "y": round(float(y), 1)}
+    if not por_ms:
+        return None
+    aid = d.get("id")
+    aid = aid if isinstance(aid, str) and aid.strip() else new_layer_id()
+    color = d.get("color")
+    color = color if isinstance(color, str) and QColor(color).isValid() else REVIEW_COLORS[0]
+    g = d.get("grosor")
+    grosor = float(g) if isinstance(g, (int, float)) and not isinstance(g, bool) \
+        and 0 < g < 1000 else 4.0
+    out = {"id": aid, "color": color, "grosor": grosor,
+           "puntos": [por_ms[k] for k in sorted(por_ms)]}
+    for k in ("w", "h"):
+        v = d.get(k)
+        out[k] = int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) \
+            and 0 <= v < 10 ** 7 else 0
+    return out
+
+
+def clean_arcs(crudo) -> dict[str, list[dict]]:
+    """Los arcos de los videos leidos de un json: {ruta: [arco]}."""
+    limpio = {}
+    if not isinstance(crudo, dict):
+        return limpio
+    for p, lista in crudo.items():
+        if not isinstance(p, str) or not isinstance(lista, list):
+            continue
+        arcos = [a for a in map(clean_arc, lista) if a]
+        if arcos:
+            limpio[p] = arcos
+    return limpio
+
+
+def merge_arcs(mias: list[dict], nuevas: list[dict]) -> list[dict]:
+    """Funde dos listas de arcos sin duplicar los que comparten id."""
+    out = [dict(a) for a in mias]
+    vistos = {a.get("id") for a in out}
+    for a in nuevas:
+        if a.get("id") not in vistos:
+            out.append(dict(a))
+            vistos.add(a.get("id"))
+    return out
+
+
+# --- curvas Bezier de trayectoria con tiradores, spacing y figura seguidora --
+SPLINE_SHAPES = ("none", "circle", "cube", "triangle")
+SPLINE_STEPS_MIN = 2
+SPLINE_STEPS_MAX = 120
+SPLINE_STEPS_DEFAULT = 16
+
+
+def build_spline_nodes(pts: list[tuple[float, float]]) -> list[dict]:
+    """Convierte una lista de puntos [(x, y), ...] en nodos Bezier con tiradores
+    suaves estilo Graph Editor (auto-tangentes)."""
+    n = len(pts)
+    if n == 0:
+        return []
+    nodos = [{"x": round(float(x), 1), "y": round(float(y), 1),
+              "hin": [0.0, 0.0], "hout": [0.0, 0.0], "broken": False}
+             for x, y in pts]
+    if n == 1:
+        return nodos
+    if n == 2:
+        dx = nodos[1]["x"] - nodos[0]["x"]
+        dy = nodos[1]["y"] - nodos[0]["y"]
+        nodos[0]["hout"] = [round(dx / 3.0, 1), round(dy / 3.0, 1)]
+        nodos[1]["hin"] = [round(-dx / 3.0, 1), round(-dy / 3.0, 1)]
+        return nodos
+    for i in range(1, n - 1):
+        p_prev, p_cur, p_next = nodos[i - 1], nodos[i], nodos[i + 1]
+        vx = p_next["x"] - p_prev["x"]
+        vy = p_next["y"] - p_prev["y"]
+        vlen = math.hypot(vx, vy)
+        if vlen < 1e-6:
+            continue
+        ux, uy = vx / vlen, vy / vlen
+        d_in = math.hypot(p_cur["x"] - p_prev["x"], p_cur["y"] - p_prev["y"]) / 3.0
+        d_out = math.hypot(p_next["x"] - p_cur["x"], p_next["y"] - p_cur["y"]) / 3.0
+        p_cur["hin"] = [round(-ux * d_in, 1), round(-uy * d_in, 1)]
+        p_cur["hout"] = [round(ux * d_out, 1), round(uy * d_out, 1)]
+    # Extremos apuntando hacia la tangente vecina para una entrada/salida suave
+    p0, p1 = nodos[0], nodos[1]
+    t1x, t1y = p1["x"] + p1["hin"][0], p1["y"] + p1["hin"][1]
+    p0["hout"] = [round((t1x - p0["x"]) / 2.0, 1), round((t1y - p0["y"]) / 2.0, 1)]
+    pn2, pn1 = nodos[-2], nodos[-1]
+    t2x, t2y = pn2["x"] + pn2["hout"][0], pn2["y"] + pn2["hout"][1]
+    pn1["hin"] = [round((t2x - pn1["x"]) / 2.0, 1), round((t2y - pn1["y"]) / 2.0, 1)]
+    return nodos
+
+
+def spline_ease(u: float, ease_start: float = 0.0, ease_end: float = 0.0) -> float:
+    """Curva 1D de timing/peso tipo Graph Editor. u in [0, 1] -> fraccion de arco [0, 1].
+    ease_start (0..100): mas peso (subdivisiones apretadas) en el inicio.
+    ease_end   (0..100): mas peso (subdivisiones apretadas) en el final."""
+    u = max(0.0, min(1.0, float(u)))
+    if u <= 0.0 or u >= 1.0:
+        return u
+    wa = max(0.0, min(100.0, float(ease_start))) / 100.0
+    wb = max(0.0, min(100.0, float(ease_end))) / 100.0
+    if wa == 0.0 and wb == 0.0:
+        return u
+    # Bezier cubica 1D P0=(0,0), P1=(ax, ay), P2=(bx, by), P3=(1,1)
+    # Con 0.42*w, ax - bx <= 0.5067 < 1 => x'(t) > 0 siempre (estrictamente monotona).
+    ax = 1.0 / 3.0 + 0.42 * wa
+    ay = (1.0 / 3.0) * (1.0 - wa)
+    bx = 2.0 / 3.0 - 0.42 * wb
+    by = 2.0 / 3.0 + (1.0 / 3.0) * wb
+    lo, hi = 0.0, 1.0
+    for _ in range(18):
+        t = 0.5 * (lo + hi)
+        mt = 1.0 - t
+        x = 3.0 * mt * mt * t * ax + 3.0 * mt * t * t * bx + t * t * t
+        if x < u:
+            lo = t
+        else:
+            hi = t
+    t = 0.5 * (lo + hi)
+    mt = 1.0 - t
+    y = 3.0 * mt * mt * t * ay + 3.0 * mt * t * t * by + t * t * t
+    return max(0.0, min(1.0, y))
+
+
+def _clamp_pct(v) -> int:
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+        return int(max(0, min(100, round(v))))
+    return 0
+
+
+def spline_eases_map(sp: dict) -> dict[int, tuple[int, int]]:
+    """Mapa {step: (ease_in, ease_out)} del spline, normalizado al rango 0..steps.
+
+    Retrocompatible: si la curva no trae 'eases', hereda ease_start en step 0
+    (como ease_out) y ease_end en step=steps (como ease_in)."""
+    steps = max(SPLINE_STEPS_MIN, min(SPLINE_STEPS_MAX, int(sp.get("steps") or SPLINE_STEPS_DEFAULT)))
+    mapa: dict[int, tuple[int, int]] = {}
+    crudo = sp.get("eases")
+    if isinstance(crudo, dict):
+        for k_raw, vals in crudo.items():
+            try:
+                k = int(k_raw)
+            except (TypeError, ValueError):
+                continue
+            if not (0 <= k <= steps) or not isinstance(vals, dict):
+                continue
+            ein = 0 if k == 0 else _clamp_pct(vals.get("in"))
+            eout = 0 if k == steps else _clamp_pct(vals.get("out"))
+            if ein or eout:
+                mapa[k] = (ein, eout)
+    else:
+        es = _clamp_pct(sp.get("ease_start"))
+        ee = _clamp_pct(sp.get("ease_end"))
+        if es:
+            mapa[0] = (0, es)
+        if ee:
+            mapa[steps] = (ee, 0)
+    return mapa
+
+
+def spline_active_step(sp: dict, current_ms: float | None,
+                       preview_step: int | None = None) -> int:
+    """Indice de fotograma/paso seleccionado en la curva (0..steps)."""
+    steps = max(SPLINE_STEPS_MIN, min(SPLINE_STEPS_MAX, int(sp.get("steps") or SPLINE_STEPS_DEFAULT)))
+    if preview_step is not None:
+        return int(preview_step) % (steps + 1)
+    if current_ms is None:
+        return 0
+    f_ms = float(sp.get("frame_ms") or 40.0)
+    if f_ms <= 0:
+        f_ms = 40.0
+    start_ms = float(sp.get("start_ms") or 0.0)
+    k = int(round((current_ms - start_ms) / f_ms))
+    return max(0, min(steps, k))
+
+
+def spline_step_ease(sp: dict, step: int) -> tuple[int, int]:
+    """Devuelve (ease_in, ease_out) en el paso/frame indicado."""
+    steps = max(SPLINE_STEPS_MIN, min(SPLINE_STEPS_MAX, int(sp.get("steps") or SPLINE_STEPS_DEFAULT)))
+    k = max(0, min(steps, int(step)))
+    return spline_eases_map(sp).get(k, (0, 0))
+
+
+def _sync_spline_eases(sp: dict, mapa: dict[int, tuple[int, int]]) -> dict:
+    steps = max(SPLINE_STEPS_MIN, min(SPLINE_STEPS_MAX, int(sp.get("steps") or SPLINE_STEPS_DEFAULT)))
+    limpio: dict[str, dict[str, int]] = {}
+    for k in sorted(mapa):
+        if not (0 <= k <= steps):
+            continue
+        ein = 0 if k == 0 else _clamp_pct(mapa[k][0])
+        eout = 0 if k == steps else _clamp_pct(mapa[k][1])
+        if ein or eout:
+            limpio[str(k)] = {"in": ein, "out": eout}
+    sp["eases"] = limpio
+    sp["ease_start"] = limpio.get("0", {}).get("out", 0)
+    sp["ease_end"] = limpio.get(str(steps), {}).get("in", 0)
+    return sp
+
+
+def set_spline_step_ease(sp: dict, step: int, ease_in: int | None = None,
+                         ease_out: int | None = None) -> dict:
+    """Cambia el ease in y/o ease out de un paso/frame concreto del spline."""
+    steps = max(SPLINE_STEPS_MIN, min(SPLINE_STEPS_MAX, int(sp.get("steps") or SPLINE_STEPS_DEFAULT)))
+    k = max(0, min(steps, int(step)))
+    mapa = spline_eases_map(sp)
+    cur_in, cur_out = mapa.get(k, (0, 0))
+    ein = cur_in if ease_in is None else _clamp_pct(ease_in)
+    eout = cur_out if ease_out is None else _clamp_pct(ease_out)
+    if k == 0:
+        ein = 0
+    if k == steps:
+        eout = 0
+    if ein or eout:
+        mapa[k] = (ein, eout)
+    else:
+        mapa.pop(k, None)
+    return _sync_spline_eases(sp, mapa)
+
+
+def rescale_spline_eases(sp: dict, new_steps: int) -> dict:
+    """Reescala proporcionalmente los eases por frame cuando cambia el numero de steps."""
+    old_steps = max(SPLINE_STEPS_MIN, min(SPLINE_STEPS_MAX, int(sp.get("steps") or SPLINE_STEPS_DEFAULT)))
+    ns = max(SPLINE_STEPS_MIN, min(SPLINE_STEPS_MAX, int(new_steps)))
+    viejo = spline_eases_map(sp)
+    sp["steps"] = ns
+    if ns == old_steps:
+        return _sync_spline_eases(sp, viejo)
+    nuevo: dict[int, tuple[int, int]] = {}
+    for k, (ein, eout) in viejo.items():
+        if k == 0:
+            nk = 0
+        elif k == old_steps:
+            nk = ns
+        else:
+            nk = max(1, min(ns - 1, int(round(k * ns / old_steps))))
+        prev_in, prev_out = nuevo.get(nk, (0, 0))
+        nuevo[nk] = (max(prev_in, ein), max(prev_out, eout))
+    return _sync_spline_eases(sp, nuevo)
+
+
+def spline_eval_ease(u: float, sp: dict) -> float:
+    """Evalua el timing por tramos aplicando ease out saliendo de cada ancla
+    y ease in entrando a la siguiente. Estrictamente monotona en [0, 1]."""
+    u = max(0.0, min(1.0, float(u)))
+    if u <= 0.0 or u >= 1.0:
+        return u
+    steps = max(SPLINE_STEPS_MIN, min(SPLINE_STEPS_MAX, int(sp.get("steps") or SPLINE_STEPS_DEFAULT)))
+    mapa = spline_eases_map(sp)
+    if not mapa:
+        return u
+    anclas = sorted({0, steps} | set(mapa.keys()))
+    pos = u * steps
+    a, b = anclas[0], anclas[-1]
+    for i in range(len(anclas) - 1):
+        if anclas[i] <= pos <= anclas[i + 1]:
+            a, b = anclas[i], anclas[i + 1]
+            break
+    if b <= a:
+        return u
+    ua, ub = a / steps, b / steps
+    local_u = (u - ua) / (ub - ua)
+    out_a = mapa.get(a, (0, 0))[1]
+    in_b = mapa.get(b, (0, 0))[0]
+    return ua + (ub - ua) * spline_ease(local_u, out_a, in_b)
+
+
+def _cubic_eval(p0, p1, p2, p3, t: float):
+    mt = 1.0 - t
+    mt2, t2 = mt * mt, t * t
+    x = mt2 * mt * p0[0] + 3 * mt2 * t * p1[0] + 3 * mt * t2 * p2[0] + t2 * t * p3[0]
+    y = mt2 * mt * p0[1] + 3 * mt2 * t * p1[1] + 3 * mt * t2 * p2[1] + t2 * t * p3[1]
+    tx = 3 * mt2 * (p1[0] - p0[0]) + 6 * mt * t * (p2[0] - p1[0]) + 3 * t2 * (p3[0] - p2[0])
+    ty = 3 * mt2 * (p1[1] - p0[1]) + 6 * mt * t * (p2[1] - p1[1]) + 3 * t2 * (p3[1] - p2[1])
+    return x, y, tx, ty
+
+
+def spline_table(nodes: list[dict], samples_per_seg: int = 64) -> list[tuple[float, float, float, float, float]]:
+    """Muestrea una curva Bezier por tramos devolviendo [(dist, x, y, tx, ty), ...]."""
+    if len(nodes) < 2:
+        if not nodes:
+            return []
+        return [(0.0, float(nodes[0]["x"]), float(nodes[0]["y"]), 1.0, 0.0)]
+    tabla = []
+    dist = 0.0
+    prev = None
+    for i in range(len(nodes) - 1):
+        a, b = nodes[i], nodes[i + 1]
+        p0 = (float(a["x"]), float(a["y"]))
+        p1 = (p0[0] + float(a["hout"][0]), p0[1] + float(a["hout"][1]))
+        p3 = (float(b["x"]), float(b["y"]))
+        p2 = (p3[0] + float(b["hin"][0]), p3[1] + float(b["hin"][1]))
+        inicio = 0 if i == 0 else 1
+        for k in range(inicio, samples_per_seg + 1):
+            t = k / samples_per_seg
+            x, y, tx, ty = _cubic_eval(p0, p1, p2, p3, t)
+            if prev is not None:
+                dist += math.hypot(x - prev[0], y - prev[1])
+            tabla.append((dist, x, y, tx, ty))
+            prev = (x, y)
+    # Rellenar tangentes nulas (si un tirador colapsa sobre el nodo)
+    for idx, (d, x, y, tx, ty) in enumerate(tabla):
+        if math.hypot(tx, ty) < 1e-4:
+            if idx + 1 < len(tabla):
+                tx = tabla[idx + 1][1] - x
+                ty = tabla[idx + 1][2] - y
+            elif idx > 0:
+                tx = x - tabla[idx - 1][1]
+                ty = y - tabla[idx - 1][2]
+            tabla[idx] = (d, x, y, tx, ty)
+    return tabla
+
+
+def spline_sample(tabla: list, s: float) -> tuple[float, float, float, float]:
+    """Interpola (x, y, tx, ty) en la fraccion de longitud de arco s in [0, 1]."""
+    if not tabla:
+        return 0.0, 0.0, 1.0, 0.0
+    if len(tabla) == 1 or tabla[-1][0] <= 1e-6:
+        _, x, y, tx, ty = tabla[0]
+        return x, y, tx, ty
+    s = max(0.0, min(1.0, float(s)))
+    target = s * tabla[-1][0]
+    lo, hi = 0, len(tabla) - 1
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if tabla[mid][0] < target:
+            lo = mid
+        else:
+            hi = mid
+    d0, x0, y0, tx0, ty0 = tabla[lo]
+    d1, x1, y1, tx1, ty1 = tabla[hi]
+    f = (target - d0) / (d1 - d0) if d1 > d0 else 0.0
+    return (x0 + (x1 - x0) * f, y0 + (y1 - y0) * f,
+            tx0 + (tx1 - tx0) * f, ty0 + (ty1 - ty0) * f)
+
+
+def spline_path(nodes: list[dict]) -> QPainterPath:
+    path = QPainterPath()
+    if not nodes:
+        return path
+    path.moveTo(float(nodes[0]["x"]), float(nodes[0]["y"]))
+    for i in range(len(nodes) - 1):
+        a, b = nodes[i], nodes[i + 1]
+        c1x = float(a["x"]) + float(a["hout"][0])
+        c1y = float(a["y"]) + float(a["hout"][1])
+        c2x = float(b["x"]) + float(b["hin"][0])
+        c2y = float(b["y"]) + float(b["hin"][1])
+        path.cubicTo(c1x, c1y, c2x, c2y, float(b["x"]), float(b["y"]))
+    return path
+
+
+def spline_follower_u(sp: dict, current_ms: float | None,
+                      preview_step: int | None = None) -> float | None:
+    """Devuelve el progreso u in [0, 1] de la figura seguidora en ese instante."""
+    steps = max(SPLINE_STEPS_MIN, int(sp.get("steps") or SPLINE_STEPS_DEFAULT))
+    if preview_step is not None:
+        k = int(preview_step) % (steps + 1)
+        return k / steps
+    if current_ms is None:
+        return 0.0
+    f_ms = float(sp.get("frame_ms") or 40.0)
+    if f_ms <= 0:
+        f_ms = 40.0
+    start_ms = float(sp.get("start_ms") or 0.0)
+    k = int(round((current_ms - start_ms) / f_ms))
+    k = max(0, min(steps, k))
+    return k / steps
+
+
+def _paint_follower_shape(p: QPainter, shape: str, x: float, y: float,
+                          tx: float, ty: float, color: QColor, g: float):
+    if shape == "none":
+        return
+    r = max(11.0, g * 3.6)
+    ang = math.degrees(math.atan2(ty, tx)) if math.hypot(tx, ty) > 1e-4 else 0.0
+    p.save()
+    p.translate(x, y)
+    relleno = QColor(color.red(), color.green(), color.blue(), 195)
+    borde = QPen(QColor("white"), max(1.8, g * 0.48))
+    borde.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    sombra = QPen(QColor(0, 0, 0, 170), max(3.2, g * 0.85))
+    sombra.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    if shape == "circle":
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(sombra)
+        p.drawEllipse(QPointF(0, 0), r, r)
+        p.setBrush(relleno)
+        p.setPen(borde)
+        p.drawEllipse(QPointF(0, 0), r, r)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("white"))
+        p.drawEllipse(QPointF(0, 0), max(2.0, r * 0.16), max(2.0, r * 0.16))
+    elif shape == "cube":
+        p.rotate(ang)
+        rect = QRectF(-r * 0.85, -r * 0.85, r * 1.7, r * 1.7)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(sombra)
+        p.drawRect(rect)
+        p.setBrush(relleno)
+        p.setPen(borde)
+        p.drawRect(rect)
+        # pequena marca delante para leer rotacion/direccion
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("white"))
+        p.drawEllipse(QPointF(r * 0.45, 0), max(1.8, r * 0.14), max(1.8, r * 0.14))
+    elif shape == "triangle":
+        p.rotate(ang)
+        poly = QPainterPath()
+        poly.moveTo(r * 1.15, 0.0)
+        poly.lineTo(-r * 0.85, -r * 0.85)
+        poly.lineTo(-r * 0.85, r * 0.85)
+        poly.closeSubpath()
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(sombra)
+        p.drawPath(poly)
+        p.setBrush(relleno)
+        p.setPen(borde)
+        p.drawPath(poly)
+    p.restore()
+
+
+def paint_spline(p: QPainter, sp: dict, current_ms: float | None = None,
+                 editing: bool = False, selected: bool = False,
+                 preview_step: int | None = None):
+    """Pinta una curva Bezier de trayectoria con marcas de spacing, figura
+    seguidora y (en modo edicion) tiradores tipo Graph Editor."""
+    nodes = sp.get("nodes") or []
+    if len(nodes) < 2:
+        return
+    base = QColor(sp.get("color") or REVIEW_COLORS[0])
+    g = float(sp.get("grosor") or 4.0)
+    steps = max(SPLINE_STEPS_MIN, min(SPLINE_STEPS_MAX, int(sp.get("steps") or SPLINE_STEPS_DEFAULT)))
+    eases_map = spline_eases_map(sp)
+    active_step = spline_active_step(sp, current_ms, preview_step)
+    shape = sp.get("shape") or "none"
+
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    path = spline_path(nodes)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    # Sombra + linea principal
+    sombra = QPen(QColor(0, 0, 0, 125), max(2.0, g * 0.72) + 2.0)
+    sombra.setCapStyle(Qt.PenCapStyle.RoundCap)
+    p.setPen(sombra)
+    p.drawPath(path)
+    linea = QPen(QColor(base.red(), base.green(), base.blue(), 230), max(1.6, g * 0.72))
+    linea.setCapStyle(Qt.PenCapStyle.RoundCap)
+    p.setPen(linea)
+    p.drawPath(path)
+
+    # Marcas de spacing / timing sobre la longitud de arco
+    tabla = spline_table(nodes)
+    tick_len = max(4.5, g * 1.4)
+    radio_pt = max(2.4, g * 0.58)
+    for k in range(steps + 1):
+        u = k / steps
+        s = spline_eval_ease(u, sp)
+        x, y, tx, ty = spline_sample(tabla, s)
+        tlen = math.hypot(tx, ty)
+        if tlen > 1e-4:
+            nx, ny = -ty / tlen, tx / tlen
+        else:
+            nx, ny = 0.0, 1.0
+        es_extremo = (k == 0 or k == steps)
+        con_ease = k in eases_map
+        es_actual = editing and selected and (k == active_step)
+        largo = tick_len * (1.35 if (es_extremo or es_actual) else 1.05 if con_ease else 0.85)
+        p.setPen(QPen(QColor(0, 0, 0, 175), max(2.2, g * 0.55)))
+        p.drawLine(QPointF(x - nx * largo, y - ny * largo),
+                   QPointF(x + nx * largo, y + ny * largo))
+        tick_col = (QColor("#ffd60a") if con_ease and not es_extremo
+                    else base if es_extremo else QColor(255, 255, 255, 230))
+        p.setPen(QPen(tick_col, max(1.2, g * 0.3)))
+        p.drawLine(QPointF(x - nx * largo, y - ny * largo),
+                   QPointF(x + nx * largo, y + ny * largo))
+        p.setPen(QPen(QColor(0, 0, 0, 180), 1.0))
+        p.setBrush(QColor("#ffd60a") if con_ease else (base if es_extremo else QColor("white")))
+        r = radio_pt * (1.35 if es_extremo else 1.15 if con_ease else 0.85)
+        p.drawEllipse(QPointF(x, y), r, r)
+        if es_actual:
+            # Halo en el frame actualmente seleccionado para ver donde actua Ease in / Ease out
+            halo_r = r + max(3.5, g * 0.9)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(0, 0, 0, 190), 3.0))
+            p.drawEllipse(QPointF(x, y), halo_r, halo_r)
+            p.setPen(QPen(QColor("#5ac8fa"), 1.6))
+            p.drawEllipse(QPointF(x, y), halo_r, halo_r)
+
+    # Figura seguidora (cubo, circulo o triangulo)
+    if shape in ("circle", "cube", "triangle"):
+        fu = spline_follower_u(sp, current_ms, preview_step)
+        if fu is not None:
+            fs = spline_eval_ease(fu, sp)
+            fx, fy, ftx, fty = spline_sample(tabla, fs)
+            _paint_follower_shape(p, shape, fx, fy, ftx, fty, base, g)
+
+    # Tiradores tipo Graph Editor (solo al editar con la herramienta activa)
+    if editing:
+        n = len(nodes)
+        r_nodo = max(5.0, g * 1.25)
+        r_h = max(3.8, g * 0.92)
+        for i, nd in enumerate(nodes):
+            nx, ny = float(nd["x"]), float(nd["y"])
+            if selected:
+                broken = bool(nd.get("broken"))
+                col_h = QColor("#ffd60a") if broken else QColor("#5ac8fa")
+                for clave, ok in (("hin", i > 0), ("hout", i < n - 1)):
+                    if not ok:
+                        continue
+                    hx = nx + float(nd[clave][0])
+                    hy = ny + float(nd[clave][1])
+                    p.setPen(QPen(QColor(0, 0, 0, 160), 2.4))
+                    p.drawLine(QPointF(nx, ny), QPointF(hx, hy))
+                    p.setPen(QPen(QColor(255, 255, 255, 220), 1.2))
+                    p.drawLine(QPointF(nx, ny), QPointF(hx, hy))
+                    # Rombo en la punta del tirador, como en el Graph Editor
+                    rombo = QPainterPath()
+                    rombo.moveTo(hx, hy - r_h)
+                    rombo.lineTo(hx + r_h, hy)
+                    rombo.lineTo(hx, hy + r_h)
+                    rombo.lineTo(hx - r_h, hy)
+                    rombo.closeSubpath()
+                    p.setPen(QPen(QColor(0, 0, 0, 200), 1.2))
+                    p.setBrush(col_h)
+                    p.drawPath(rombo)
+            # Nodo de control (cuadrado blanco con borde del color)
+            p.setPen(QPen(QColor(0, 0, 0, 210), 2.4))
+            p.setBrush(QColor("white") if selected else QColor(220, 220, 220, 210))
+            p.drawRect(QRectF(nx - r_nodo, ny - r_nodo, 2 * r_nodo, 2 * r_nodo))
+            p.setPen(QPen(base, 1.6))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(QRectF(nx - r_nodo, ny - r_nodo, 2 * r_nodo, 2 * r_nodo))
+    p.restore()
+
+
+def paint_splines(p: QPainter, splines: list[dict], W: float, H: float,
+                  current_ms: float | None = None, editing: bool = False,
+                  selected_id: str | None = None,
+                  preview_steps: dict | None = None):
+    """Pinta todas las trayectorias Bezier escaladas a W x H."""
+    if not splines or W <= 0 or H <= 0:
+        return
+    preview_steps = preview_steps or {}
+    for sp in splines:
+        sw, sh = sp.get("w") or W, sp.get("h") or H
+        p.save()
+        if sw > 0 and sh > 0 and (sw != W or sh != H):
+            p.scale(W / sw, H / sh)
+        sid = sp.get("id")
+        paint_spline(p, sp, current_ms, editing=editing,
+                     selected=(editing and sid == selected_id),
+                     preview_step=preview_steps.get(sid))
+        p.restore()
+
+
+def clean_spline(d) -> dict | None:
+    """Una curva Bezier de trayectoria leida de un json, o None si no vale."""
+    if not isinstance(d, dict):
+        return None
+    nodos = []
+    for nd in d.get("nodes") or []:
+        if not isinstance(nd, dict):
+            continue
+        x, y = nd.get("x"), nd.get("y")
+        if (not isinstance(x, (int, float)) or isinstance(x, bool) or not math.isfinite(x)
+                or not isinstance(y, (int, float)) or isinstance(y, bool) or not math.isfinite(y)):
+            continue
+        def _vec(v):
+            if (isinstance(v, (list, tuple)) and len(v) == 2
+                    and all(isinstance(c, (int, float)) and not isinstance(c, bool)
+                            and math.isfinite(c) for c in v)):
+                return [round(float(v[0]), 1), round(float(v[1]), 1)]
+            return [0.0, 0.0]
+        nodos.append({
+            "x": round(float(x), 1), "y": round(float(y), 1),
+            "hin": _vec(nd.get("hin")), "hout": _vec(nd.get("hout")),
+            "broken": bool(nd.get("broken", False)),
+        })
+    if len(nodos) < 2:
+        return None
+    sid = d.get("id")
+    sid = sid if isinstance(sid, str) and sid.strip() else new_layer_id()
+    color = d.get("color")
+    color = color if isinstance(color, str) and QColor(color).isValid() else REVIEW_COLORS[0]
+    g = d.get("grosor")
+    grosor = float(g) if isinstance(g, (int, float)) and not isinstance(g, bool) \
+        and 0 < g < 1000 else 4.0
+    st = d.get("steps")
+    steps = (int(max(SPLINE_STEPS_MIN, min(SPLINE_STEPS_MAX, st)))
+             if isinstance(st, (int, float)) and not isinstance(st, bool) and math.isfinite(st)
+             else SPLINE_STEPS_DEFAULT)
+    def _pct(v):
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+            return int(max(0, min(100, round(v))))
+        return 0
+    shape = d.get("shape")
+    shape = shape if shape in SPLINE_SHAPES else "none"
+    sms = d.get("start_ms")
+    start_ms = int(sms) if isinstance(sms, (int, float)) and not isinstance(sms, bool) and sms >= 0 else 0
+    fms = d.get("frame_ms")
+    frame_ms = (round(float(fms), 2) if isinstance(fms, (int, float)) and not isinstance(fms, bool)
+                and 1.0 <= fms <= 2000.0 else 40.0)
+    out = {
+        "id": sid, "color": color, "grosor": grosor,
+        "steps": steps, "ease_start": _pct(d.get("ease_start")),
+        "ease_end": _pct(d.get("ease_end")), "shape": shape,
+        "start_ms": start_ms, "frame_ms": frame_ms, "nodes": nodos,
+    }
+    if isinstance(d.get("eases"), dict):
+        out["eases"] = d["eases"]
+    _sync_spline_eases(out, spline_eases_map(out))
+    for k in ("w", "h"):
+        v = d.get(k)
+        out[k] = int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) \
+            and 0 <= v < 10 ** 7 else 0
+    return out
+
+
+def clean_splines(crudo) -> dict[str, list[dict]]:
+    """Las trayectorias Bezier de los videos leidas de un json: {ruta: [spline]}."""
+    limpio = {}
+    if not isinstance(crudo, dict):
+        return limpio
+    for p, lista in crudo.items():
+        if not isinstance(p, str) or not isinstance(lista, list):
+            continue
+        curvas = [s for s in map(clean_spline, lista) if s]
+        if curvas:
+            limpio[p] = curvas
+    return limpio
+
+
+def merge_splines(mias: list[dict], nuevas: list[dict]) -> list[dict]:
+    """Funde dos listas de trayectorias sin duplicar ids."""
+    out = [dict(s) for s in mias]
+    vistos = {s.get("id") for s in out}
+    for s in nuevas:
+        if s.get("id") not in vistos:
+            out.append(dict(s))
+            vistos.add(s.get("id"))
+    return out
+
+
+def review_annotation_overlay(a: dict | None, W: int, H: int,
+                              caption: bool = True) -> QImage | None:
+    """Capa transparente ARGB32_Premultiplied con los dibujos y el pie de texto
+    de una anotacion 'a', para componerla sobre varios fotogramas sin
+    re-rasterizarla en cada uno."""
+    if a is None or W <= 0 or H <= 0:
+        return None
+    if review_needs_turn(a, W, H):
+        a = turned_review(a)
+    texto = (review_text(a) if caption and (a.get("comment") or "").strip() else "")
+    if not a.get("draw") and not texto:
+        return None
+    ov = QImage(W, H, QImage.Format.Format_ARGB32_Premultiplied)
+    ov.fill(Qt.GlobalColor.transparent)
+    p = QPainter(ov)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    w, h = a.get("w") or W, a.get("h") or H
+    p.scale(W / w, H / h)
     for f in a.get("draw") or []:
         paint_shape(p, f)
     if texto:
         paint_review_caption(p, w, h, texto)
+    p.end()
+    return ov
+
+
+def review_frame_image(frame: QImage, a: dict | None, caption: bool = True,
+                       arcs: list[dict] | None = None,
+                       splines: list[dict] | None = None,
+                       ms: float | None = None,
+                       tol_ms: float = 20.0) -> QImage:
+    """Un fotograma del video con la anotacion que le toca encima (dibujo, arcos,
+    trayectorias Bezier y, si caption, el comentario abajo), tal como se ve en
+    el visor."""
+    img = frame.convertToFormat(QImage.Format.Format_RGB32)
+    if img.isNull():
+        return img
+    tiene_arcos = bool(arcs)
+    tiene_splines = bool(splines)
+    if a is None and not tiene_arcos and not tiene_splines:
+        return img
+    if a is not None and review_needs_turn(a, img.width(), img.height()):
+        a = turned_review(a)
+    texto = (review_text(a) if a is not None and caption and (a.get("comment") or "").strip()
+             else "")
+    if (a is None or (not a.get("draw") and not texto)) and not tiene_arcos and not tiene_splines:
+        return img
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    if tiene_arcos:
+        paint_arcs(p, arcs, img.width(), img.height(), ms, tol_ms)
+    if tiene_splines:
+        paint_splines(p, splines, img.width(), img.height(), ms, editing=False)
+    if a is not None and (a.get("draw") or texto):
+        w, h = a.get("w") or img.width(), a.get("h") or img.height()
+        p.save()
+        p.scale(img.width() / w, img.height() / h)
+        for f in a.get("draw") or []:
+            paint_shape(p, f)
+        if texto:
+            paint_review_caption(p, w, h, texto)
+        p.restore()
     p.end()
     return img
 
@@ -3721,10 +6572,14 @@ def build_export(folders: list, categories: list, edits: dict,
                  extras: dict | None = None,
                  video_marks: dict | None = None,
                  notes: dict | None = None,
-                 video_reviews: dict | None = None) -> dict:
+                 video_reviews: dict | None = None,
+                 video_arcs: dict | None = None,
+                 video_splines: dict | None = None) -> dict:
     video_marks = video_marks or {}
     notes = notes or {}
     video_reviews = video_reviews or {}
+    video_arcs = video_arcs or {}
+    video_splines = video_splines or {}
     todas = list(folders)
     for c, _ in iter_cats(categories):
         todas.extend(c["images"])
@@ -3732,6 +6587,8 @@ def build_export(folders: list, categories: list, edits: dict,
     todas.extend(video_marks)
     todas.extend(notes)
     todas.extend(video_reviews)
+    todas.extend(video_arcs)
+    todas.extend(video_splines)
     raiz = common_root(todas)
 
     def cats(lista):
@@ -3749,6 +6606,10 @@ def build_export(folders: list, categories: list, edits: dict,
         d["notes"] = {to_portable(p, raiz): n for p, n in notes.items()}
     if video_reviews:
         d["video_reviews"] = {to_portable(p, raiz): a for p, a in video_reviews.items()}
+    if video_arcs:
+        d["video_arcs"] = {to_portable(p, raiz): a for p, a in video_arcs.items()}
+    if video_splines:
+        d["video_splines"] = {to_portable(p, raiz): s for p, s in video_splines.items()}
     d.update(extras or {})
     return d
 
@@ -3769,6 +6630,18 @@ def read_export_reviews(data: dict, raiz: str) -> dict[str, list[dict]]:
     """Las anotaciones de video de un archivo exportado, con rutas de este equipo."""
     return {from_portable(p, raiz): a
             for p, a in clean_reviews(data.get("video_reviews")).items()}
+
+
+def read_export_arcs(data: dict, raiz: str) -> dict[str, list[dict]]:
+    """Los arcos de movimiento de un archivo exportado, con rutas de este equipo."""
+    return {from_portable(p, raiz): a
+            for p, a in clean_arcs(data.get("video_arcs")).items()}
+
+
+def read_export_splines(data: dict, raiz: str) -> dict[str, list[dict]]:
+    """Las trayectorias Bezier de un archivo exportado, con rutas de este equipo."""
+    return {from_portable(p, raiz): s
+            for p, s in clean_splines(data.get("video_splines")).items()}
 
 
 def read_export(data: dict, raiz: str):
@@ -3833,11 +6706,12 @@ def open_folder_in_file_manager(folder: str):
 # --------------------------------------------------------------------------- #
 #  Miniaturas en segundo plano, con cache en disco
 # --------------------------------------------------------------------------- #
-def thumb_cache_file(path: str, sig: str) -> Path:
+def thumb_cache_file(path: str, sig: str, ext: str | None = None) -> Path:
     """El archivo de cache de una imagen con una receta concreta.
 
     La firma entra en la clave: cada edicion tiene su propia miniatura, y por
-    eso hay que borrar a mano la de la receta anterior cuando cambia.
+    eso hay que borrar a mano la de la receta anterior cuando cambia. Sin
+    'ext' devuelve el archivo ya existente (.jpg o .png), o .png por defecto.
     """
     try:
         st = os.stat(path)
@@ -3845,26 +6719,180 @@ def thumb_cache_file(path: str, sig: str) -> Path:
     except OSError:
         clave = path
     clave += "|" + sig
-    return CACHE_DIR / (hashlib.sha1(clave.encode("utf-8", "replace")).hexdigest()
-                        + ".png")
+    stem = hashlib.sha1(clave.encode("utf-8", "replace")).hexdigest()
+    if ext is not None:
+        return CACHE_DIR / (stem + ext)
+    jpg = CACHE_DIR / (stem + ".jpg")
+    if jpg.exists():
+        return jpg
+    return CACHE_DIR / (stem + ".png")
 
 
 def drop_thumb_cache(path: str, edit: dict | None):
-    """Tira la miniatura cacheada de una receta que ya no vale."""
-    try:
-        thumb_cache_file(path, edit_signature(edit)).unlink(missing_ok=True)
-    except OSError:
-        pass
+    """Tira la miniatura cacheada de una receta que ya no vale (.jpg y .png)."""
+    sig = edit_signature(edit)
+    for ext in (".jpg", ".png"):
+        try:
+            thumb_cache_file(path, sig, ext).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------- #
+#  Deteccion de imagenes duplicadas o parecidas mediante dHash (64 bits)
+# --------------------------------------------------------------------------- #
+def image_dhash(img: QImage, size: int = 8) -> int | None:
+    """Hash perceptual de diferencias (dHash) de size*size bits (64 por defecto)."""
+    if img is None or img.isNull() or size <= 0:
+        return None
+    peq = img.scaled(size + 1, size,
+                     Qt.AspectRatioMode.IgnoreAspectRatio,
+                     Qt.TransformationMode.SmoothTransformation)
+    if peq.isNull():
+        return None
+    gris = peq.convertToFormat(QImage.Format.Format_Grayscale8)
+    if gris.isNull():
+        return None
+    bpl = gris.bytesPerLine()
+    h = 0
+    if np is not None:
+        arr = np.frombuffer(gris.constBits(), np.uint8, count=size * bpl).reshape(size, bpl)[:, :size + 1]
+        for bit in (arr[:, 1:] > arr[:, :-1]).reshape(-1):
+            h = (h << 1) | int(bit)
+        return h
+    raw = bytes(gris.constBits())[:size * bpl]
+    for y in range(size):
+        off = y * bpl
+        for x in range(size):
+            h = (h << 1) | (1 if raw[off + x + 1] > raw[off + x] else 0)
+    return h
+
+
+def dhash_distance(h1: int, h2: int) -> int:
+    """Distancia Hamming (numero de bits distintos) entre dos hashes dHash."""
+    return bin(int(h1) ^ int(h2)).count("1")
+
+
+def file_dhash(path: str, edit: dict | None = None) -> int | None:
+    """Calcula el dHash de una imagen aprovechando primero la miniatura PNG en cache.
+
+    Evita usar miniaturas JPEG con perdida para que el hash sea determinista e
+    identico entre archivos cacheados y sin cachear (incluso con threshold=0).
+    """
+    if not path or is_empty_file(path) or not is_image(path):
+        return None
+    sig = edit_signature(edit)
+    cache = thumb_cache_file(path, sig, ".png")
+    img = QImage()
+    if cache.exists():
+        img.load(str(cache))
+    if img.isNull():
+        reader = QImageReader(path)
+        reader.setAutoTransform(True)
+        tam = reader.size()
+        k = 1.0
+        if tam.isValid() and (tam.width() > THUMB_BOX or tam.height() > THUMB_BOX):
+            menor = tam.scaled(QSize(THUMB_BOX, THUMB_BOX), Qt.AspectRatioMode.KeepAspectRatio)
+            reader.setScaledSize(menor)
+            k = menor.width() / tam.width() if tam.width() else 1.0
+        elif not tam.isValid():
+            reader.setScaledSize(QSize(THUMB_BOX, THUMB_BOX))
+        img = reader.read()
+        if img.isNull():
+            return None
+        if edit and not is_empty_edit(edit):
+            img = apply_edit(img, scaled_edit(edit, k))
+    return image_dhash(img)
+
+
+def find_similar_images(paths: list[str], threshold: int = 6,
+                        edit_for=None) -> list[list[tuple[str, int]]]:
+    """Agrupa componentes conexas de imagenes cuya distancia Hamming es <= threshold.
+
+    Excluye archivos vacios, videos y sonidos. Devuelve grupos de tamano >= 2
+    ordenados de menor a mayor distancia, cada elemento como (ruta, distancia).
+    """
+    umbral = max(0, int(threshold))
+    candidatas = [p for p in dict.fromkeys(paths or ())
+                  if p and not is_empty_file(p) and is_image(p)]
+    hashes: list[tuple[str, int]] = []
+    for p in candidatas:
+        ed = edit_for(p) if callable(edit_for) else None
+        h = file_dhash(p, ed)
+        if h is not None:
+            hashes.append((p, h))
+    n = len(hashes)
+    if n < 2:
+        return []
+    padre = list(range(n))
+
+    def raiz(x: int) -> int:
+        while padre[x] != x:
+            padre[x] = padre[padre[x]]
+            x = padre[x]
+        return x
+
+    def unir(a: int, b: int):
+        ra, rb = raiz(a), raiz(b)
+        if ra != rb:
+            padre[rb] = ra
+
+    aristas_min: dict[int, int] = {}
+    pares: list[tuple[int, int, int]] = []
+    for i in range(n):
+        hi = hashes[i][1]
+        for j in range(i + 1, n):
+            d = dhash_distance(hi, hashes[j][1])
+            if d <= umbral:
+                unir(i, j)
+                pares.append((i, j, d))
+
+    comp: dict[int, list[int]] = {}
+    for i in range(n):
+        comp.setdefault(raiz(i), []).append(i)
+    for i, _j, d in pares:
+        r = raiz(i)
+        if r not in aristas_min or d < aristas_min[r]:
+            aristas_min[r] = d
+
+    grupos: list[tuple[tuple, list[tuple[str, int]]]] = []
+    for r, idxs in comp.items():
+        if len(idxs) < 2:
+            continue
+        # Elegimos el representante mas centrado (desempate por orden de entrada)
+        def _clave_rep(idx: int):
+            h0 = hashes[idx][1]
+            ds = [dhash_distance(h0, hashes[k][1]) for k in idxs if k != idx]
+            return (max(ds), sum(ds), idx)
+        rep = min(idxs, key=_clave_rep)
+        h_rep = hashes[rep][1]
+        miembros = [(hashes[k][0], 0 if k == rep else dhash_distance(h_rep, hashes[k][1]), k)
+                    for k in idxs]
+        miembros.sort(key=lambda t: (t[1], t[2]))
+        grupo = [(p, d) for p, d, _k in miembros]
+        min_d = aristas_min.get(r, min(d for _p, d in grupo[1:]))
+        max_d = max(d for _p, d in grupo)
+        grupos.append(((min_d, max_d, -len(grupo), natural_key(grupo[0][0])), grupo))
+
+    grupos.sort(key=lambda par: par[0])
+    return [g for _clave, g in grupos]
 
 
 def prune_cache(max_mb: int = CACHE_MAX_MB):
-    """Recorta la cache al tope, empezando por lo mas viejo.
+    """Recorta la cache al tope, empezando por lo mas viejo (.png y .jpg).
 
     Lo borrado se regenera solo cuando haga falta, asi que no se pierde nada:
     solo se paga volver a crearlo.
     """
+    archivos = []
     try:
-        archivos = [(f, f.stat()) for f in CACHE_DIR.glob("*.png")]
+        with os.scandir(CACHE_DIR) as it:
+            for e in it:
+                if e.name.endswith((".png", ".jpg")):
+                    try:
+                        archivos.append((Path(e.path), e.stat()))
+                    except OSError:
+                        pass
     except OSError:
         return 0, 0
     total = sum(st.st_size for _, st in archivos)
@@ -3907,13 +6935,59 @@ class ThumbSignals(QObject):
     needVideo = Signal(str, str)            # un video sin miniatura en la cache
 
 
+def _save_thumb_atomic(img: QImage, destino: Path, fmt: str, quality: int = -1) -> bool:
+    """Guarda una miniatura en temporal y reemplaza el destino atomicamente."""
+    tmp = destino.with_name("%s.%d.tmp" % (destino.name, threading.get_ident()))
+    try:
+        ok = img.save(str(tmp), fmt, quality) if quality >= 0 else img.save(str(tmp), fmt)
+        if ok:
+            try:
+                os.replace(tmp, destino)
+                return True
+            except OSError:
+                tmp.unlink(missing_ok=True)
+                return bool(img.save(str(destino), fmt, quality)
+                            if quality >= 0 else img.save(str(destino), fmt))
+        tmp.unlink(missing_ok=True)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return False
+
+
+class _ThumbSaveTask(QRunnable):
+    """Guarda en disco el PNG de un video/sonido fuera del hilo grafico."""
+
+    def __init__(self, img: QImage, destino: Path, path: str, sig: str,
+                 signals: ThumbSignals):
+        super().__init__()
+        self.img = img.copy()
+        self.destino = destino
+        self.path = path
+        self.sig = sig
+        self.signals = signals
+        self.setAutoDelete(True)
+
+    @Slot()
+    def run(self):
+        _save_thumb_atomic(self.img, self.destino, "PNG")
+        try:
+            self.signals.done.emit(self.path, self.sig, self.img)
+        except RuntimeError:
+            pass
+
+
 class ThumbTask(QRunnable):
-    def __init__(self, path: str, signals: ThumbSignals, edit: dict | None = None):
+    def __init__(self, path: str, signals: ThumbSignals,
+                 edit: dict | None = None, target_side: int = THUMB_BOX):
         super().__init__()
         self.path = path
         self.signals = signals
         self.edit = edit
         self.sig = edit_signature(edit)
+        self.target_side = max(1, int(target_side))
         self.setAutoDelete(True)
 
     def _cache_file(self) -> Path:
@@ -3922,8 +6996,9 @@ class ThumbTask(QRunnable):
     @Slot()
     def run(self):
         if is_empty_file(self.path):            # no hay archivo: su dibujo
+            lado = self.target_side
             self.signals.done.emit(self.path, self.sig,
-                                   empty_file_picture(THUMB_BOX, THUMB_BOX * 3 // 4))
+                                   empty_file_picture(lado, max(1, lado * 3 // 4)))
             return
         cache = self._cache_file()
         img = QImage()
@@ -3954,10 +7029,18 @@ class ThumbTask(QRunnable):
                 img = img.scaled(THUMB_BOX, THUMB_BOX,
                                  Qt.AspectRatioMode.KeepAspectRatio,
                                  Qt.TransformationMode.SmoothTransformation)
-            try:
-                img.save(str(cache), "PNG")
-            except Exception:
-                pass
+            usar_jpg = (not img.hasAlphaChannel()) and not img.text("drilo_duration")
+            destino = thumb_cache_file(self.path, self.sig, ".jpg" if usar_jpg else ".png")
+            _save_thumb_atomic(img, destino, "JPEG" if usar_jpg else "PNG",
+                               85 if usar_jpg else -1)
+        if not img.isNull() and max(img.width(), img.height()) != self.target_side:
+            # escalado ya hecho en segundo plano para no cargar el hilo grafico
+            dur = img.text("drilo_duration")
+            img = img.scaled(self.target_side, self.target_side,
+                             Qt.AspectRatioMode.KeepAspectRatio,
+                             Qt.TransformationMode.SmoothTransformation)
+            if dur and not img.text("drilo_duration"):
+                img.setText("drilo_duration", dur)
         self.signals.done.emit(self.path, self.sig, img)
 
 
@@ -3982,6 +7065,11 @@ class VideoThumbnailer(QObject):
         self._timeout.setSingleShot(True)
         self._timeout.setInterval(VIDEO_THUMB_TIMEOUT_MS)
         self._timeout.timeout.connect(lambda: self._terminar(QImage()))
+        self._save_pool = QThreadPool()
+        self._save_pool.setMaxThreadCount(2)
+        self._save_signals = ThumbSignals(self)
+        self._save_signals.done.connect(self._on_saved, Qt.ConnectionType.QueuedConnection)
+        self._saving = 0
 
     def request(self, path: str, sig: str):
         pedido = (path, sig)
@@ -3998,7 +7086,7 @@ class VideoThumbnailer(QObject):
         self._queue.clear()
 
     def busy(self) -> bool:
-        return self._actual is not None or bool(self._queue)
+        return self._actual is not None or bool(self._queue) or self._saving > 0
 
     def _siguiente(self):
         if self._actual is not None or not self._queue:
@@ -4066,14 +7154,20 @@ class VideoThumbnailer(QObject):
             player.deleteLater()
             sink.deleteLater()
         if not img.isNull():
-            try:
-                img.save(str(thumb_cache_file(path, sig)), "PNG")
-            except Exception:
-                pass
-        elif is_audio(path):
-            img = audio_picture(path)       # sin duracion, y sin guardarla: se reintenta
-        self.done.emit(path, sig, img)
+            # el guardado a disco va en segundo plano para no bloquear el hilo grafico
+            destino = thumb_cache_file(path, sig, ".png")
+            self._saving += 1
+            self._save_pool.start(_ThumbSaveTask(img, destino, path, sig, self._save_signals))
+        else:
+            if is_audio(path):
+                img = audio_picture(path)       # sin duracion, y sin guardarla: se reintenta
+            self.done.emit(path, sig, img)
         QTimer.singleShot(0, self._siguiente)
+
+    @Slot(str, str, QImage)
+    def _on_saved(self, path: str, sig: str, img: QImage):
+        self._saving = max(0, self._saving - 1)
+        self.done.emit(path, sig, img)
 
 
 # --------------------------------------------------------------------------- #
@@ -4087,11 +7181,13 @@ class ThumbModel(QAbstractListModel):
         # OrderedDict como cache LRU: la ultima usada al final, se tira por
         # delante. Sin tope, recorrer una biblioteca grande se comia gigas.
         self._pix: "OrderedDict[str, QPixmap]" = OrderedDict()
+        self._scaled_pix: dict[str, QPixmap] = {}   # copias escaladas al tamano self.icon actual
         self._bytes = 0
         self.max_bytes = THUMB_RAM_MB * 1024 * 1024
-        self._ph: dict[int, QPixmap] = {}       # marcos vacios, aparte del LRU
+        self._ph: dict[int, QPixmap] = {}       # marco vacio del tamano actual, aparte del LRU
         self._queue: deque = deque()            # pedidas; la ultima, la primera
         self._pending: set[str] = set()         # en cola o en vuelo
+        self._running: set[str] = set()         # tareas actualmente en vuelo en la pool
         self._inflight = 0
         self._failed: set[str] = set()
         self.icon = 160
@@ -4121,6 +7217,7 @@ class ThumbModel(QAbstractListModel):
         self._recortar()
 
     def _soltar(self, path: str):
+        self._scaled_pix.pop(path, None)
         pm = self._pix.pop(path, None)
         if pm is not None:
             self._bytes -= self._peso(pm)
@@ -4133,6 +7230,7 @@ class ThumbModel(QAbstractListModel):
         """
         while self._bytes > self.max_bytes and len(self._pix) > THUMB_KEEP_MIN:
             viejo, pm = self._pix.popitem(last=False)
+            self._scaled_pix.pop(viejo, None)
             self._bytes -= self._peso(pm)
 
     def ram_bytes(self) -> int:
@@ -4140,15 +7238,19 @@ class ThumbModel(QAbstractListModel):
 
     def _vaciar_cache(self):
         self._pix.clear()
+        self._scaled_pix.clear()
         self._bytes = 0
 
     def set_paths(self, paths: list[str]):
         self.beginResetModel()
         self._paths = paths
         self._row = {p: i for i, p in enumerate(paths)}
+        self._scaled_pix.clear()
         self._queue.clear()
-        self._pending.clear()
+        self._pending = set(self._running)      # no olvidar lo que aun corre en hilos
         if self.videos is not None:
+            if self.videos._actual is not None:
+                self._pending.add(self.videos._actual[0])
             self.videos.clear()             # lo que quedaba en cola ya no se mira
         self.endResetModel()
 
@@ -4162,8 +7264,13 @@ class ThumbModel(QAbstractListModel):
         if px == self.icon:
             return
         self.icon = px
-        self._queue.clear()
-        self._pending.clear()
+        self._scaled_pix.clear()
+        # solo se descartan las que seguian en cola; las tareas en vuelo siguen
+        # marcadas en _pending/_running para no lanzar duplicados simultaneos
+        while self._queue:
+            p = self._queue.pop()
+            if p not in self._running:
+                self._pending.discard(p)
         if self._paths:
             self.dataChanged.emit(self.index(0), self.index(len(self._paths) - 1))
 
@@ -4211,14 +7318,24 @@ class ThumbModel(QAbstractListModel):
             if pm is not None:
                 self._pix.move_to_end(path)     # recien usada: la ultima en caer
                 lado = max(pm.width(), pm.height())
-                if lado != self.icon:
-                    # de otro tamano: se ajusta ya con lo que hay; si hay que
-                    # agrandarla se pide tambien la nitida a la cache de disco
-                    pm = pm.scaled(self.icon, self.icon, Qt.AspectRatioMode.KeepAspectRatio,
-                                   Qt.TransformationMode.SmoothTransformation)
-                    self._guardar(path, pm)
-                    if lado < self.icon:
-                        self._request(path)
+                if lado > self.icon:
+                    # conservamos el pixmap grande en _pix: al volver a agrandar
+                    # el slider no hace falta volver a disco ni a la pool
+                    peq = self._scaled_pix.get(path)
+                    if peq is None:
+                        peq = pm.scaled(self.icon, self.icon, Qt.AspectRatioMode.KeepAspectRatio,
+                                        Qt.TransformationMode.SmoothTransformation)
+                        self._scaled_pix[path] = peq
+                    return peq
+                if lado < self.icon:
+                    # se muestra ya ampliado temporalmente y se pide el nitido
+                    grande = self._scaled_pix.get(path)
+                    if grande is None:
+                        grande = pm.scaled(self.icon, self.icon, Qt.AspectRatioMode.KeepAspectRatio,
+                                           Qt.TransformationMode.SmoothTransformation)
+                        self._scaled_pix[path] = grande
+                    self._request(path)
+                    return grande
                 return pm
             self._request(path)
             return self._placeholder()
@@ -4242,6 +7359,7 @@ class ThumbModel(QAbstractListModel):
     def _placeholder(self) -> QPixmap:
         pm = self._ph.get(self.icon)
         if pm is None:
+            self._ph.clear()
             pm = QPixmap(self.icon, self.icon)
             pm.fill(QColor(0, 0, 0, 0))
             p = QPainter(pm)
@@ -4256,7 +7374,8 @@ class ThumbModel(QAbstractListModel):
         filas = []
         for p in paths:
             self._soltar(p)
-            self._pending.discard(p)
+            if p not in self._running:
+                self._pending.discard(p)
             self._failed.discard(p)
             try:
                 self._queue.remove(p)
@@ -4276,25 +7395,30 @@ class ThumbModel(QAbstractListModel):
         llegada; al saltar al final de una carpeta grande, tus miniaturas
         esperaban detras de cientos que ya no estabas mirando.
         """
-        if path in self._pending or path in self._failed:
+        if path in self._pending or path in self._running or path in self._failed:
             return
         self._pending.add(path)
         self._queue.appendleft(path)
         while len(self._queue) > THUMB_QUEUE_MAX:
             olvidada = self._queue.pop()        # la mas vieja: ya no se mira
-            self._pending.discard(olvidada)
+            if olvidada not in self._running:
+                self._pending.discard(olvidada)
         self._pump()
 
     def _pump(self):
         while self._inflight < self.pool.maxThreadCount() and self._queue:
             path = self._queue.popleft()
+            if path in self._running:
+                continue
             self._inflight += 1
-            self.pool.start(ThumbTask(path, self.signals, self.edit_for(path)))
+            self._running.add(path)
+            self.pool.start(ThumbTask(path, self.signals, self.edit_for(path), self.icon))
 
     @Slot(str, str)
     def _on_need_video(self, path: str, sig: str):
         # el hilo queda libre para otras miniaturas; el video sigue pendiente
         self._inflight = max(0, self._inflight - 1)
+        self._running.discard(path)
         self._pump()
         if self.videos is None and is_audio(path):
             self._pending.discard(path)
@@ -4313,22 +7437,26 @@ class ThumbModel(QAbstractListModel):
     @Slot(str, str, QImage)
     def _on_thumb(self, path: str, sig: str, img: QImage):
         self._inflight = max(0, self._inflight - 1)
+        self._running.discard(path)
         self._pending.discard(path)
         self._pump()
         self._accept(path, sig, img)
 
     def _accept(self, path: str, sig: str, img: QImage):
         if sig != edit_signature(self.edit_for(path)):
-            return                          # la edicion cambio mientras cargaba
+            if path in self._row:               # la edicion cambio en vuelo: re-pedir ya
+                self._request(path)
+            return
         if img.isNull():
             self._failed.add(path)
             return
         duracion = img.text("drilo_duration")
         if duracion.isdigit():
             self.durations[path] = int(duracion)
-        self._guardar(path, QPixmap.fromImage(
-            img.scaled(self.icon, self.icon, Qt.AspectRatioMode.KeepAspectRatio,
-                       Qt.TransformationMode.SmoothTransformation)))
+        if max(img.width(), img.height()) != self.icon:
+            img = img.scaled(self.icon, self.icon, Qt.AspectRatioMode.KeepAspectRatio,
+                             Qt.TransformationMode.SmoothTransformation)
+        self._guardar(path, QPixmap.fromImage(img))
         row = self._row.get(path)
         if row is None:
             return
@@ -4343,13 +7471,15 @@ class ThumbDelegate(QStyledItemDelegate):
     """Anade a la miniatura los puntos de sus categorias y la marca A o B."""
 
     def __init__(self, colors_for, mark_of, is_edited, parent=None,
-                 note_of=lambda path: None, removed_of=lambda path: False):
+                 note_of=lambda path: None, removed_of=lambda path: False,
+                 hover_of=lambda path: None):
         super().__init__(parent)
         self.removed_of = removed_of
         self.colors_for = colors_for
         self.mark_of = mark_of
         self.is_edited = is_edited
         self.note_of = note_of
+        self.hover_of = hover_of
 
     PAD = 6             # aire para los marcos: el azul por fuera, el verde dentro
 
@@ -4479,8 +7609,47 @@ class ThumbDelegate(QStyledItemDelegate):
             painter.restore()
         super().paint(painter, opt, index)
         path = index.data(PATH_ROLE)
+        hover = self.hover_of(path) if self.hover_of is not None else None
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if hover is not None:
+            r = self._picture_rect(opt, index)
+            pm_h = hover.get("pixmap")
+            if isinstance(pm_h, QPixmap) and not pm_h.isNull():
+                painter.save()
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                painter.fillRect(r, QColor("#111111"))
+                scaled_sz = pm_h.size().scaled(
+                    QSize(max(1, int(round(r.width()))), max(1, int(round(r.height())))),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                )
+                dx = r.left() + (r.width() - scaled_sz.width()) / 2.0
+                dy = r.top() + (r.height() - scaled_sz.height()) / 2.0
+                painter.drawPixmap(QRectF(dx, dy, scaled_sz.width(), scaled_sz.height()),
+                                   pm_h, QRectF(pm_h.rect()))
+                painter.restore()
+            # Linea vertical de scrub estilo FormoXus / DaVinci Resolve
+            frac = max(0.0, min(1.0, float(hover.get("fraction", 0.0))))
+            sx = r.left() + frac * r.width()
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(0, 0, 0, 110))
+            painter.drawRect(QRectF(sx - 2.0, r.top(), 4.0, r.height()))
+            painter.setBrush(QColor("#ff453a"))
+            painter.drawRect(QRectF(sx - 1.0, r.top(), 2.0, r.height()))
+            lbl = hover.get("label") or ""
+            if lbl:
+                f = painter.font()
+                f.setPixelSize(10)
+                f.setBold(True)
+                painter.setFont(f)
+                w_lbl = painter.fontMetrics().horizontalAdvance(lbl) + 12
+                caja = QRectF(r.left() + 5, r.bottom() - 23, min(w_lbl, max(24.0, r.width() - 10)), 18)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(0, 0, 0, 185))
+                painter.drawRoundedRect(caja, 4, 4)
+                painter.setPen(QColor("white"))
+                painter.drawText(caja, Qt.AlignmentFlag.AlignCenter, lbl)
 
         if self.is_edited(path):
             # marco fino: la miniatura ya ensena el resultado, esto avisa de
@@ -4505,10 +7674,11 @@ class ThumbDelegate(QStyledItemDelegate):
             painter.drawEllipse(option.rect.right() - 16, y, 10, 10)
             y += 13
 
-        if is_video(path) or is_audio(path):
-            self._video_badge(painter, opt, index)
-        elif is_gif(path):
-            self._gif_badge(painter, opt, index)
+        if hover is None:
+            if is_video(path) or is_audio(path):
+                self._video_badge(painter, opt, index)
+            elif is_gif(path):
+                self._gif_badge(painter, opt, index)
         nota = self.note_of(path)
         if nota:
             self._note_badge(painter, opt, index, nota)
@@ -4662,14 +7832,17 @@ class FolderDelegate(QStyledItemDelegate):
 
 
 class FolderTree(EmptyHint, QTreeWidget):
-    """Columna izquierda: carpetas soltadas desde el explorador.
+    """Columna izquierda: carpetas soltadas desde el explorador y carpetas
+    virtuales creadas dentro de DriloBoard (sin tocar el disco).
 
     Con 'incluir subcarpetas' marcado, cada carpeta se despliega mostrando
-    las subcarpetas que contienen imagenes. Las carpetas principales se
-    reordenan arrastrandolas; las subcarpetas no (su orden lo pone el disco).
+    las subcarpetas que contienen imagenes. Las carpetas virtuales aceptan
+    soltar carpetas encima para anidarlas; las reales y virtuales se reordenan
+    arrastrandolas; las subcarpetas del disco no (su orden lo pone el disco).
     """
     foldersDropped = Signal(list)
-    reorderRequested = Signal(list, object, bool)   # movidas, destino, debajo
+    foldersDroppedInto = Signal(list, object)        # rutas, vfolder_id destino o None
+    reorderRequested = Signal(list, object, object)  # movidas, destino, 'on'|'above'|'below'
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -4682,18 +7855,19 @@ class FolderTree(EmptyHint, QTreeWidget):
         self.setUniformRowHeights(True)
         self._dragging: list[str] = []
 
-    # --- arrastrar para reordenar -----------------------------------------
+    # --- arrastrar para reordenar o meter en una carpeta virtual ----------
     def startDrag(self, actions):
-        roots = [it for it in self.selectedItems() if it.parent() is None]
-        self._dragging = self.paths_of(roots)
+        dragables = [it for it in self.selectedItems()
+                     if bool(it.flags() & Qt.ItemFlag.ItemIsDragEnabled)]
+        self._dragging = self.paths_of(dragables)
         if self._dragging:
             super().startDrag(Qt.DropAction.MoveAction)
 
-    def _root_at(self, pos) -> str | None:
+    def _target_item_at(self, pos):
         it = self.itemAt(pos)
-        while it is not None and it.parent() is not None:
+        while it is not None and not (it.flags() & Qt.ItemFlag.ItemIsDragEnabled):
             it = it.parent()
-        return it.data(0, Qt.ItemDataRole.UserRole) if it else None
+        return it
 
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls() or self._dragging:
@@ -4701,9 +7875,10 @@ class FolderTree(EmptyHint, QTreeWidget):
 
     def dragMoveEvent(self, e):
         if e.mimeData().hasUrls():
+            super().dragMoveEvent(e)
             e.acceptProposedAction()
         elif self._dragging:
-            super().dragMoveEvent(e)        # dibuja la linea de insercion
+            super().dragMoveEvent(e)        # dibuja la linea o resalta la carpeta virtual
             e.accept()
 
     def dropEvent(self, e):
@@ -4718,14 +7893,28 @@ class FolderTree(EmptyHint, QTreeWidget):
                 elif os.path.isfile(p):
                     folders.append(os.path.normpath(os.path.dirname(p)))
             if folders:
-                self.foldersDropped.emit(folders)
+                it = self.itemAt(e.position().toPoint())
+                dest = (it.data(0, Qt.ItemDataRole.UserRole)
+                        if it is not None and is_virtual_folder(it.data(0, Qt.ItemDataRole.UserRole))
+                        and self.dropIndicatorPosition() == QAbstractItemView.DropIndicatorPosition.OnItem
+                        else None)
+                if dest:
+                    self.foldersDroppedInto.emit(folders, dest)
+                else:
+                    self.foldersDropped.emit(folders)
                 e.acceptProposedAction()
             return
         if self._dragging:
-            below = (self.dropIndicatorPosition() ==
-                     QAbstractItemView.DropIndicatorPosition.BelowItem)
-            self.reorderRequested.emit(self._dragging,
-                                       self._root_at(e.position().toPoint()), below)
+            it = self._target_item_at(e.position().toPoint())
+            target = it.data(0, Qt.ItemDataRole.UserRole) if it is not None else None
+            ind = self.dropIndicatorPosition()
+            if ind == QAbstractItemView.DropIndicatorPosition.OnItem and is_virtual_folder(target):
+                pos = "on"
+            elif ind == QAbstractItemView.DropIndicatorPosition.AboveItem:
+                pos = "above"
+            else:
+                pos = "below"
+            self.reorderRequested.emit(self._dragging, target, pos)
             self._dragging = []
             e.acceptProposedAction()
 
@@ -4740,8 +7929,22 @@ class FolderTree(EmptyHint, QTreeWidget):
     def paths_of(self, items) -> list[str]:
         return [it.data(0, Qt.ItemDataRole.UserRole) for it in items]
 
+    @staticmethod
+    def item_key(it) -> str:
+        """Clave unica del item segun su posicion en el arbol: evita que una
+        carpeta anadida como raiz colisione con la misma ruta vista como
+        subcarpeta dentro de su carpeta padre."""
+        partes = []
+        cur = it
+        while cur is not None:
+            k = cur.data(0, Qt.ItemDataRole.UserRole)
+            partes.append(k if isinstance(k, str) else "")
+            cur = cur.parent()
+        partes.reverse()
+        return "\t".join(partes)
+
     def expanded_paths(self) -> set[str]:
-        return {it.data(0, Qt.ItemDataRole.UserRole)
+        return {self.item_key(it)
                 for it in self.all_items() if it.isExpanded()}
 
     def root_paths(self) -> list[str]:
@@ -5452,6 +8655,7 @@ class MarkSlider(QSlider):
         self.cells = True                   # cada fotograma ocupa un tramo (video); False: un punto (GIF)
         self.first_label = 0                # el numero del primer fotograma en la regla
         self.cached: list[tuple[float, float]] = []    # tramos ya en memoria
+        self.waveform: list[float] | None = None       # forma de onda normalizada (0..1)
         self._alto = TIMELINE_H
         self.setMinimumHeight(TIMELINE_H)
         self.setMouseTracking(True)
@@ -5492,6 +8696,13 @@ class MarkSlider(QSlider):
         tramos = list(tramos)
         if tramos != self.cached:
             self.cached = tramos
+            self.update()
+
+    def set_waveform(self, peaks: list[float] | None):
+        """Barras de forma de onda normalizadas (0..1) pintadas detras del carril."""
+        norm = [max(0.0, min(1.0, float(v))) for v in peaks] if peaks else None
+        if norm != self.waveform:
+            self.waveform = norm
             self.update()
 
     # --- fotogramas ---------------------------------------------------------
@@ -5624,6 +8835,8 @@ class MarkSlider(QSlider):
         if hi <= lo:
             p.end()
             return
+        if self.waveform:
+            self._paint_waveform(p, x0 + 1.0, x1 - 1.0, arriba + 1.0, abajo - 1.0)
         acento = QColor(theme_color("accent"))
         if not self.isEnabled():
             acento.setAlpha(110)
@@ -5691,6 +8904,31 @@ class MarkSlider(QSlider):
     def _playing_smooth(self) -> bool:
         """Reproduciendo, la aguja corre con el tiempo; en pausa, se clava en su fotograma."""
         return bool(self.property("playing"))
+
+    def _paint_waveform(self, p: QPainter, x0: float, x1: float,
+                        arriba: float, abajo: float):
+        """Forma de onda sutil centrada detras del carril de la barra de tiempo."""
+        peaks = self.waveform
+        n = len(peaks) if peaks else 0
+        ancho = x1 - x0
+        alto = abajo - arriba
+        if n <= 0 or ancho < 4.0 or alto < 3.0:
+            return
+        centro = (arriba + abajo) * 0.5
+        mitad_max = alto * 0.44
+        color = QColor(theme_color("dim"))
+        color.setAlpha(80 if _theme == "dark" else 70)
+        p.save()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(color)
+        paso = ancho / n
+        barra_w = max(1.0, paso - (0.7 if paso >= 2.2 else 0.0))
+        for k, v in enumerate(peaks):
+            if v <= 0.005:
+                continue
+            h = max(1.5, v * mitad_max * 2.0)
+            p.drawRect(QRectF(x0 + k * paso, centro - h * 0.5, barra_w, h))
+        p.restore()
 
     def _paint_ruler(self, p: QPainter, x0: float, x1: float, arriba: float, abajo: float,
                      px: float):
@@ -6176,6 +9414,56 @@ class OnionItem(QGraphicsItem):
         p.setOpacity(1.0)
 
 
+LASER_HOLD_S = 0.6                       # tiempo a opacidad completa tras soltar el trazo
+LASER_FADE_S = 1.4                       # tiempo de desvanecimiento suave (total: 2.0 s)
+
+
+def _laser_path(pts: list) -> QPainterPath:
+    path = QPainterPath(QPointF(pts[0][0], pts[0][1]))
+    if len(pts) == 2:
+        path.lineTo(pts[1][0], pts[1][1])
+    else:
+        for i in range(1, len(pts) - 1):
+            mx = (pts[i][0] + pts[i + 1][0]) / 2
+            my = (pts[i][1] + pts[i + 1][1]) / 2
+            path.quadTo(pts[i][0], pts[i][1], mx, my)
+        path.lineTo(pts[-1][0], pts[-1][1])
+    return path
+
+
+def paint_laser_stroke(p: QPainter, forma: dict, fade: float):
+    """Un trazo efimero tipo puntero laser: halo exterior, cuerpo y nucleo brillante."""
+    pts = forma.get("puntos") or []
+    if not pts or fade <= 0.0:
+        return
+    fade = max(0.0, min(1.0, fade))
+    base = QColor(forma.get("color") or REVIEW_COLORS[0])
+    g = float(forma.get("grosor") or 4.0)
+    p.save()
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    if len(pts) == 1:
+        c = QPointF(pts[0][0], pts[0][1])
+        p.setPen(Qt.PenStyle.NoPen)
+        for col, r in ((QColor(base.red(), base.green(), base.blue(), int(95 * fade)), g * 1.4),
+                       (QColor(base.red(), base.green(), base.blue(), int(240 * fade)), g * 0.75),
+                       (QColor(255, 255, 255, int(220 * fade)), max(1.2, g * 0.3))):
+            p.setBrush(col)
+            p.drawEllipse(c, r, r)
+    else:
+        path = _laser_path(pts)
+        for col, ancho in (
+            (QColor(base.red(), base.green(), base.blue(), int(85 * fade)), g * 2.4),
+            (QColor(base.red(), base.green(), base.blue(), int(240 * fade)), g),
+            (QColor(255, 255, 255, int(205 * fade)), max(1.0, g * 0.35)),
+        ):
+            pen = QPen(col, ancho)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            p.drawPath(path)
+    p.restore()
+
+
 class ReviewOverlay(QGraphicsItem):
     """Lo dibujado sobre el fotograma de un video. Siempre pinta los dibujos
     de la anotacion que toca (y, fuera del modo anotar, su comentario en una
@@ -6187,11 +9475,25 @@ class ReviewOverlay(QGraphicsItem):
         self.setZValue(5)
         self.box = QRectF()
         self.shapes: list[dict] = []
+        self.arcs: list[dict] = []           # arcos de movimiento del video
+        self.splines: list[dict] = []        # trayectorias Bezier con tiradores y spacing
+        self.selected_spline_id: str | None = None
+        self.spline_draft: list[list[float]] = []
+        self.spline_preview_steps: dict[str, int] = {}
+        self._sp_drag: dict | None = None
+        self.current_ms: float | None = None
+        self.tol_ms: float = 20.0
         self.caption = ""                    # el comentario del fotograma, o ""
         self.tool: str | None = None         # None: no dibuja
         self.color = REVIEW_COLORS[0]
         self.level = 2
         self.live: dict | None = None        # el dibujo que se esta haciendo
+        self._arc_preview: QPointF | None = None
+        self._arc_new = False
+        self.ephemeral: list[dict] = []      # trazos del pincel efimero (no se guardan)
+        self._laser_timer = QTimer()
+        self._laser_timer.setInterval(33)    # ~30 fps mientras haya trazos desvaneciendose
+        self._laser_timer.timeout.connect(self._tick_laser)
         self.smooth = SMOOTH_DEFAULT         # estabilizacion del lapiz, de 0 a 100
         self._stab: StrokeStabilizer | None = None
         self._cursor: QPointF | None = None  # el raton, por delante del lapiz estabilizado
@@ -6199,6 +9501,13 @@ class ReviewOverlay(QGraphicsItem):
         self.on_press = lambda: None         # se pincho sobre el video con una herramienta
         self.on_shape = lambda forma: None
         self.on_text = lambda punto: None
+        self.on_arc_point = lambda punto, new_arc: None
+        self.on_arc_remove = lambda: None
+        self.on_spline_draft_changed = lambda n: None
+        self.on_spline_created = lambda pts: None
+        self.on_spline_selected = lambda sid: None
+        self.on_spline_updated = lambda sp, desc: None
+        self.on_spline_step_clicked = lambda step: None
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
 
     def boundingRect(self) -> QRectF:
@@ -6212,9 +9521,140 @@ class ReviewOverlay(QGraphicsItem):
     def set_tool(self, tool: str | None):
         self.tool = tool
         self.live = None
-        self.setAcceptedMouseButtons(Qt.MouseButton.LeftButton if tool
-                                     else Qt.MouseButton.NoButton)
+        self._arc_preview = None
+        self._sp_drag = None
+        if tool != "spline" and self.spline_draft:
+            self.spline_draft.clear()
+            self.on_spline_draft_changed(0)
+        botones = (Qt.MouseButton.LeftButton | Qt.MouseButton.RightButton
+                   if tool in ("arc", "spline") else
+                   Qt.MouseButton.LeftButton if tool else Qt.MouseButton.NoButton)
+        self.setAcceptedMouseButtons(botones)
         self.setCursor(Qt.CursorShape.CrossCursor if tool else Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def set_arcs(self, arcs: list[dict], current_ms: float | None, tol_ms: float = 20.0):
+        self.arcs = list(arcs)
+        self.current_ms = current_ms
+        self.tol_ms = tol_ms
+        self.update()
+
+    def set_splines(self, splines: list[dict], selected_id: str | None = None,
+                    current_ms: float | None = None,
+                    preview_steps: dict | None = None):
+        self.splines = list(splines)
+        self.selected_spline_id = selected_id
+        if current_ms is not None:
+            self.current_ms = current_ms
+        if preview_steps is not None:
+            self.spline_preview_steps = dict(preview_steps)
+        self.update()
+
+    def finish_spline_draft(self) -> bool:
+        """Cierra los puntos puestos (al pulsar Enter o Finish) y crea la curva."""
+        if len(self.spline_draft) < 2:
+            return False
+        pts = list(self.spline_draft)
+        self.spline_draft.clear()
+        self.on_spline_draft_changed(0)
+        self.update()
+        self.on_spline_created(pts)
+        return True
+
+    def cancel_spline_draft(self):
+        if self.spline_draft:
+            self.spline_draft.clear()
+            self.on_spline_draft_changed(0)
+            self.update()
+
+    def pop_spline_draft(self) -> bool:
+        if not self.spline_draft:
+            return False
+        self.spline_draft.pop()
+        self.on_spline_draft_changed(len(self.spline_draft))
+        self.update()
+        return True
+
+    def _spline_scale(self, sp: dict) -> tuple[float, float]:
+        W, H = self.box.width(), self.box.height()
+        sw, sh = float(sp.get("w") or W or 1.0), float(sp.get("h") or H or 1.0)
+        sx = (W / sw) if (W > 0 and sw > 0) else 1.0
+        sy = (H / sh) if (H > 0 and sh > 0) else 1.0
+        return sx, sy
+
+    def _hit_spline(self, p: QPointF):
+        """Busca si p cae sobre un tirador, un nodo o la curva de una trayectoria.
+        Devuelve (spline_idx, node_idx_or_None, 'hin'|'hout'|'node'|'curve') o None."""
+        if not self.splines:
+            return None
+        hit_r = max(12.0, self.pen() * 3.0)
+        # 1) Tiradores de la trayectoria seleccionada (prioridad maxima)
+        for si, sp in enumerate(self.splines):
+            if sp.get("id") != self.selected_spline_id:
+                continue
+            sx, sy = self._spline_scale(sp)
+            nodes = sp.get("nodes") or []
+            n = len(nodes)
+            for ni, nd in enumerate(nodes):
+                nx, ny = float(nd["x"]) * sx, float(nd["y"]) * sy
+                for clave, ok in (("hin", ni > 0), ("hout", ni < n - 1)):
+                    if not ok:
+                        continue
+                    dx, dy = float(nd[clave][0]) * sx, float(nd[clave][1]) * sy
+                    if math.hypot(dx, dy) < 1.0:
+                        continue
+                    if math.hypot(p.x() - (nx + dx), p.y() - (ny + dy)) <= hit_r:
+                        return (si, ni, clave)
+        # 2) Nodos (primero de la seleccionada, luego del resto)
+        orden = sorted(range(len(self.splines)),
+                       key=lambda i: 0 if self.splines[i].get("id") == self.selected_spline_id else 1)
+        for si in orden:
+            sp = self.splines[si]
+            sx, sy = self._spline_scale(sp)
+            for ni, nd in enumerate(sp.get("nodes") or []):
+                nx, ny = float(nd["x"]) * sx, float(nd["y"]) * sy
+                if math.hypot(p.x() - nx, p.y() - ny) <= hit_r:
+                    return (si, ni, "node")
+        # 3) Ticks de fotograma de la trayectoria seleccionada (clic para saltar a ese frame)
+        for si, sp in enumerate(self.splines):
+            if sp.get("id") != self.selected_spline_id:
+                continue
+            sx, sy = self._spline_scale(sp)
+            tabla = spline_table(sp.get("nodes") or [], samples_per_seg=32)
+            steps = max(SPLINE_STEPS_MIN, min(SPLINE_STEPS_MAX, int(sp.get("steps") or SPLINE_STEPS_DEFAULT)))
+            mejor = None
+            for k in range(steps + 1):
+                s = spline_eval_ease(k / steps, sp)
+                tx, ty, _dx, _dy = spline_sample(tabla, s)
+                dist = math.hypot(p.x() - tx * sx, p.y() - ty * sy)
+                if dist <= hit_r and (mejor is None or dist < mejor[0]):
+                    mejor = (dist, k)
+            if mejor is not None:
+                return (si, mejor[1], "step")
+        # 4) Cuerpo de la curva (para seleccionarla con un clic)
+        for si in orden:
+            sp = self.splines[si]
+            sx, sy = self._spline_scale(sp)
+            tabla = spline_table(sp.get("nodes") or [], samples_per_seg=24)
+            for _d, x, y, _tx, _ty in tabla:
+                if math.hypot(p.x() - x * sx, p.y() - y * sy) <= hit_r:
+                    return (si, None, "curve")
+        return None
+
+    def clear_ephemeral(self):
+        if self.ephemeral or (self.live and self.live.get("tipo") == "laser"):
+            self.ephemeral.clear()
+            if self.live and self.live.get("tipo") == "laser":
+                self.live = None
+            self._laser_timer.stop()
+            self.update()
+
+    def _tick_laser(self):
+        ahora = time.monotonic()
+        total = LASER_HOLD_S + LASER_FADE_S
+        self.ephemeral = [s for s in self.ephemeral if ahora - s["born"] < total]
+        if not self.ephemeral:
+            self._laser_timer.stop()
         self.update()
 
     def set_content(self, shapes: list[dict], caption: str):
@@ -6230,14 +9670,72 @@ class ReviewOverlay(QGraphicsItem):
                        min(max(p.y(), 0.0), self.box.height()))
 
     def mousePressEvent(self, e):
-        if e.button() != Qt.MouseButton.LeftButton or not self.tool:
+        if not self.tool:
+            e.ignore()
+            return
+        if self.tool == "arc" and e.button() == Qt.MouseButton.RightButton:
+            e.accept()
+            self.on_press()
+            self.on_arc_remove()
+            return
+        if self.tool == "spline" and e.button() == Qt.MouseButton.RightButton:
+            e.accept()
+            self.on_press()
+            if self.spline_draft:
+                self.pop_spline_draft()
+                return
+            p = self._clamp(e.pos())
+            hit = self._hit_spline(p)
+            if hit is not None and hit[2] == "node":
+                si, ni, _ = hit
+                sp = copy.deepcopy(self.splines[si])
+                if len(sp.get("nodes") or []) > 2:
+                    sp["nodes"].pop(ni)
+                    self.on_spline_updated(sp, "remove curve point")
+            return
+        if e.button() != Qt.MouseButton.LeftButton:
             e.ignore()
             return
         e.accept()
         self.on_press()
-        if not self.can_draw():
+        if self.tool != "laser" and not self.can_draw():
             return
         p = self._clamp(e.pos())
+        if self.tool == "spline":
+            if self.spline_draft:
+                ult = self.spline_draft[-1]
+                if math.hypot(p.x() - ult[0], p.y() - ult[1]) >= 2.0:
+                    self.spline_draft.append([round(p.x(), 1), round(p.y(), 1)])
+                    self.on_spline_draft_changed(len(self.spline_draft))
+                    self.update()
+                return
+            shift = bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            hit = None if shift else self._hit_spline(p)
+            if hit is not None:
+                si, ni, part = hit
+                sp = self.splines[si]
+                if sp.get("id") != self.selected_spline_id:
+                    self.selected_spline_id = sp.get("id")
+                    self.on_spline_selected(self.selected_spline_id)
+                if part in ("node", "hin", "hout"):
+                    self._sp_drag = {
+                        "spline_idx": si, "node_idx": ni, "part": part,
+                        "work": copy.deepcopy(sp), "moved": False,
+                    }
+                elif part == "step" and ni is not None:
+                    self.on_spline_step_clicked(int(ni))
+                self.update()
+                return
+            # Clic en zona vacia (o con Mayus): empieza a poner puntos de una curva nueva
+            self.spline_draft = [[round(p.x(), 1), round(p.y(), 1)]]
+            self.on_spline_draft_changed(1)
+            self.update()
+            return
+        if self.tool == "arc":
+            self._arc_preview = p
+            self._arc_new = bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            self.update()
+            return
         if self.tool == "texto":
             self.on_text(p)
             return
@@ -6246,18 +9744,66 @@ class ReviewOverlay(QGraphicsItem):
         presion = pen_pressure() if self.tool == "trazo" else None
         if presion is not None:             # con el Pencil: grosor segun se aprieta
             self.live["presion"] = [round(presion, 2)]
-        self._stab = StrokeStabilizer(self.smooth) if self.tool == "trazo" else None
+        self._stab = (StrokeStabilizer(self.smooth)
+                      if self.tool in ("trazo", "laser") else None)
         if self._stab is not None:
             self._stab.start(p.x(), p.y())
         self._cursor = None
         self.update()
 
+    def mouseDoubleClickEvent(self, e):
+        if (self.tool == "spline" and e.button() == Qt.MouseButton.LeftButton
+                and len(self.spline_draft) >= 2):
+            e.accept()
+            self.finish_spline_draft()
+            return
+        super().mouseDoubleClickEvent(e)
+
     def mouseMoveEvent(self, e):
+        if self._sp_drag is not None:
+            p = self._clamp(e.pos())
+            sp = self._sp_drag["work"]
+            sx, sy = self._spline_scale(sp)
+            lx = p.x() / sx if sx > 0 else p.x()
+            ly = p.y() / sy if sy > 0 else p.y()
+            nd = sp["nodes"][self._sp_drag["node_idx"]]
+            part = self._sp_drag["part"]
+            if part == "node":
+                nd["x"] = round(lx, 1)
+                nd["y"] = round(ly, 1)
+            else:
+                dx = lx - float(nd["x"])
+                dy = ly - float(nd["y"])
+                nd[part] = [round(dx, 1), round(dy, 1)]
+                mods = e.modifiers()
+                if mods & Qt.KeyboardModifier.AltModifier:
+                    nd["broken"] = True
+                elif mods & Qt.KeyboardModifier.ShiftModifier:
+                    nd["broken"] = False
+                if not nd.get("broken"):
+                    other = "hout" if part == "hin" else "hin"
+                    ni = self._sp_drag["node_idx"]
+                    n = len(sp["nodes"])
+                    has_other = (other == "hout" and ni < n - 1) or (other == "hin" and ni > 0)
+                    dlen = math.hypot(dx, dy)
+                    if has_other and dlen > 1e-4:
+                        olen = math.hypot(float(nd[other][0]), float(nd[other][1]))
+                        if olen < 1e-4:
+                            olen = dlen
+                        nd[other] = [round(-dx / dlen * olen, 1),
+                                     round(-dy / dlen * olen, 1)]
+            self._sp_drag["moved"] = True
+            self.update()
+            return
+        if self._arc_preview is not None:
+            self._arc_preview = self._clamp(e.pos())
+            self.update()
+            return
         if self.live is None:
             return
         p = self._clamp(e.pos())
         pts = self.live["puntos"]
-        if self.live["tipo"] == "trazo":
+        if self.live["tipo"] in ("trazo", "laser"):
             if self._stab is not None and self._stab.nivel:
                 # el lapiz va detras del raton: el temblor no llega a la linea
                 self._cursor = p
@@ -6278,6 +9824,20 @@ class ReviewOverlay(QGraphicsItem):
         self.update()
 
     def mouseReleaseEvent(self, e):
+        if self._sp_drag is not None:
+            drag, self._sp_drag = self._sp_drag, None
+            self.update()
+            if drag["moved"]:
+                desc = "move curve handle" if drag["part"] != "node" else "move curve point"
+                self.on_spline_updated(drag["work"], desc)
+            return
+        if self._arc_preview is not None:
+            p, nuevo = self._arc_preview, self._arc_new
+            self._arc_preview = None
+            self._arc_new = False
+            self.update()
+            self.on_arc_point(p, nuevo)
+            return
         forma, self.live = self.live, None
         stab, self._stab, self._cursor = self._stab, None, None
         self.update()
@@ -6291,6 +9851,14 @@ class ReviewOverlay(QGraphicsItem):
                     pts.append([x, y])
                     if "presion" in forma:
                         forma["presion"].append(forma["presion"][-1])
+        if forma["tipo"] == "laser":
+            forma["puntos"] = [[round(x, 1), round(y, 1)] for x, y in pts]
+            forma["born"] = time.monotonic()
+            self.ephemeral.append(forma)
+            if not self._laser_timer.isActive():
+                self._laser_timer.start()
+            self.update()
+            return
         if forma["tipo"] in ("flecha", "rect", "elipse", "linea"):
             if len(pts) < 2 or math.hypot(pts[-1][0] - pts[0][0],
                                           pts[-1][1] - pts[0][1]) < 3:
@@ -6300,8 +9868,38 @@ class ReviewOverlay(QGraphicsItem):
 
     def paint(self, p, option, widget=None):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        for f in self.shapes + ([self.live] if self.live else []):
+        if self.arcs and self.box.width() > 0 and self.box.height() > 0:
+            paint_arcs(p, self.arcs, self.box.width(), self.box.height(),
+                       self.current_ms, self.tol_ms)
+        if self.splines and self.box.width() > 0 and self.box.height() > 0:
+            curvas = list(self.splines)
+            if self._sp_drag is not None:
+                curvas[self._sp_drag["spline_idx"]] = self._sp_drag["work"]
+            paint_splines(p, curvas, self.box.width(), self.box.height(),
+                          self.current_ms, editing=(self.tool == "spline"),
+                          selected_id=self.selected_spline_id,
+                          preview_steps=self.spline_preview_steps)
+        if self.spline_draft:
+            self._paint_spline_draft(p)
+        if self._arc_preview is not None:
+            r = max(4.0, self.pen() * 1.4)
+            p.setPen(QPen(QColor("white"), 1.6))
+            p.setBrush(QColor(self.color))
+            p.drawEllipse(self._arc_preview, r, r)
+        live_perm = self.live if (self.live and self.live.get("tipo") != "laser") else None
+        for f in self.shapes + ([live_perm] if live_perm else []):
             paint_shape(p, f)
+        if self.ephemeral or (self.live and self.live.get("tipo") == "laser"):
+            ahora = time.monotonic()
+            for s in self.ephemeral:
+                edad = ahora - s["born"]
+                if edad <= LASER_HOLD_S:
+                    fade = 1.0
+                else:
+                    fade = max(0.0, 1.0 - (edad - LASER_HOLD_S) / LASER_FADE_S)
+                paint_laser_stroke(p, s, fade)
+            if self.live and self.live.get("tipo") == "laser":
+                paint_laser_stroke(p, self.live, 1.0)
         if self.live and self._cursor is not None:
             # el hilo: del lapiz al raton, para ver cuanto va por detras
             fin = self.live["puntos"][-1]
@@ -6310,6 +9908,30 @@ class ReviewOverlay(QGraphicsItem):
             p.drawLine(QPointF(fin[0], fin[1]), self._cursor)
         if self.caption and self.box.height() > 0:
             self._paint_caption(p)
+
+    def _paint_spline_draft(self, p: QPainter):
+        pts = self.spline_draft
+        base = QColor(self.color)
+        g = self.pen()
+        p.save()
+        if len(pts) >= 2:
+            # Muestra una vista previa en linea discontinua de la curva antes de pulsar Intro
+            nodos = build_spline_nodes([(x, y) for x, y in pts])
+            path = spline_path(nodos)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(0, 0, 0, 150), max(2.2, g * 0.7) + 1.5, Qt.PenStyle.DashLine))
+            p.drawPath(path)
+            p.setPen(QPen(base, max(1.6, g * 0.7), Qt.PenStyle.DashLine))
+            p.drawPath(path)
+        r = max(5.0, g * 1.35)
+        for i, (x, y) in enumerate(pts):
+            p.setPen(QPen(QColor(0, 0, 0, 210), 2.2))
+            p.setBrush(QColor("white") if i == 0 else base)
+            p.drawEllipse(QPointF(x, y), r, r)
+            p.setPen(QPen(base if i == 0 else QColor("white"), 1.4))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(x, y), r, r)
+        p.restore()
 
     def _paint_caption(self, p: QPainter):
         paint_review_caption(p, self.box.width(), self.box.height(), self.caption)
@@ -6442,6 +10064,8 @@ class ReviewBar(QWidget):
     exportVideo = Signal()
     undoShape = Signal()
     clearDrawing = Signal()
+    clearArcs = Signal()
+    clearSplines = Signal()
     commentTyped = Signal()                 # cada tecla; PreviewPane lo guarda con calma
     commentSubmitted = Signal()             # Intro o salir de la caja
     deleteHere = Signal()
@@ -6451,6 +10075,12 @@ class ReviewBar(QWidget):
 
     TOOLS = (("move", None, "Hand: no drawing, just look and pan"),
              ("pencil", "trazo", "Pencil: draw freehand"),
+             ("laser", "laser", "Laser pointer: temporary strokes that fade out after 2 s (not saved)"),
+             ("arc", "arc", "Arc tracker: click a point on each frame to plot motion arcs and spacing "
+                            "(Shift+click: new arc, right-click: remove point)"),
+             ("spline", "spline", "Motion path: click points then press Enter to build a Bezier curve "
+                                  "with handles, timing/spacing subdivisions and a follower shape "
+                                  "(Alt+drag handle to break tangent)"),
              ("line", "linea", "Straight line (hold Shift for 45\u00b0 steps)"),
              ("arrow", "flecha", "Arrow"),
              ("rect", "rect", "Rectangle"),
@@ -6658,18 +10288,31 @@ class ReviewBar(QWidget):
         return self.txt.toPlainText()
 
     def set_state(self, stamp: str, has_drawing: bool, exists: bool, n_total: int,
-                  widest: str | None = None):
+                  widest: str | None = None, has_arcs: bool = False,
+                  arc_active: bool = False, has_splines: bool = False,
+                  spline_active: bool = False):
         self.lbl_stamp.setText(stamp)
         steady_width(self.lbl_stamp, widest or stamp, 110)
-        self.b_undo.setEnabled(has_drawing)
-        self.b_clear.setEnabled(has_drawing)
+        can_edit = (has_splines if spline_active else
+                    has_arcs if arc_active else has_drawing)
+        self.b_undo.setEnabled(can_edit)
+        self.b_clear.setEnabled(can_edit)
+        if spline_active:
+            self.b_undo.setToolTip("Remove the last point of the selected motion path")
+            self.b_clear.setToolTip("Erase the selected motion path")
+        elif arc_active:
+            self.b_undo.setToolTip("Remove the last point of the active arc")
+            self.b_clear.setToolTip("Erase the active arc")
+        else:
+            self.b_undo.setToolTip("Remove the last stroke of this frame")
+            self.b_clear.setToolTip("Erase the whole drawing of this frame (the comment stays)")
         self.b_delete.setEnabled(exists or bool(self.txt.toPlainText().strip()))
         self.b_pdf.setEnabled(True)              # sin anotaciones: primer y ultimo fotograma
-        self.b_video.setEnabled(HAS_VIDEO_EXPORT and n_total > 0)
+        self.b_video.setEnabled(HAS_VIDEO_EXPORT and (n_total > 0 or has_arcs or has_splines))
         self.b_list.setText("Comments (%d)" % n_total if n_total else "Comments")
-        self.b_list.setEnabled(n_total > 0)
+        self.b_list.setEnabled(n_total > 0 or has_arcs or has_splines)
 
-    def set_list(self, lista: list[dict]):
+    def set_list(self, lista: list[dict], n_arcs: int = 0, n_splines: int = 0):
         self.menu_list.clear()
         for a in lista:
             texto = review_text(a)
@@ -6680,11 +10323,196 @@ class ReviewBar(QWidget):
         if lista:
             self.menu_list.addSeparator()
             self.menu_list.addAction("Delete drawn frames\u2026", self.deleteMany.emit)
+        if n_arcs:
+            if lista:
+                self.menu_list.addSeparator()
+            self.menu_list.addAction(
+                "Clear all arcs (%d)" % n_arcs, self.clearArcs.emit)
+        if n_splines:
+            if lista or n_arcs:
+                self.menu_list.addSeparator()
+            self.menu_list.addAction(
+                "Clear all motion paths (%d)" % n_splines, self.clearSplines.emit)
 
     def set_tool(self, tool):
         b = self.tool_buttons.get(tool)
         if b is not None:
             b.setChecked(True)
+
+
+class SplineBar(QWidget):
+    """Controles de la herramienta de curva Bezier (motion path): cerrar la
+    curva con Intro, numero de subdivisiones (spacing), % ease in / ease out en
+    el fotograma seleccionado, figura seguidora (circulo/cubo/triangulo) y
+    reproduccion en vivo."""
+    newPath = Signal()
+    finishDraft = Signal()
+    stepsChanged = Signal(int)
+    easeInChanged = Signal(int)
+    easeOutChanged = Signal(int)
+    easeStartChanged = easeInChanged
+    easeEndChanged = easeOutChanged
+    shapeChanged = Signal(str)
+    playToggled = Signal(bool)
+    anchorStart = Signal()
+
+    SHAPES = (("shape_none", "none", "No follower shape (curve and spacing ticks only)"),
+              ("shape_circle", "circle", "Circle following the path with the marked spacing"),
+              ("shape_cube", "cube", "Cube following the path with the marked spacing"),
+              ("shape_triangle", "triangle", "Triangle following the path along the tangent"))
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 2, 6, 2)
+        lay.setSpacing(4)
+
+        self.b_new = QToolButton()
+        self.b_new.setAutoRaise(True)
+        self.b_new.setText("+ Path")
+        self.b_new.setToolTip("Start placing points for a new motion path (then press Enter)")
+        self.b_new.clicked.connect(self.newPath.emit)
+        lay.addWidget(self.b_new)
+
+        self.b_finish = QToolButton()
+        self.b_finish.setAutoRaise(True)
+        self.b_finish.setText("\u2713 Finish (Enter)")
+        self.b_finish.setToolTip("Connect the placed points into a Bezier curve with handles (Enter)")
+        self.b_finish.clicked.connect(self.finishDraft.emit)
+        self.b_finish.setEnabled(False)
+        lay.addWidget(self.b_finish)
+
+        lay.addSpacing(6)
+        self.sld_steps = BarSlider("Steps", "%d", ancho=90)
+        self.sld_steps.setRange(SPLINE_STEPS_MIN, SPLINE_STEPS_MAX)
+        self.sld_steps.setValue(SPLINE_STEPS_DEFAULT)
+        self.sld_steps.setToolTip("Number of timing/spacing subdivisions along the path")
+        self.sld_steps.valueChanged.connect(self.stepsChanged.emit)
+        lay.addWidget(self.sld_steps)
+
+        self.lbl_ease_frame = QLabel("")
+        themed(self.lbl_ease_frame, css="color:%(caption)s; font-weight:bold;")
+        self.lbl_ease_frame.setToolTip(
+            "Selected frame on the path: Ease in and Ease out apply to this frame "
+            "(move the timeline or click a spacing tick on the curve)")
+        lay.addWidget(self.lbl_ease_frame)
+
+        self.sld_ease_in = BarSlider("Ease in", "%d%%", ancho=100)
+        self.sld_ease_in.setRange(0, 100)
+        self.sld_ease_in.setValue(0)
+        self.sld_ease_in.setToolTip("Ease in at the selected frame (slow in: tighter spacing "
+                                    "approaching this frame)")
+        self.sld_ease_in.valueChanged.connect(self.easeInChanged.emit)
+        self.sld_ease_start = self.sld_ease_in
+        lay.addWidget(self.sld_ease_in)
+
+        self.sld_ease_out = BarSlider("Ease out", "%d%%", ancho=106)
+        self.sld_ease_out.setRange(0, 100)
+        self.sld_ease_out.setValue(0)
+        self.sld_ease_out.setToolTip("Ease out from the selected frame (slow out: tighter spacing "
+                                     "leaving this frame)")
+        self.sld_ease_out.valueChanged.connect(self.easeOutChanged.emit)
+        self.sld_ease_end = self.sld_ease_out
+        lay.addWidget(self.sld_ease_out)
+
+        lay.addSpacing(6)
+        self.shape_group = QButtonGroup(self)
+        self.shape_buttons = {}
+        for icono, sh, tip in self.SHAPES:
+            b = QToolButton()
+            b.setCheckable(True)
+            b.setAutoRaise(True)
+            b.setToolTip(tip)
+            themed(b, icon=icono)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.shape_group.addButton(b)
+            self.shape_buttons[sh] = b
+            b.clicked.connect(lambda _=False, s=sh: self.shapeChanged.emit(s))
+            lay.addWidget(b)
+        self.shape_buttons["circle"].setChecked(True)
+
+        lay.addSpacing(4)
+        self.b_play = QToolButton()
+        self.b_play.setCheckable(True)
+        self.b_play.setAutoRaise(True)
+        themed(self.b_play, icon="play")
+        self.b_play.setToolTip("Preview the follower shape moving along the path with its spacing")
+        self.b_play.toggled.connect(self.playToggled.emit)
+        lay.addWidget(self.b_play)
+
+        self.b_anchor = QToolButton()
+        self.b_anchor.setAutoRaise(True)
+        self.b_anchor.setText("Set start")
+        self.b_anchor.setToolTip("Anchor step 0 of this path to the current video frame")
+        self.b_anchor.clicked.connect(self.anchorStart.emit)
+        lay.addWidget(self.b_anchor)
+
+        lay.addSpacing(6)
+        self.lbl_hint = QLabel("Click points, then Enter  \u00b7  Alt+drag handle: break tangent")
+        themed(self.lbl_hint, css="color:%(caption)s;")
+        lay.addWidget(self.lbl_hint, 1)
+
+        for w in (self.b_new, self.b_finish, self.sld_steps, self.sld_ease_in,
+                  self.sld_ease_out, self.b_play, self.b_anchor):
+            w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        for s in (self.sld_steps, self.sld_ease_in, self.sld_ease_out):
+            s.setFixedHeight(24)
+
+    def set_draft_count(self, n: int):
+        self.b_finish.setEnabled(n >= 2)
+        deshacer = keys_text("Ctrl+Z")
+        if n == 0:
+            self.lbl_hint.setText("Click points, then Enter  \u00b7  Alt+drag handle: break tangent")
+        elif n == 1:
+            self.lbl_hint.setText("1 point placed \u2014 click more points, then Enter (%s undoes)" % deshacer)
+        else:
+            self.lbl_hint.setText("%d points placed \u2014 Enter to create curve  \u00b7  %s undoes point"
+                                  % (n, deshacer))
+
+    def set_values(self, sp: dict | None, playing: bool = False,
+                   step: int | None = None, frame_num: int | None = None):
+        has = sp is not None
+        for w in (self.sld_steps, self.b_play, self.b_anchor):
+            w.setEnabled(has)
+        for b in self.shape_buttons.values():
+            b.setEnabled(has)
+        if sp is not None:
+            steps = max(SPLINE_STEPS_MIN, min(SPLINE_STEPS_MAX, int(sp.get("steps") or SPLINE_STEPS_DEFAULT)))
+            k = 0 if step is None else max(0, min(steps, int(step)))
+            ein, eout = spline_step_ease(sp, k)
+            self.sld_ease_in.setEnabled(k > 0)
+            self.sld_ease_out.setEnabled(k < steps)
+            self.sld_ease_in.setToolTip(
+                "Ease in at frame %s (slow in: tighter spacing approaching this frame)" % (
+                    "F%d" % frame_num if frame_num is not None else "step %d" % k)
+                if k > 0 else "Ease in is available from step 1 onward (no incoming segment at step 0)")
+            self.sld_ease_out.setToolTip(
+                "Ease out from frame %s (slow out: tighter spacing leaving this frame)" % (
+                    "F%d" % frame_num if frame_num is not None else "step %d" % k)
+                if k < steps else "Ease out is available before the last step (no outgoing segment at the end)")
+            self.lbl_ease_frame.setText(
+                ("F%d · %d/%d" % (frame_num, k, steps)) if frame_num is not None else ("%d/%d" % (k, steps)))
+            for s, v in ((self.sld_steps, steps),
+                         (self.sld_ease_in, ein),
+                         (self.sld_ease_out, eout)):
+                s.blockSignals(True)
+                s.setValue(v)
+                s.blockSignals(False)
+                s.update()
+            sh = sp.get("shape") or "none"
+            btn = self.shape_buttons.get(sh)
+            if btn is not None:
+                btn.blockSignals(True)
+                btn.setChecked(True)
+                btn.blockSignals(False)
+        else:
+            self.sld_ease_in.setEnabled(False)
+            self.sld_ease_out.setEnabled(False)
+            self.lbl_ease_frame.setText("")
+        self.b_play.blockSignals(True)
+        self.b_play.setChecked(bool(playing and has))
+        themed(self.b_play, icon="pause" if (playing and has) else "play")
+        self.b_play.blockSignals(False)
 
 
 def shortcut_tip(accion: str) -> str:
@@ -6716,9 +10544,10 @@ class GifPlayer(QObject):
         self.playing = False
         self._reader = None
         self._next = 0                      # el que daria el lector ahora
-        self._frames: dict[int, QImage] = {}
+        self._frames: OrderedDict[int, QImage] = OrderedDict()
         self._delays: dict[int, int] = {}
         self._bytes = 0
+        self.max_bytes = GIF_CACHE_MB * 1024 * 1024
         self._edit = None
         self._k = 1.0
         self._scaled = QSize()
@@ -6780,12 +10609,25 @@ class GifPlayer(QObject):
             self._reader.setScaledSize(self._scaled)
         self._next = 0
 
+    def _cache_put(self, n: int, img: QImage):
+        """Guarda un fotograma en la cache LRU expulsando los menos usados si sobra memoria."""
+        viejo = self._frames.pop(n, None)
+        if viejo is not None:
+            self._bytes -= viejo.sizeInBytes()
+        self._frames[n] = img
+        self._bytes += img.sizeInBytes()
+        while self._bytes > self.max_bytes and len(self._frames) > 2:
+            _k, exp = self._frames.popitem(last=False)
+            self._bytes -= exp.sizeInBytes()
+
     def _frame(self, i: int) -> QImage:
         if i in self._frames:
+            self._frames.move_to_end(i)
             return self._frames[i]
         if i < self._next:
             self._rewind()                  # no estaba guardado: se relee
         img = QImage()
+        edit_esc = scaled_edit(self._edit, self._k)
         while self._next <= i:
             crudo = self._reader.read()
             if crudo.isNull():
@@ -6793,12 +10635,17 @@ class GifPlayer(QObject):
             n = self._next
             self._next += 1
             self._delays[n] = self._reader.nextImageDelay()
-            cabe = self._bytes + crudo.sizeInBytes() <= GIF_CACHE_MB * 1024 * 1024
-            if n == i or (cabe and n not in self._frames):
-                hecho = apply_edit(crudo, scaled_edit(self._edit, self._k))
-                if cabe:
-                    self._frames[n] = hecho
-                    self._bytes += hecho.sizeInBytes()
+            if n in self._frames:
+                if n == i:
+                    self._frames.move_to_end(n)
+                    img = self._frames[n]
+                continue
+            tam = (next(reversed(self._frames.values())).sizeInBytes()
+                   if self._frames else crudo.sizeInBytes())
+            ventana = max(2, self.max_bytes // max(1, tam))
+            if n == i or (i - n) < ventana:
+                hecho = apply_edit(crudo, edit_esc)
+                self._cache_put(n, hecho)
                 if n == i:
                     img = hecho
         return img
@@ -6868,6 +10715,423 @@ class GifPlayer(QObject):
     def step(self, delta: int):
         self.pause()
         self.go(self.index + delta)
+
+
+class ThumbHoverPreview(QObject):
+    """Previsualizacion al pasar el raton por una miniatura de GIF o video,
+    como en FormoXus: mover el raton de izquierda a derecha recorre los
+    fotogramas con una linea roja y el tiempo; dejarlo quieto reproduce en
+    silencio dentro de la miniatura. Al salir vuelve a su miniatura estatica."""
+    VIDEO_OPEN_DELAY_MS = 90
+    VIDEO_SEEK_MS = 55
+    GIF_IDLE_PLAY_MS = 280
+    VIDEO_IDLE_PLAY_MS = 350
+
+    def __init__(self, view: QListView, model: ThumbModel, edit_for, parent=None):
+        super().__init__(parent or view)
+        self.view = view
+        self.model = model
+        self.edit_for = edit_for
+        self._path: str | None = None
+        self._kind: str | None = None        # "gif" | "video"
+        self._pixmap = QPixmap()
+        self._fraction = 0.0
+        self._label = ""
+        self._last_frac: float | None = None
+        self._static_gifs: set[str] = set()
+        self._gif = GifPlayer(self)
+        self._gif.max_bytes = 32 * 1024 * 1024
+        self._gif.frameShown.connect(self._on_gif_frame)
+        self._player = None
+        self._sink = None
+        self._vid_loaded = False
+        self._vid_playing = False
+        self._vid_dur = 0
+        self._want_ms: int | None = None
+        self._last_seek_t = 0.0
+        self._vid_scrub_cache: OrderedDict[str, dict[int, QPixmap]] = OrderedDict()
+        self._open_timer = QTimer(self)
+        self._open_timer.setSingleShot(True)
+        self._open_timer.setInterval(self.VIDEO_OPEN_DELAY_MS)
+        self._open_timer.timeout.connect(self._open_video)
+        self._seek_timer = QTimer(self)
+        self._seek_timer.setSingleShot(True)
+        self._seek_timer.setInterval(self.VIDEO_SEEK_MS)
+        self._seek_timer.timeout.connect(self._flush_seek)
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setSingleShot(True)
+        self._idle_timer.timeout.connect(self._start_idle_play)
+        self._cursor_on = False
+        self.view.setMouseTracking(True)
+        self.view.viewport().setMouseTracking(True)
+        self.view.viewport().installEventFilter(self)
+
+    def active_path(self) -> str | None:
+        return self._path
+
+    def state_for(self, path: str | None) -> dict | None:
+        if not path or path != self._path:
+            return None
+        return {"pixmap": self._pixmap, "fraction": self._fraction, "label": self._label}
+
+    def _repaint(self, path: str | None):
+        if not path:
+            return
+        row = self.model._row.get(path)
+        if row is None:
+            return
+        idx = self.model.index(row)
+        self.view.update(idx)
+        vr = self.view.visualRect(idx)
+        if vr.isValid():
+            self.view.viewport().update(vr)
+
+    def _set_cursor(self, on: bool):
+        if on == self._cursor_on:
+            return
+        self._cursor_on = on
+        if on:
+            self.view.viewport().setCursor(Qt.CursorShape.SizeHorCursor)
+        else:
+            self.view.viewport().unsetCursor()
+
+    def _scale_frame(self, img: QImage) -> QPixmap:
+        if img.isNull():
+            return QPixmap()
+        dpr = max(1.0, float(self.view.devicePixelRatioF() or 1.0))
+        side_px = max(32, int(round(self.model.icon * dpr)))
+        if max(img.width(), img.height()) > side_px:
+            img = img.scaled(side_px, side_px, Qt.AspectRatioMode.KeepAspectRatio,
+                             Qt.TransformationMode.SmoothTransformation)
+        pm = QPixmap.fromImage(img)
+        if dpr > 1.0:
+            pm.setDevicePixelRatio(dpr)
+        return pm
+
+    def _scrub_bucket(self, frac: float) -> int:
+        return min(31, max(0, int(round(frac * 31))))
+
+    def _scrub_cache_get(self, path: str, frac: float) -> QPixmap | None:
+        if self._vid_scrub_cache and getattr(self, "_scrub_icon", None) != self.model.icon:
+            self._vid_scrub_cache.clear()
+        self._scrub_icon = self.model.icon
+        buckets = self._vid_scrub_cache.get(path)
+        if not buckets:
+            return None
+        self._vid_scrub_cache.move_to_end(path)
+        b = self._scrub_bucket(frac)
+        if b in buckets:
+            return buckets[b]
+        # Si el cubo adyacente ya esta decodificado, mostrarlo mientras llega el exacto
+        for d in (1, -1):
+            if (b + d) in buckets:
+                return buckets[b + d]
+        return None
+
+    def _scrub_cache_put(self, path: str, frac: float, pm: QPixmap):
+        if pm.isNull():
+            return
+        if self._vid_scrub_cache and getattr(self, "_scrub_icon", None) != self.model.icon:
+            self._vid_scrub_cache.clear()
+        self._scrub_icon = self.model.icon
+        buckets = self._vid_scrub_cache.get(path)
+        if buckets is None:
+            buckets = {}
+            self._vid_scrub_cache[path] = buckets
+            while len(self._vid_scrub_cache) > 6:
+                self._vid_scrub_cache.popitem(last=False)
+        else:
+            self._vid_scrub_cache.move_to_end(path)
+        buckets[self._scrub_bucket(frac)] = pm
+
+    def _shared_video_frame(self, path: str, frac: float) -> QImage | None:
+        """Si el video ya tiene fotogramas en la cache compartida de FrameCache,
+        devuelve el mas cercano al instante sin abrir otro reproductor."""
+        clave = _frame_cache_key(path)
+        entry = _FRAME_CACHE_POOL.get(clave) if clave is not None else None
+        if not entry or not entry["data"]:
+            return None
+        datos = entry["data"]
+        claves = sorted(datos.keys())
+        if not claves:
+            return None
+        idx_pos = min(len(claves) - 1, max(0, int(round(frac * (len(claves) - 1)))))
+        raw = datos.get(claves[idx_pos])
+        if raw is None:
+            return None
+        img = QImage.fromData(raw)
+        return None if img.isNull() else img
+
+    def _picture_rect_for(self, idx: QModelIndex) -> QRectF:
+        vr = self.view.visualRect(idx)
+        inner = vr.adjusted(ThumbDelegate.PAD, ThumbDelegate.PAD,
+                            -ThumbDelegate.PAD, -ThumbDelegate.PAD)
+        pm = idx.data(Qt.ItemDataRole.DecorationRole)
+        ancho = pm.width() if isinstance(pm, QPixmap) and not pm.isNull() else 0
+        alto = pm.height() if ancho else self.model.icon
+        ancho = ancho or self.model.icon
+        x0 = inner.left() + (inner.width() - ancho) / 2.0
+        return QRectF(x0, inner.top() + 3.0, ancho, alto)
+
+    def eventFilter(self, obj, event):
+        if obj is not self.view.viewport():
+            return False
+        t = event.type()
+        if t == QEvent.Type.MouseMove:
+            if event.buttons() != Qt.MouseButton.NoButton:
+                self.stop()
+                return False
+            pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            idx = self.view.indexAt(pos)
+            if not idx.isValid():
+                self.stop()
+                return False
+            path = idx.data(PATH_ROLE)
+            if not path or is_empty_file(path) or not (is_gif(path) or (is_video(path) and HAS_VIDEO)):
+                self.stop()
+                return False
+            pic = self._picture_rect_for(idx)
+            if not pic.adjusted(-4.0, -4.0, 4.0, 4.0).contains(QPointF(pos)):
+                self.stop()
+                return False
+            frac = max(0.0, min(1.0, (pos.x() - pic.left()) / max(1.0, pic.width())))
+            self.hover_at(path, frac)
+            return False
+        if t in (QEvent.Type.Leave, QEvent.Type.Wheel, QEvent.Type.MouseButtonPress,
+                 QEvent.Type.Hide, QEvent.Type.DragEnter, QEvent.Type.FocusOut):
+            self.stop()
+        return False
+
+    def hover_at(self, path: str, frac: float):
+        """Previsualiza 'path' en la fraccion horizontal frac (0..1)."""
+        frac = max(0.0, min(1.0, float(frac)))
+        if is_gif(path):
+            if path in self._static_gifs:
+                self.stop()
+                return
+            self._hover_gif(path, frac)
+        elif is_video(path) and HAS_VIDEO:
+            self._hover_video(path, frac)
+        else:
+            self.stop()
+
+    def _hover_gif(self, path: str, frac: float):
+        cambio = (path != self._path or self._kind != "gif")
+        if cambio:
+            old = self._path
+            self._stop_media()
+            self._path = path
+            self._kind = "gif"
+            self._pixmap = QPixmap()
+            self._last_frac = None
+            if old and old != path:
+                self._repaint(old)
+            if not self._gif.open(path, THUMB_BOX, self.edit_for(path)):
+                self._static_gifs.add(path)
+                self._path = None
+                self._kind = None
+                self._set_cursor(False)
+                return
+        self._set_cursor(True)
+        if not cambio and self._last_frac is not None and abs(frac - self._last_frac) < 0.008:
+            return
+        self._last_frac = frac
+        self._gif.pause()
+        k = min(self._gif.count - 1, max(0, int(frac * self._gif.count)))
+        self._fraction = frac
+        self._gif.go(k, reprogramar=False)
+        self._idle_timer.start(self.GIF_IDLE_PLAY_MS)
+
+    def _on_gif_frame(self, i: int):
+        if self._kind != "gif" or self._path is None or self._gif.count < 2:
+            return
+        self._pixmap = self._scale_frame(self._gif.image)
+        if self._gif.playing:
+            self._fraction = i / max(1, self._gif.count - 1)
+        self._label = "%d / %d" % (i + 1, self._gif.count)
+        self._repaint(self._path)
+
+    def _hover_video(self, path: str, frac: float):
+        cambio = (path != self._path or self._kind != "video")
+        if cambio:
+            old = self._path
+            self._stop_media()
+            self._path = path
+            self._kind = "video"
+            self._pixmap = QPixmap()
+            self._last_frac = None
+            self._vid_loaded = False
+            self._vid_playing = False
+            self._vid_dur = int(self.model.durations.get(path) or 0)
+            self._want_ms = None
+            if old and old != path:
+                self._repaint(old)
+            self._open_timer.start()
+        self._set_cursor(True)
+        if not cambio and self._last_frac is not None and abs(frac - self._last_frac) < 0.006:
+            return
+        self._last_frac = frac
+        self._fraction = frac
+        dur = self._vid_dur
+        if dur > 0:
+            ms = int(frac * max(0, dur - 40))
+            self._label = "%s / %s" % (format_duration(ms), format_duration(dur))
+            self._want_ms = ms
+        else:
+            self._label = ""
+            self._want_ms = None
+        # Si el video ya tiene fotogramas en RAM (FrameCache o mini-cache de scrub), se enseña al instante
+        cached_img = self._shared_video_frame(path, frac)
+        if cached_img is not None:
+            self._pixmap = self._scale_frame(cached_img)
+        else:
+            cached_pm = self._scrub_cache_get(path, frac)
+            if cached_pm is not None:
+                self._pixmap = cached_pm
+        if self._vid_playing and self._player is not None:
+            self._vid_playing = False
+            qt_call(self._player, "pause")
+        if self._vid_loaded and self._want_ms is not None:
+            self._request_seek(self._want_ms)
+        self._idle_timer.start(self.VIDEO_IDLE_PLAY_MS)
+        self._repaint(path)
+
+    def _ensure_player(self):
+        if self._player is not None:
+            return
+        self._player = QMediaPlayer(self)
+        self._sink = QVideoSink(self)
+        self._player.setVideoSink(self._sink)          # sin salida de audio: siempre en silencio
+        self._player.mediaStatusChanged.connect(self._on_video_status)
+        self._player.durationChanged.connect(self._on_video_duration)
+        self._player.errorOccurred.connect(lambda *_: self._on_video_error())
+        self._sink.videoFrameChanged.connect(self._on_video_frame)
+
+    def _open_video(self):
+        if self._kind != "video" or not self._path or not HAS_VIDEO:
+            return
+        self._ensure_player()
+        self._vid_loaded = False
+        self._vid_playing = False
+        qt_call(self._player, "setSource", ("QUrl", QUrl.fromLocalFile(self._path)))
+        # En Qt 6 (FFmpeg), setPosition() solo decodifica y emite fotogramas en
+        # PausedState o PlayingState; en StoppedState no emite videoFrameChanged.
+        qt_call(self._player, "pause")
+
+    def _on_video_duration(self, dur: int):
+        if self._kind != "video" or self._path is None or dur <= 0:
+            return
+        era_cero = (self._vid_dur <= 0)
+        self._vid_dur = int(dur)
+        self.model.durations.setdefault(self._path, int(dur))
+        ms = int(self._fraction * max(0, self._vid_dur - 40))
+        self._label = "%s / %s" % (format_duration(ms), format_duration(self._vid_dur))
+        self._want_ms = ms
+        if era_cero and self._vid_loaded and not self._vid_playing:
+            self._request_seek(ms, inmediato=True)
+        self._repaint(self._path)
+
+    def _on_video_status(self, estado):
+        if self._kind != "video" or self._path is None or self._player is None:
+            return
+        S = QMediaPlayer.MediaStatus
+        if estado in (S.LoadedMedia, S.BufferedMedia) and not self._vid_loaded:
+            self._vid_loaded = True
+            if not self._vid_playing:
+                qt_call(self._player, "pause")
+            dur = int(self._player.duration() or 0)
+            if dur > 0:
+                self._vid_dur = dur
+                self.model.durations.setdefault(self._path, dur)
+                ms = int(self._fraction * max(0, dur - 40))
+                self._label = "%s / %s" % (format_duration(ms), format_duration(dur))
+                self._want_ms = ms
+                self._request_seek(ms, inmediato=True)
+            else:
+                self._want_ms = 0
+                self._request_seek(0, inmediato=True)
+            self._repaint(self._path)
+        elif estado == S.EndOfMedia and self._vid_playing:
+            qt_call(self._player, "setPosition", ("qint64", 0))
+            qt_call(self._player, "play")
+        elif estado == S.InvalidMedia:
+            self._on_video_error()
+
+    def _on_video_error(self):
+        self._vid_loaded = False
+        self._vid_playing = False
+
+    def _request_seek(self, ms: int, inmediato: bool = False):
+        self._want_ms = max(0, int(ms))
+        if not self._vid_loaded or self._player is None:
+            return
+        ahora = time.monotonic()
+        if inmediato or (ahora - self._last_seek_t) * 1000.0 >= self.VIDEO_SEEK_MS:
+            self._seek_timer.stop()
+            self._flush_seek()
+        elif not self._seek_timer.isActive():
+            self._seek_timer.start()
+
+    def _flush_seek(self):
+        if self._kind != "video" or not self._vid_loaded or self._player is None or self._want_ms is None:
+            return
+        self._last_seek_t = time.monotonic()
+        if not self._vid_playing and self._player.playbackState() == QMediaPlayer.PlaybackState.StoppedState:
+            qt_call(self._player, "pause")
+        qt_call(self._player, "setPosition", ("qint64", int(self._want_ms)))
+
+    def _start_idle_play(self):
+        if self._path is None:
+            return
+        if self._kind == "gif" and self._gif.count >= 2:
+            self._gif.play()
+        elif self._kind == "video" and self._player is not None:
+            if not self._vid_loaded:
+                self._idle_timer.start(160)
+                return
+            self._vid_playing = True
+            qt_call(self._player, "play")
+
+    def _on_video_frame(self, frame):
+        if self._kind != "video" or self._path is None or not frame.isValid():
+            return
+        img = frame.toImage()
+        if img.isNull():
+            return
+        pm = self._scale_frame(img)
+        self._pixmap = pm
+        if self._vid_dur > 0:
+            pos_ms = max(0, int(frame.startTime() / 1000)) if frame.startTime() >= 0 else int(self._player.position())
+            f_pos = max(0.0, min(1.0, pos_ms / max(1, self._vid_dur)))
+            self._scrub_cache_put(self._path, f_pos, pm)
+            if self._vid_playing:
+                self._fraction = f_pos
+                self._label = "%s / %s" % (format_duration(pos_ms), format_duration(self._vid_dur))
+        self._repaint(self._path)
+
+    def _stop_media(self):
+        self._open_timer.stop()
+        self._seek_timer.stop()
+        self._idle_timer.stop()
+        self._gif.close()
+        self._vid_loaded = False
+        self._vid_playing = False
+        self._want_ms = None
+        if self._player is not None:
+            qt_call(self._player, "stop")
+            qt_call(self._player, "setSource", ("QUrl", QUrl()))
+
+    def stop(self):
+        old = self._path
+        self._stop_media()
+        self._path = None
+        self._kind = None
+        self._pixmap = QPixmap()
+        self._label = ""
+        self._last_frac = None
+        self._set_cursor(False)
+        if old is not None:
+            self._repaint(old)
 
 
 NOTE_FONT_RANGE = (8, 40)             # tamano de la letra de la caja del comentario (pt)
@@ -7151,13 +11415,69 @@ class SidePanel(QWidget):
 # --------------------------------------------------------------------------- #
 TRANSLATE_FILE = DATA_DIR / "traduccion.json"
 DEEPL_URL = "https://api-free.deepl.com/v2/translate"
+DEEPL_PRO_URL = "https://api.deepl.com/v2/translate"
 DEEPL_KEYS_URL = "https://www.deepl.com/pro-api"
 DEEPL_TIMEOUT_MS = 30000
+DEEPL_TARGETS = (
+    ("EN-US", "English (US)"),
+    ("EN-GB", "English (UK)"),
+    ("ES", "Spanish"),
+    ("FR", "French"),
+    ("DE", "German"),
+    ("PT-PT", "Portuguese"),
+    ("IT", "Italian"),
+)
+DEEPL_SOURCES = (
+    ("", "Auto-detect"),
+    ("ES", "Spanish"),
+    ("EN", "English"),
+    ("FR", "French"),
+    ("DE", "German"),
+    ("PT", "Portuguese"),
+    ("IT", "Italian"),
+)
+DEEPL_TARGET_SHORT = {
+    "EN-US": "EN",
+    "EN-GB": "EN (UK)",
+    "ES": "ES",
+    "FR": "FR",
+    "DE": "DE",
+    "PT-PT": "PT",
+    "IT": "IT",
+}
 DEEPL_ERRORS = {
     403: "DeepL rejected the key. Free keys end in \":fx\". Click Translate again to enter it again.",
     429: "DeepL says there are too many requests. Wait a moment and try again.",
     456: "The DeepL Free quota of this month (500,000 characters) is used up.",
 }
+
+
+def deepl_url(clave: str) -> str:
+    """API Free para claves acabadas en ':fx'; API Pro para el resto."""
+    return DEEPL_URL if (clave or "").strip().endswith(":fx") else DEEPL_PRO_URL
+
+
+def translate_target(ajustes: dict | None = None) -> str:
+    """Idioma destino configurado en traduccion.json (por defecto EN-US)."""
+    if ajustes is None:
+        ajustes = load_translate_settings()
+    v = ajustes.get("target_lang")
+    return v if v in dict(DEEPL_TARGETS) else "EN-US"
+
+
+def translate_source(ajustes: dict | None = None) -> str:
+    """Idioma origen configurado en traduccion.json (por defecto ES; '' = auto)."""
+    if ajustes is None:
+        ajustes = load_translate_settings()
+    if "source_lang" not in ajustes:
+        return "ES"
+    v = ajustes.get("source_lang")
+    return v if v in dict(DEEPL_SOURCES) else "ES"
+
+
+def translate_button_text(target_lang: str | None = None) -> str:
+    codigo = target_lang if target_lang in DEEPL_TARGET_SHORT else translate_target()
+    return "  Translate to %s" % DEEPL_TARGET_SHORT.get(codigo, codigo)
 
 
 def load_translate_settings() -> dict:
@@ -7179,7 +11499,7 @@ def save_translate_settings(ajustes: dict) -> bool:
 
 
 class DeepL(QObject):
-    """Una traduccion es->en a la vez; la respuesta llega por senal, sin bloquear."""
+    """Una traduccion a la vez con DeepL (Free o Pro); llega por senal, sin bloquear."""
     translated = Signal(str)
     failed = Signal(str, int)                   # el aviso y el codigo HTTP (0: sin respuesta)
 
@@ -7187,13 +11507,17 @@ class DeepL(QObject):
         super().__init__(parent)
         self.net = QNetworkAccessManager(self)
 
-    def translate(self, texto: str, clave: str):
-        req = QNetworkRequest(QUrl(DEEPL_URL))
+    def translate(self, texto: str, clave: str, target_lang: str = "EN-US",
+                  source_lang: str | None = "ES"):
+        req = QNetworkRequest(QUrl(deepl_url(clave)))
         req.setHeader(QNetworkRequest.KnownHeaders.ContentTypeHeader, "application/json")
         req.setRawHeader(b"Authorization", b"DeepL-Auth-Key " + clave.encode("utf-8"))
         req.setTransferTimeout(DEEPL_TIMEOUT_MS)
-        cuerpo = json.dumps({"text": [texto], "source_lang": "ES", "target_lang": "EN-US",
-                             "preserve_formatting": True}).encode("utf-8")
+        datos = {"text": [texto], "target_lang": target_lang or "EN-US",
+                 "preserve_formatting": True}
+        if source_lang:
+            datos["source_lang"] = source_lang
+        cuerpo = json.dumps(datos).encode("utf-8")
         reply = self.net.post(req, cuerpo)
         reply.finished.connect(lambda r=reply: self._reply(r))
 
@@ -7284,6 +11608,44 @@ def rewrite_model(ajustes: dict) -> str:
     return m if m in dict(REWRITE_MODELS) else REWRITE_MODELS[0][0]
 
 
+def rewrite_profile(ajustes: dict, banco: str = "") -> dict:
+    """Instrucciones y ejemplo efectivos para 'banco' (perfil propio o global)."""
+    perfiles = ajustes.get("bank_profiles")
+    perfil = perfiles.get(banco) if banco and isinstance(perfiles, dict) else None
+    if isinstance(perfil, dict):
+        if "instructions" in perfil:
+            t = perfil.get("instructions")
+            instr = t if isinstance(t, str) and t.strip() else REWRITE_DEFAULT_INSTRUCTIONS
+        else:
+            instr = rewrite_instructions(ajustes)
+        ej = str(perfil.get("example") or "") if "example" in perfil \
+            else str(ajustes.get("example") or "")
+        return {"instructions": instr, "example": ej}
+    return {"instructions": rewrite_instructions(ajustes),
+            "example": str(ajustes.get("example") or "")}
+
+
+def save_rewrite_profile(ajustes: dict, banco: str, instructions: str, example: str,
+                         per_bank: bool = True) -> dict:
+    """Actualiza el perfil por banco o vuelve al global; devuelve el dict nuevo."""
+    nuevo = dict(ajustes)
+    crudo = nuevo.get("bank_profiles")
+    perfiles = dict(crudo) if isinstance(crudo, dict) else {}
+    if per_bank and banco:
+        perfiles[banco] = {"instructions": instructions, "example": example}
+        nuevo["bank_profiles"] = perfiles
+    else:
+        if banco and banco in perfiles:
+            perfiles.pop(banco, None)
+            if perfiles:
+                nuevo["bank_profiles"] = perfiles
+            else:
+                nuevo.pop("bank_profiles", None)
+        nuevo["instructions"] = instructions
+        nuevo["example"] = example
+    return nuevo
+
+
 def rewrite_prompt(comentario: str, instrucciones: str, frases: list[dict] | None = None,
                    banco: str = "", ejemplo: str = "") -> str:
     """Lo que se le manda a Claude: instrucciones, tabla, ejemplo y comentario,
@@ -7369,6 +11731,7 @@ class ClaudeRewriter(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.proc: QProcess | None = None
+        self._payload = b""
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._timeout)
@@ -7394,6 +11757,8 @@ class ClaudeRewriter(QObject):
         """what: lo que se le pide, para el aviso si falla. raw: la respuesta tal
         cual, sin quitarle comillas ni envoltorios. cwd y tools: para que lea un
         documento de esa carpeta (y nada mas)."""
+        if self.proc is not None:
+            self.cancel()
         timeout = timeout or REWRITE_TIMEOUT_MS
         self._what, self._raw, self._timeout_ms = what, raw, timeout
         programa = programa or find_claude()
@@ -7424,36 +11789,57 @@ class ClaudeRewriter(QObject):
         p.setProcessEnvironment(entorno)
         # en una carpeta neutra: que no lea el CLAUDE.md de ningun proyecto
         p.setWorkingDirectory(cwd or tempfile.gettempdir())
-        p.finished.connect(self._finished)
-        p.errorOccurred.connect(self._error)
+        p.started.connect(lambda proc=p: self._on_started(proc))
+        p.finished.connect(lambda codigo, estado, proc=p: self._finished(codigo, estado, proc))
+        p.errorOccurred.connect(lambda err, proc=p: self._error(err, proc))
         self.proc = p
+        self._payload = prompt.encode("utf-8")
         self._timed_out = False
+        # Watchdog de arranque: evita colgarse si nunca dispara started ni errorOccurred
+        self._timer.start(min(self._timeout_ms, 15000))
         p.start(orden, args)
-        if not p.waitForStarted(5000):
-            return                              # _error ya aviso
-        p.write(prompt.encode("utf-8"))
+
+    def _on_started(self, proc: QProcess | None = None):
+        p = self.proc
+        if p is None or (proc is not None and proc is not p):
+            return
+        payload, self._payload = self._payload, b""
+        if payload:
+            p.write(payload)
         p.closeWriteChannel()
-        self._timer.start(timeout)
+        self._timer.start(self._timeout_ms)
 
     def _timeout(self):
-        if self.proc is not None:
-            self._timed_out = True
-            self.proc.kill()
+        p = self.proc
+        if p is None:
+            return
+        self._timed_out = True
+        if p.state() == QProcess.ProcessState.NotRunning:
+            self._take()
+            self.failed.emit("Claude did not answer in %d seconds. Try again."
+                             % (self._timeout_ms // 1000))
+            return
+        p.kill()
 
     def _take(self) -> QProcess | None:
         p, self.proc = self.proc, None
+        self._payload = b""
         self._timer.stop()
         if p is not None:
             p.deleteLater()
         return p
 
-    def _error(self, err):
+    def _error(self, err, proc: QProcess | None = None):
+        if proc is not None and proc is not self.proc:
+            return
         if err == QProcess.ProcessError.FailedToStart and self.proc is not None:
             self._take()
             self.failed.emit("Could not start Claude Code. Check that 'claude' works in a "
                              "terminal.")
 
-    def _finished(self, codigo: int, estado):
+    def _finished(self, codigo: int, estado, proc: QProcess | None = None):
+        if proc is not None and proc is not self.proc:
+            return
         p = self._take()
         if p is None:
             return
@@ -7480,11 +11866,16 @@ class RewriteSettingsDialog(QDialog):
 
     def __init__(self, ajustes: dict, banco: str, parent=None):
         super().__init__(parent)
+        self._ajustes = dict(ajustes)
+        self._banco = banco
+        perfiles = ajustes.get("bank_profiles")
+        self._had_bank_profile = bool(banco and isinstance(perfiles, dict) and banco in perfiles)
+        perfil = rewrite_profile(ajustes, banco)
         self.setWindowTitle("Rewrite with Claude — settings")
-        self.resize(640, 640)
+        self.resize(640, 660)
         lay = QVBoxLayout(self)
         lay.addWidget(QLabel("<b>Instructions</b> for Claude (what to do with the comment):"))
-        self.txt_instr = QPlainTextEdit(rewrite_instructions(ajustes))
+        self.txt_instr = QPlainTextEdit(perfil["instructions"])
         lay.addWidget(self.txt_instr, 3)
         b_reset = QPushButton("Restore the default instructions")
         b_reset.clicked.connect(
@@ -7496,9 +11887,16 @@ class RewriteSettingsDialog(QDialog):
         lay.addWidget(QLabel("<b>Style example</b>: paste a comment you wrote formally "
                              "yourself (for instance the first student's). Claude copies "
                              "its tone and length, never its content. Optional."))
-        self.txt_example = QPlainTextEdit(str(ajustes.get("example") or ""))
+        self.txt_example = QPlainTextEdit(perfil["example"])
         self.txt_example.setPlaceholderText("Optional")
         lay.addWidget(self.txt_example, 2)
+        self.chk_bank_profile = QCheckBox(
+            "Save instructions and style example specifically for this phrase bank (“%s”)"
+            % banco)
+        self.chk_bank_profile.setChecked(self._had_bank_profile)
+        self.chk_bank_profile.setEnabled(bool(banco))
+        self.chk_bank_profile.toggled.connect(self._on_bank_profile_toggled)
+        lay.addWidget(self.chk_bank_profile)
         self.chk_bank = QCheckBox("Use the phrase bank chosen now (“%s”) as the table "
                                   "of comments of this exercise" % banco)
         self.chk_bank.setChecked(ajustes.get("use_bank", True) is not False)
@@ -7521,12 +11919,387 @@ class RewriteSettingsDialog(QDialog):
         botones.rejected.connect(self.reject)
         lay.addWidget(botones)
 
+    def _on_bank_profile_toggled(self, checked: bool):
+        if not self._had_bank_profile:
+            return
+        perfil = rewrite_profile(self._ajustes, self._banco if checked else "")
+        self.txt_instr.setPlainText(perfil["instructions"])
+        self.txt_example.setPlainText(perfil["example"])
+
     def values(self) -> dict:
         instr = self.txt_instr.toPlainText().strip()
-        return {"instructions": "" if instr == REWRITE_DEFAULT_INSTRUCTIONS.strip() else instr,
-                "example": self.txt_example.toPlainText().strip(),
-                "use_bank": self.chk_bank.isChecked(),
-                "model": self.cmb_model.currentData()}
+        out = {"instructions": "" if instr == REWRITE_DEFAULT_INSTRUCTIONS.strip() else instr,
+               "example": self.txt_example.toPlainText().strip(),
+               "use_bank": self.chk_bank.isChecked(),
+               "model": self.cmb_model.currentData()}
+        if self.chk_bank_profile.isChecked():
+            out["per_bank"] = True
+        elif self._had_bank_profile:
+            out["per_bank"] = False
+        return out
+
+
+class _BatchAiRunner(QObject):
+    """Ejecutor secuencial por defecto (Claude o DeepL) para BatchAiDialog."""
+
+    def __init__(self, mode: str, host=None, parent=None):
+        super().__init__(parent)
+        self.mode = mode
+        self.host = host
+        self._token = 0
+        self._callbacks = None
+        self._rewriter: ClaudeRewriter | None = None
+        self._deepl: DeepL | None = None
+        if mode == "rewrite":
+            self._rewriter = ClaudeRewriter(self)
+            self._rewriter.rewritten.connect(self._on_rewritten)
+            self._rewriter.failed.connect(self._on_rewrite_failed)
+        else:
+            self._deepl = DeepL(self)
+            self._deepl.translated.connect(self._on_translated)
+            self._deepl.failed.connect(self._on_translate_failed)
+
+    def run(self, entry: dict, on_ok, on_err):
+        self._token += 1
+        tok = self._token
+        self._callbacks = (tok, on_ok, on_err)
+        texto = (entry.get("text") or "").strip()
+        if self.mode == "rewrite":
+            ajustes = load_rewrite_settings()
+            banco = getattr(self.host, "bank_store", None)
+            nombre = banco.name if banco is not None else ""
+            perfil = rewrite_profile(ajustes, nombre)
+            usar = banco is not None and ajustes.get("use_bank", True) is not False
+            prompt = rewrite_prompt(texto, perfil["instructions"],
+                                    banco.phrases if usar else None,
+                                    nombre if usar else "",
+                                    perfil["example"])
+            self._rewriter.rewrite(prompt, rewrite_model(ajustes))
+            return
+        ajustes = load_translate_settings()
+        clave = str(ajustes.get("deepl_key") or "")
+        if not clave:
+            QTimer.singleShot(0, lambda t=tok: self._emit_err(t, "DeepL API key is not configured."))
+            return
+        self._deepl.translate(texto, clave,
+                              target_lang=translate_target(ajustes),
+                              source_lang=translate_source(ajustes))
+
+    def cancel(self):
+        self._token += 1
+        self._callbacks = None
+        if self._rewriter is not None:
+            self._rewriter.cancel()
+
+    def _emit_ok(self, tok: int, texto: str):
+        cb = self._callbacks
+        if cb is None or cb[0] != tok:
+            return
+        self._callbacks = None
+        cb[1](texto)
+
+    def _emit_err(self, tok: int, msg: str):
+        cb = self._callbacks
+        if cb is None or cb[0] != tok:
+            return
+        self._callbacks = None
+        cb[2](msg)
+
+    def _on_rewritten(self, texto: str):
+        if self._callbacks is not None:
+            self._emit_ok(self._callbacks[0], texto)
+
+    def _on_rewrite_failed(self, msg: str):
+        if self._callbacks is not None:
+            self._emit_err(self._callbacks[0], msg)
+
+    def _on_translated(self, texto: str):
+        if self._callbacks is not None:
+            self._emit_ok(self._callbacks[0], texto)
+
+    def _on_translate_failed(self, msg: str, codigo: int):
+        if codigo == 403:
+            ajustes = load_translate_settings()
+            ajustes.pop("deepl_key", None)
+            save_translate_settings(ajustes)
+        if self._callbacks is not None:
+            self._emit_err(self._callbacks[0], msg)
+
+
+class BatchAiDialog(QDialog):
+    """Redaccion con Claude o traduccion con DeepL en lote, secuencial y editable."""
+    finished = Signal()
+
+    def __init__(self, entries: list[dict], mode: str = "rewrite", runner=None,
+                 parent=None, *, host=None, auto_start: bool = True):
+        super().__init__(parent)
+        self.mode = mode if mode in ("rewrite", "translate") else "rewrite"
+        self.host = host or parent
+        self._entries = [
+            {"key": e["key"], "label": str(e.get("label") or ""),
+             "text": str(e.get("text") or ""), "is_folder": bool(e.get("is_folder", False))}
+            for e in (entries or ())
+        ]
+        self.runner = runner if runner is not None else _BatchAiRunner(self.mode, self.host, self)
+        self._running = False
+        self._stopped = False
+        self._index = -1
+        self._done_count = 0
+        self._run_id = 0
+        self._cancel_fn = None
+        self._updating_table = False
+        self._states = ["Pending"] * len(self._entries)
+        self._errors = [""] * len(self._entries)
+
+        if self.mode == "rewrite":
+            self.setWindowTitle("Rewrite comments with Claude — batch")
+        else:
+            dest = dict(DEEPL_TARGETS).get(translate_target(), translate_target())
+            self.setWindowTitle("Translate comments (%s) — batch" % dest)
+        self.resize(940, 540)
+
+        lay = QVBoxLayout(self)
+        top = QHBoxLayout()
+        self.lbl_status = QLabel("Ready (%d item%s)." % (
+            len(self._entries), "" if len(self._entries) == 1 else "s"))
+        top.addWidget(self.lbl_status, 1)
+        lay.addLayout(top)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, max(1, len(self._entries)))
+        self.progress.setValue(0)
+        lay.addWidget(self.progress)
+
+        self.table = QTableWidget(len(self._entries), 5)
+        self.table.setHorizontalHeaderLabels(["Apply", "Item", "Original", "Proposal", "Status"])
+        self.table.setAlternatingRowColors(True)
+        self.table.setWordWrap(True)
+        self.table.verticalHeader().setVisible(False)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setColumnWidth(1, 170)
+
+        self._updating_table = True
+        for row, e in enumerate(self._entries):
+            chk = QTableWidgetItem("")
+            chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled
+                         | Qt.ItemFlag.ItemIsSelectable)
+            chk.setCheckState(Qt.CheckState.Checked)
+            self.table.setItem(row, 0, chk)
+
+            lbl = QTableWidgetItem(e["label"])
+            lbl.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            lbl.setToolTip("" if _blind else str(e["key"]))
+            self.table.setItem(row, 1, lbl)
+
+            orig = QTableWidgetItem(e["text"])
+            orig.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            self.table.setItem(row, 2, orig)
+
+            prop = QTableWidgetItem("")
+            prop.setFlags(Qt.ItemFlag.ItemIsEditable | Qt.ItemFlag.ItemIsEnabled
+                          | Qt.ItemFlag.ItemIsSelectable)
+            self.table.setItem(row, 3, prop)
+
+            st = QTableWidgetItem("Pending")
+            st.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            self.table.setItem(row, 4, st)
+        self._updating_table = False
+        self.table.itemChanged.connect(self._on_table_changed)
+        lay.addWidget(self.table, 1)
+
+        botones = QHBoxLayout()
+        self.b_stop = QPushButton("Stop")
+        self.b_stop.setEnabled(False)
+        self.b_stop.clicked.connect(self.stop)
+        botones.addWidget(self.b_stop)
+        botones.addStretch(1)
+        self.b_apply = QPushButton("Apply")
+        self.b_apply.setEnabled(False)
+        self.b_apply.clicked.connect(self.accept)
+        self.b_cancel = QPushButton("Cancel")
+        self.b_cancel.clicked.connect(self.reject)
+        botones.addWidget(self.b_apply)
+        botones.addWidget(self.b_cancel)
+        lay.addLayout(botones)
+
+        if auto_start:
+            QTimer.singleShot(0, self.start)
+
+    def is_running(self) -> bool:
+        return self._running
+
+    def start(self):
+        if self._running:
+            return
+        if not self._entries:
+            self.progress.setRange(0, 1)
+            self.progress.setValue(1)
+            self._finish(stopped=False)
+            return
+        self._running = True
+        self._stopped = False
+        self._index = -1
+        self._done_count = 0
+        self._run_id += 1
+        self.progress.setRange(0, len(self._entries))
+        self.progress.setValue(0)
+        self.b_stop.setEnabled(True)
+        self.b_apply.setEnabled(False)
+        self._run_next()
+
+    def _set_cell(self, row: int, col: int, text: str, tooltip: str | None = None):
+        self._updating_table = True
+        try:
+            it = self.table.item(row, col)
+            if it is not None:
+                it.setText(text)
+                if tooltip is not None:
+                    it.setToolTip(tooltip)
+        finally:
+            self._updating_table = False
+
+    def _run_next(self):
+        if not self._running or self._stopped:
+            return
+        self._index += 1
+        if self._index >= len(self._entries):
+            self._finish(stopped=False)
+            return
+        row = self._index
+        entry = self._entries[row]
+        self._states[row] = "Working"
+        self._set_cell(row, 4, "Working", "")
+        verbo = "Rewriting" if self.mode == "rewrite" else "Translating"
+        self.lbl_status.setText("%s %d / %d: %s…" % (
+            verbo, row + 1, len(self._entries), entry["label"]))
+        run_id = self._run_id
+        hecho = [False]
+
+        def on_ok(texto: str):
+            if hecho[0] or run_id != self._run_id or self._stopped:
+                return
+            hecho[0] = True
+            self._cancel_fn = None
+            self._states[row] = "Done"
+            self._set_cell(row, 3, str(texto or "").strip())
+            self._set_cell(row, 4, "Done", "")
+            self._done_count += 1
+            self.progress.setValue(self._done_count)
+            QTimer.singleShot(0, self._run_next)
+
+        def on_err(msg: str):
+            if hecho[0] or run_id != self._run_id or self._stopped:
+                return
+            hecho[0] = True
+            self._cancel_fn = None
+            self._states[row] = "Error"
+            self._errors[row] = str(msg or "Error")
+            self._set_cell(row, 4, "Error", self._errors[row])
+            self._done_count += 1
+            self.progress.setValue(self._done_count)
+            QTimer.singleShot(0, self._run_next)
+
+        self._cancel_fn = None
+        try:
+            if callable(self.runner):
+                handle = self.runner(dict(entry), on_ok, on_err)
+                if callable(handle):
+                    self._cancel_fn = handle
+                elif handle is not None and hasattr(handle, "cancel"):
+                    self._cancel_fn = handle.cancel
+            else:
+                self.runner.run(dict(entry), on_ok, on_err)
+                if hasattr(self.runner, "cancel"):
+                    self._cancel_fn = self.runner.cancel
+        except Exception as e:
+            on_err(str(e))
+
+    def _cancel_current(self):
+        fn, self._cancel_fn = self._cancel_fn, None
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+        elif hasattr(self.runner, "cancel"):
+            try:
+                self.runner.cancel()
+            except Exception:
+                pass
+
+    def stop(self):
+        if not self._running:
+            self._cancel_current()
+            return
+        self._stopped = True
+        self._running = False
+        self._run_id += 1
+        self._cancel_current()
+        if 0 <= self._index < len(self._entries) and self._states[self._index] == "Working":
+            self._states[self._index] = "Pending"
+            self._set_cell(self._index, 4, "Pending", "")
+        self._finish(stopped=True)
+
+    def _finish(self, stopped: bool = False):
+        self._running = False
+        self.b_stop.setEnabled(False)
+        ok = sum(1 for s in self._states if s == "Done")
+        err = sum(1 for s in self._states if s == "Error")
+        if stopped:
+            self.lbl_status.setText("Stopped (%d done, %d error%s of %d)." % (
+                ok, err, "" if err == 1 else "s", len(self._entries)))
+        else:
+            self.lbl_status.setText("Finished: %d done, %d error%s." % (
+                ok, err, "" if err == 1 else "s"))
+        self._sync_apply_button()
+        self.finished.emit()
+
+    def _on_table_changed(self, _item):
+        if not self._updating_table:
+            self._sync_apply_button()
+
+    def _sync_apply_button(self):
+        if self._running:
+            self.b_apply.setEnabled(False)
+            return
+        n = len(self.accepted_changes())
+        self.b_apply.setText("Apply (%d)" % n if n else "Apply")
+        self.b_apply.setEnabled(n > 0)
+
+    def accepted_changes(self) -> list[dict]:
+        """Entradas completadas y marcadas cuyo texto propuesto difiere del original."""
+        out: list[dict] = []
+        for row, e in enumerate(self._entries):
+            if self._states[row] != "Done":
+                continue
+            chk = self.table.item(row, 0)
+            if chk is None or chk.checkState() != Qt.CheckState.Checked:
+                continue
+            prop_item = self.table.item(row, 3)
+            prop = (prop_item.text() if prop_item is not None else "").rstrip()
+            orig = (e["text"] or "").rstrip()
+            if prop != orig:
+                out.append({
+                    "key": e["key"],
+                    "label": e["label"],
+                    "original": e["text"],
+                    "text": prop,
+                    "is_folder": e["is_folder"],
+                })
+        return out
+
+    def reject(self):
+        self.stop()
+        super().reject()
+
+    def closeEvent(self, e):
+        self.stop()
+        super().closeEvent(e)
 
 
 CORNER_BUTTON = 22                      # el boton de copiar, en la esquina de la caja
@@ -7604,11 +12377,8 @@ class NoteEditor(QWidget):
         # copiar va dentro de cada caja, en la esquina: deja su sitio a Redactar
         self.b_copy = corner_copy_button(self.txt, "Copy the comment to the clipboard")
         self.b_copy.clicked.connect(self.copy)
-        self.b_translate = QPushButton("" if compact else "  Translate to EN")
+        self.b_translate = QPushButton("" if compact else translate_button_text())
         themed(self.b_translate, icon="translate")
-        self.b_translate.setToolTip("Translate the comment (or the selected text) from Spanish "
-                                    "to English with DeepL. The text is sent to DeepL.\n"
-                                    "Right-click to change or forget the DeepL key.")
         self.b_translate.clicked.connect(self.translate_comment)
         self.b_translate.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.b_translate.customContextMenuRequested.connect(self._key_menu)
@@ -7616,6 +12386,7 @@ class NoteEditor(QWidget):
         self.deepl.translated.connect(self._translated)
         self.deepl.failed.connect(self._translate_failed)
         self._translating = None            # (archivo, texto, seleccion o None) mientras espera
+        self._sync_translate_label()
         self.b_rewrite = QPushButton("" if compact else "  Rewrite formally")
         themed(self.b_rewrite, icon="rewrite")
         self.b_rewrite.setToolTip("Rewrite the dictated comment (or the selected text) as formal "
@@ -8074,13 +12845,34 @@ class NoteEditor(QWidget):
     def _ask_key(self) -> str:
         clave, ok = QInputDialog.getText(
             self, APP_NAME,
-            "Your DeepL API Free key (it ends in \":fx\").\nGet one at %s\n"
+            "Your DeepL API key (Free keys end in \":fx\"; Pro keys also work).\nGet one at %s\n"
             "It is kept only on this computer." % DEEPL_KEYS_URL,
             QLineEdit.EchoMode.Password)
         return clave.strip() if ok else ""
 
     def _warn(self, texto: str):
         QMessageBox.warning(self, APP_NAME, texto)
+
+    def _sync_translate_label(self):
+        ajustes = load_translate_settings()
+        destino = translate_target(ajustes)
+        origen = translate_source(ajustes)
+        if self._translating is None:
+            self.b_translate.setText("" if self.compact else translate_button_text(destino))
+        nombre_dest = dict(DEEPL_TARGETS).get(destino, destino)
+        nombre_orig = dict(DEEPL_SOURCES).get(origen, origen) if origen else "auto-detected language"
+        self.b_translate.setToolTip(
+            "Translate the comment (or the selected text) from %s to %s with DeepL. "
+            "The text is sent to DeepL.\n"
+            "Right-click to change the languages or the DeepL key."
+            % (nombre_orig, nombre_dest))
+
+    def _sync_all_translate_labels(self):
+        editores = getattr(self.host, "live_note_editors",
+                           lambda: getattr(self.host, "note_editors", [self]))()
+        for ed in editores:
+            if hasattr(ed, "_sync_translate_label"):
+                ed._sync_translate_label()
 
     def _build_key_menu(self) -> QMenu:
         menu = QMenu(self.b_translate)
@@ -8089,8 +12881,62 @@ class NoteEditor(QWidget):
         olvidar.setEnabled(bool(load_translate_settings().get("deepl_key")))
         return menu
 
+    def _build_translate_menu(self) -> QMenu:
+        menu = self._build_key_menu()
+        ajustes = load_translate_settings()
+        destino_actual = translate_target(ajustes)
+        origen_actual = translate_source(ajustes)
+        menu.addSeparator()
+        sub_dest = QMenu("Target language", menu)
+        grp_dest = QActionGroup(sub_dest)
+        grp_dest.setExclusive(True)
+        for codigo, nombre in DEEPL_TARGETS:
+            act = sub_dest.addAction(nombre)
+            act.setCheckable(True)
+            act.setChecked(codigo == destino_actual)
+            act.setData(codigo)
+            grp_dest.addAction(act)
+            act.triggered.connect(lambda _checked=False, c=codigo: self.set_target_lang(c))
+        menu.addMenu(sub_dest)
+        sub_orig = QMenu("Source language", menu)
+        grp_orig = QActionGroup(sub_orig)
+        grp_orig.setExclusive(True)
+        for codigo, nombre in DEEPL_SOURCES:
+            act = sub_orig.addAction(nombre)
+            act.setCheckable(True)
+            act.setChecked(codigo == origen_actual)
+            act.setData(codigo)
+            grp_orig.addAction(act)
+            act.triggered.connect(lambda _checked=False, c=codigo: self.set_source_lang(c))
+        menu.addMenu(sub_orig)
+        # Mantener referencia en Python para que PySide6 no destruya los submenus al retornar
+        menu._submenus = (sub_dest, sub_orig)
+        return menu
+
     def _key_menu(self, pos):
-        self._build_key_menu().exec(self.b_translate.mapToGlobal(pos))
+        self._build_translate_menu().exec(self.b_translate.mapToGlobal(pos))
+
+    def set_target_lang(self, codigo: str):
+        if codigo not in dict(DEEPL_TARGETS):
+            return
+        ajustes = load_translate_settings()
+        ajustes["target_lang"] = codigo
+        if save_translate_settings(ajustes):
+            self._sync_all_translate_labels()
+            self.say("DeepL target language: %s." % dict(DEEPL_TARGETS)[codigo])
+        else:
+            self._warn("Could not save the DeepL language setting.")
+
+    def set_source_lang(self, codigo: str):
+        if codigo not in dict(DEEPL_SOURCES):
+            return
+        ajustes = load_translate_settings()
+        ajustes["source_lang"] = codigo
+        if save_translate_settings(ajustes):
+            self._sync_all_translate_labels()
+            self.say("DeepL source language: %s." % dict(DEEPL_SOURCES)[codigo])
+        else:
+            self._warn("Could not save the DeepL language setting.")
 
     def change_key(self):
         """Pide una clave nueva y sustituye la guardada (si cancelas, no cambia nada)."""
@@ -8114,7 +12960,7 @@ class NoteEditor(QWidget):
             self._warn("Could not forget the DeepL key.")
 
     def translate_comment(self):
-        """Traduce la seleccion, o todo el comentario, del espanol al ingles."""
+        """Traduce la seleccion, o todo el comentario, con el idioma configurado."""
         caja = self.active_box()
         if not self._owner(caja) or self._translating is not None:
             return
@@ -8143,12 +12989,14 @@ class NoteEditor(QWidget):
         self.b_translate.setText("" if self.compact else "  Translating…")
         self._sync_translate()
         self.say("Translating…")
-        self.deepl.translate(texto, clave)
+        self.deepl.translate(texto, clave,
+                             target_lang=translate_target(ajustes),
+                             source_lang=translate_source(ajustes))
 
     def _translate_done(self):
         """Vuelve el boton a su estado; devuelve lo que esperaba (o None)."""
         espera, self._translating = self._translating, None
-        self.b_translate.setText("" if self.compact else "  Translate to EN")
+        self._sync_translate_label()
         self._sync_translate()
         return espera
 
@@ -8169,7 +13017,8 @@ class NoteEditor(QWidget):
             c.select(QTextCursor.SelectionType.Document)
         c.insertText(ingles)
         caja.setTextCursor(c)
-        self.say("Translated to English (Ctrl+Z to undo).")
+        nombre = dict(DEEPL_TARGETS).get(translate_target(), "English")
+        self.say("Translated to %s (Ctrl+Z to undo)." % nombre)
 
     def _translate_failed(self, aviso: str, codigo: int):
         if self._translate_done() is None:
@@ -8216,6 +13065,14 @@ class NoteEditor(QWidget):
         nuevos = self._rewrite_settings_dialog(ajustes)
         if nuevos is None:
             return
+        nuevos = dict(nuevos)
+        per_bank = nuevos.pop("per_bank", None)
+        banco = getattr(self.host, "bank_store", None)
+        nombre = banco.name if banco is not None else ""
+        if per_bank is not None:
+            instr = nuevos.pop("instructions", "")
+            ej = nuevos.pop("example", "")
+            ajustes = save_rewrite_profile(ajustes, nombre, instr, ej, bool(per_bank))
         ajustes.update(nuevos)
         if save_rewrite_settings(ajustes):
             self.say("Rewrite settings saved.")
@@ -8226,11 +13083,13 @@ class NoteEditor(QWidget):
         """El mensaje para Claude y el modelo, con las preferencias de ahora."""
         ajustes = load_rewrite_settings()
         banco = getattr(self.host, "bank_store", None)
+        nombre = banco.name if banco is not None else ""
+        perfil = rewrite_profile(ajustes, nombre)
         usar = banco is not None and ajustes.get("use_bank", True) is not False
-        return (rewrite_prompt(texto, rewrite_instructions(ajustes),
+        return (rewrite_prompt(texto, perfil["instructions"],
                                banco.phrases if usar else None,
-                               banco.name if usar else "",
-                               str(ajustes.get("example") or "")),
+                               nombre if usar else "",
+                               perfil["example"]),
                 rewrite_model(ajustes))
 
     def rewrite_comment(self):
@@ -10906,6 +15765,34 @@ def _h(s: float) -> str:
     return "%.2f" % (s / 3600)
 
 
+def write_time_summary_csv(datos: list[dict], destino: str):
+    """Una fila por archivo, seguida de una fila TOTAL por alumno."""
+    def _when(ts: float) -> str:
+        return datetime.datetime.fromtimestamp(ts).strftime("%d-%m-%Y %H:%M") if ts else ""
+
+    filas, totales = [], []
+    for al in datos:
+        for a in al["files"]:
+            inicios = [s["start"] for s in a["sessions"]]
+            filas.append([al["name"], a["name"], a["seconds"], a["grade"], len(a["sessions"]),
+                          _when(min(inicios, default=0)),
+                          _when(max((s["start"] + max(0, s["seconds"])
+                                     for s in a["sessions"]), default=0)), a["path"]])
+        ns = [a["grade"] for a in al["files"] if a["grade"] is not None]
+        totales.append([al["name"], "TOTAL", al["seconds"],
+                        sum(ns) / len(ns) if ns else None, al["sessions"], "", "", al["folder"]])
+    coma = QLocale().decimalPoint() == ","
+    dec = lambda t: t.replace(".", ",") if coma else t
+    with open(destino, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f, delimiter=";" if coma else ",")
+        w.writerow(["Student", "File", "Time", "Hours", "Grade", "Sessions", "First", "Last",
+                    "Path"])
+        for alumno, archivo, s, nota, n, primero, ultimo, ruta in filas + totales:
+            w.writerow([alumno, archivo, format_clock(s), dec(_h(s)),
+                        "" if nota is None else dec(format_grade(round(nota, 2))),
+                        n, primero, ultimo, ruta])
+
+
 def write_time_sessions_csv(datos: list[dict], destino: str):
     """Una fila por sesion: lo mas comodo para tablas dinamicas."""
     coma = QLocale().decimalPoint() == ","
@@ -11367,16 +16254,7 @@ class TimeReport(QDialog):
         return filas + totales
 
     def write_csv(self, destino: str):
-        coma = QLocale().decimalPoint() == ","
-        dec = lambda t: t.replace(".", ",") if coma else t
-        with open(destino, "w", encoding="utf-8-sig", newline="") as f:
-            w = csv.writer(f, delimiter=";" if coma else ",")
-            w.writerow(["Student", "File", "Time", "Hours", "Grade", "Sessions", "First", "Last",
-                        "Path"])
-            for alumno, archivo, s, nota, n, primero, ultimo, ruta in self.rows():
-                w.writerow([alumno, archivo, format_clock(s), dec(_h(s)),
-                            "" if nota is None else dec(format_grade(round(nota, 2))),
-                            n, primero, ultimo, ruta])
+        write_time_summary_csv(self.dataset(), destino)
 
     def write(self, clave: str, destino: str):
         """Sin dialogos, para que las pruebas usen este mismo camino."""
@@ -11424,6 +16302,386 @@ class TimeReport(QDialog):
         self.export_as("csv")
 
 
+class GradeHistogram(QWidget):
+    """Histograma de notas 0-10 en 10 tramos, coloreado con grade_color y
+    adaptado al tema claro u oscuro."""
+
+    def __init__(self, bins: list[int] | None = None, parent=None):
+        super().__init__(parent)
+        self._bins = self._norm(bins)
+        self.setMinimumSize(360, 175)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    @staticmethod
+    def _norm(bins) -> list[int]:
+        vals = [max(0, int(x)) for x in (bins or ())]
+        return (vals + [0] * 10)[:10]
+
+    def set_bins(self, bins: list[int]):
+        self._bins = self._norm(bins)
+        self.update()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        p.setPen(QPen(QColor(theme_color("border")), 1))
+        p.setBrush(QColor(theme_color("panel")))
+        p.drawRoundedRect(rect, 6, 6)
+
+        max_c = max(self._bins) if self._bins else 0
+        if max_c <= 0:
+            p.setPen(QColor(theme_color("dim")))
+            p.drawText(rect, Qt.AlignmentFlag.AlignCenter, "No grades yet")
+            p.end()
+            return
+
+        m_izq, m_der, m_arr, m_abj = 16, 16, 26, 28
+        area = QRectF(rect.left() + m_izq, rect.top() + m_arr,
+                      max(10, rect.width() - m_izq - m_der),
+                      max(10, rect.height() - m_arr - m_abj))
+        # linea base del eje X
+        p.setPen(QPen(QColor(theme_color("border")), 1))
+        p.drawLine(QPointF(area.left(), area.bottom()),
+                   QPointF(area.right(), area.bottom()))
+
+        paso = area.width() / 10.0
+        hueco = max(4.0, paso * 0.22)
+        f_num = QFont(self.font())
+        f_num.setPointSize(max(8, f_num.pointSize() - 1))
+        f_num.setBold(True)
+        f_eje = QFont(self.font())
+        f_eje.setPointSize(max(8, f_eje.pointSize() - 2))
+
+        for i, cnt in enumerate(self._bins):
+            x = area.left() + i * paso + hueco / 2.0
+            bw = max(4.0, paso - hueco)
+            if cnt > 0:
+                bh = max(4.0, (area.height() - 4.0) * (cnt / max_c))
+                barra = QRectF(x, area.bottom() - bh, bw, bh)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(grade_color(i + 0.5)))
+                p.drawRoundedRect(barra, 3.0, 3.0)
+                p.setFont(f_num)
+                p.setPen(QColor(theme_color("text")))
+                p.drawText(QRectF(x - 4, barra.top() - 18, bw + 8, 16),
+                           Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom,
+                           str(cnt))
+            p.setFont(f_eje)
+            p.setPen(QColor(theme_color("dim")))
+            etiqueta = "%d\u2013%d" % (i, i + 1)
+            p.drawText(QRectF(area.left() + i * paso, area.bottom() + 4, paso, 20),
+                       Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
+                       etiqueta)
+        p.end()
+
+
+class ClassStatsDialog(QDialog):
+    """Estadisticas de la clase en vista: tarjetas de resumen, histograma de
+    notas, desglose por criterio de rubrica y exportacion CSV por alumno."""
+
+    def __init__(self, host, paths: list[str] | None = None, title: str | None = None):
+        super().__init__(host)
+        self.host = host
+        self._title = title or host.view_title()
+        self.setWindowTitle("Class statistics \u2014 %s" % self._title)
+        self.resize(740, 560)
+
+        if paths is None:
+            paths = [p for p in host.model.paths() if p not in host.removed]
+        grupos = folder_groups(paths, host.selected_folders() or host.folders or [])
+        self.stats = class_statistics(
+            paths, host.notes, grupos,
+            folder_grades=host.folder_grades,
+            folder_comments=host.folder_comments,
+            rubric_marks=host.rubric_marks,
+            rubrics=host.rubric_store,
+        )
+
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+
+        # tarjetas de resumen
+        tarjetas = QGridLayout()
+        tarjetas.setSpacing(8)
+        st = self.stats
+        fmt = lambda v: "\u2014" if v is None else format_grade(v)
+        rango = ("\u2014" if st["min"] is None
+                 else "%s / %s" % (format_grade(st["min"]), format_grade(st["max"])))
+        aprobados = ("\u2014" if st["pass_rate"] is None
+                     else "%s%% (%d / %d)" % (format_grade(st["pass_rate"]),
+                                              st["passed"], st["passed"] + st["failed"]))
+        datos_tarjetas = [
+            ("Graded files", "%d / %d" % (st["graded_files"], st["files"]), None),
+            ("Students done", "%d / %d" % (st["students_done"], st["students"]), None),
+            ("Average", fmt(st["avg"]),
+             grade_color(st["avg"]) if st["avg"] is not None else None),
+            ("Median", fmt(st["median"]), None),
+            ("Min / Max", rango, None),
+            ("Std dev", fmt(st["stdev"]), None),
+            ("Pass rate (\u2265 5)", aprobados,
+             grade_color(st["pass_rate"] / 10.0) if st["pass_rate"] is not None else None),
+        ]
+        for idx, (rot, val, col) in enumerate(datos_tarjetas):
+            card = QFrame()
+            themed(card, css="QFrame{background:%(panel)s; border:1px solid %(border)s; "
+                             "border-radius:6px;}")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(10, 7, 10, 7)
+            cl.setSpacing(2)
+            l_rot = QLabel(rot)
+            themed(l_rot, css="border:none; background:transparent; color:%(dim)s; font-size:11px;")
+            l_val = QLabel(val)
+            if col:
+                l_val.setStyleSheet("border:none; background:transparent; color:%s; "
+                                    "font-size:16px; font-weight:700;" % col)
+            else:
+                themed(l_val, css="border:none; background:transparent; color:%(text)s; "
+                                  "font-size:16px; font-weight:700;")
+            cl.addWidget(l_rot)
+            cl.addWidget(l_val)
+            tarjetas.addWidget(card, idx // 4, idx % 4)
+        lay.addLayout(tarjetas)
+
+        # histograma
+        sec_hist = QLabel("GRADE DISTRIBUTION (0\u201310)")
+        sec_hist.setProperty("role", "section")
+        lay.addWidget(sec_hist)
+        self.histogram = GradeHistogram(st["bins"], self)
+        lay.addWidget(self.histogram)
+
+        # desglose de criterios de rubrica (solo si hay datos)
+        self.tbl_criteria: QTableWidget | None = None
+        if st["criteria"]:
+            sec_rub = QLabel("RUBRIC CRITERIA")
+            sec_rub.setProperty("role", "section")
+            lay.addWidget(sec_rub)
+            tbl = QTableWidget(len(st["criteria"]), 5)
+            tbl.setHorizontalHeaderLabels(["Rubric", "Criterion", "Weight", "Average", "Levels"])
+            tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            tbl.setAlternatingRowColors(True)
+            tbl.verticalHeader().setVisible(False)
+            hdr = tbl.horizontalHeader()
+            hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+            hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+            hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+            for row, c in enumerate(st["criteria"]):
+                niveles = ", ".join("%s: %d" % (k, v) for k, v in c["levels"].items() if v)
+                valores = [
+                    c["rubric"],
+                    c["criterion"],
+                    format_grade(c["weight"]),
+                    "%s / %s (%s%%, n=%d)" % (
+                        format_grade(c["avg_points"]), format_grade(c["max_points"]),
+                        format_grade(c["avg_pct"]), c["count"]),
+                    niveles,
+                ]
+                for col_i, txt in enumerate(valores):
+                    tbl.setItem(row, col_i, QTableWidgetItem(txt))
+            self.tbl_criteria = tbl
+            lay.addWidget(tbl, 1)
+        else:
+            lay.addStretch(1)
+
+        botones = QHBoxLayout()
+        self.b_export_csv = QPushButton("  Export student summary CSV\u2026")
+        themed(self.b_export_csv, std="SP_DialogSaveButton")
+        self.b_export_csv.setEnabled(bool(st["student_rows"]))
+        self.b_export_csv.setToolTip(
+            "One row per student with effective grade, comments and rubric summary "
+            "for Moodle, Blackboard or Canvas")
+        self.b_export_csv.clicked.connect(self.export_csv)
+        b_close = QPushButton("Close")
+        b_close.clicked.connect(self.accept)
+        botones.addWidget(self.b_export_csv)
+        botones.addStretch(1)
+        botones.addWidget(b_close)
+        lay.addLayout(botones)
+
+    def export_csv(self):
+        if not self.stats["student_rows"]:
+            return
+        nombre = safe_file_name("Class summary - %s - %s" % (
+            self._title, datetime.date.today().strftime("%d-%m-%Y")))
+        destino, _ = QFileDialog.getSaveFileName(
+            self, "Export student summary CSV",
+            os.path.join(self.host.export_dir or str(Path.home()), nombre + ".csv"),
+            "CSV (*.csv)")
+        if not destino:
+            return
+        if not destino.lower().endswith(".csv"):
+            destino += ".csv"
+        try:
+            write_lms_csv(self.stats["student_rows"], destino)
+        except OSError as e:
+            QMessageBox.warning(self, APP_NAME, "Could not write the CSV:\n%s" % e)
+            return
+        self.host.export_dir = os.path.dirname(destino)
+        self.host.touch()
+        caja = QMessageBox(self)
+        caja.setWindowTitle(APP_NAME)
+        caja.setText("Student summary (%d student%s) saved to:\n%s" % (
+            len(self.stats["student_rows"]),
+            "" if len(self.stats["student_rows"]) == 1 else "s", destino))
+        b_abrir = caja.addButton("Open", QMessageBox.ButtonRole.AcceptRole)
+        caja.addButton(QMessageBox.StandardButton.Close)
+        caja.exec()
+        if caja.clickedButton() is b_abrir:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(destino))
+
+
+class DuplicatesDialog(QDialog):
+    """Encuentra imagenes duplicadas o visualmente parecidas mediante dHash."""
+
+    def __init__(self, host, paths: list[str] | None = None, parent=None,
+                 *, auto_scan: bool = True):
+        super().__init__(parent or host)
+        self.host = host
+        self._paths = list(paths) if paths is not None else None
+        self.groups: list[list[tuple[str, int]]] = []
+        self.setWindowTitle("Find duplicate / similar files")
+        self.resize(760, 520)
+
+        lay = QVBoxLayout(self)
+        arriba = QHBoxLayout()
+        arriba.addWidget(QLabel("Similarity threshold:"))
+        self.spn_threshold = QSpinBox()
+        self.spn_threshold.setRange(0, 12)
+        self.spn_threshold.setValue(6)
+        self.spn_threshold.setToolTip(
+            "Maximum Hamming distance on 64-bit dHash (0 = exact match, 12 = similar)")
+        arriba.addWidget(self.spn_threshold)
+        lbl_hint = QLabel("(0 = exact … 12 = similar)")
+        themed(lbl_hint, css="color:%(dim)s;")
+        arriba.addWidget(lbl_hint)
+        self.b_scan = QPushButton("Scan")
+        self.b_scan.clicked.connect(self.scan)
+        arriba.addWidget(self.b_scan)
+        arriba.addStretch(1)
+        self.lbl_summary = QLabel("")
+        arriba.addWidget(self.lbl_summary)
+        lay.addLayout(arriba)
+
+        self.tree = QTreeWidget()
+        self.tree.setColumnCount(3)
+        self.tree.setHeaderLabels(["File", "Folder", "Distance"])
+        self.tree.setAlternatingRowColors(True)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.tree.header().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.itemSelectionChanged.connect(self._sync_buttons)
+        self.tree.itemDoubleClicked.connect(lambda *_: self.compare_current_group())
+        lay.addWidget(self.tree, 1)
+
+        botones = QHBoxLayout()
+        self.b_select = QPushButton("Select group")
+        self.b_select.setToolTip("Select every file of this group in the main grid")
+        self.b_select.clicked.connect(self.select_current_group)
+        self.b_compare = QPushButton("Compare A/B")
+        self.b_compare.setToolTip("Compare the first two images of this group in the preview")
+        self.b_compare.clicked.connect(self.compare_current_group)
+        botones.addWidget(self.b_select)
+        botones.addWidget(self.b_compare)
+        botones.addStretch(1)
+        b_close = QPushButton("Close")
+        b_close.clicked.connect(self.accept)
+        botones.addWidget(b_close)
+        lay.addLayout(botones)
+
+        self._sync_buttons()
+        if auto_scan:
+            self.scan()
+
+    def scan(self) -> list[list[tuple[str, int]]]:
+        rutas = (self._paths if self._paths is not None
+                 else [p for p in self.host.model.paths() if p not in self.host.removed])
+        self.groups = find_similar_images(
+            rutas,
+            threshold=self.spn_threshold.value(),
+            edit_for=getattr(self.host, "edit_of", None),
+        )
+        self.tree.clear()
+        total_arch = 0
+        for idx, grp in enumerate(self.groups, 1):
+            total_arch += len(grp)
+            max_d = max(d for _p, d in grp)
+            cab = QTreeWidgetItem([
+                "Group %d (%d files)" % (idx, len(grp)),
+                "",
+                "exact" if max_d == 0 else "≤ %d" % max_d,
+            ])
+            cab.setData(0, Qt.ItemDataRole.UserRole, ("group", [p for p, _ in grp]))
+            f = cab.font(0)
+            f.setBold(True)
+            for c in range(3):
+                cab.setFont(c, f)
+            for p, dist in grp:
+                hijo = QTreeWidgetItem([
+                    shown_name(p) or "(name hidden)",
+                    "" if _blind else os.path.basename(os.path.dirname(p)),
+                    str(dist),
+                ])
+                hijo.setData(0, Qt.ItemDataRole.UserRole, ("file", p, [x for x, _ in grp]))
+                hijo.setToolTip(0, "" if _blind else p)
+                hijo.setToolTip(2, "Hamming distance: %d" % dist)
+                cab.addChild(hijo)
+            self.tree.addTopLevelItem(cab)
+        self.tree.expandAll()
+        if self.groups:
+            self.tree.setCurrentItem(self.tree.topLevelItem(0))
+            self.lbl_summary.setText("%d group%s (%d files)" % (
+                len(self.groups), "" if len(self.groups) == 1 else "s", total_arch))
+        else:
+            self.lbl_summary.setText("No duplicate or similar images found.")
+        self._sync_buttons()
+        return self.groups
+
+    def _selected_group_paths(self) -> list[str]:
+        it = self.tree.currentItem()
+        if it is None:
+            sel = self.tree.selectedItems()
+            it = sel[0] if sel else None
+        if it is None:
+            return []
+        datos = it.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(datos, tuple):
+            return []
+        if datos[0] == "group":
+            return list(datos[1])
+        if datos[0] == "file":
+            return list(datos[2])
+        return []
+
+    def _sync_buttons(self):
+        ps = self._selected_group_paths()
+        self.b_select.setEnabled(bool(ps))
+        self.b_compare.setEnabled(len(ps) >= 2)
+
+    def select_current_group(self) -> list[str]:
+        ps = self._selected_group_paths()
+        if not ps or self.host is None:
+            return []
+        estan = [p for p in ps if p in self.host.model._row]
+        if estan:
+            self.host.reselect(set(estan), estan[0])
+            idx = self.host.model.index(self.host.model._row[estan[0]])
+            self.host.view.scrollTo(idx)
+        return estan
+
+    def compare_current_group(self) -> bool:
+        ps = self._selected_group_paths()
+        if len(ps) < 2 or self.host is None:
+            return False
+        self.host.mark_a, self.host.mark_b = ps[0], ps[1]
+        self.host.update_marks(compare=True)
+        return True
+
+
+COMPARE_MODES = (("overlay", "Overlay"), ("side", "Side by side"), ("wipe", "Split wipe"))
+
+
 class PreviewPane(QWidget):
     """Visor de una imagen. Se usa incrustado (abajo del centro) y en ventana.
 
@@ -11452,6 +16710,8 @@ class PreviewPane(QWidget):
         self.path_b: str | None = None
         self.loaded_path_b: str | None = None
         self.comparing = False
+        self.compare_mode = "overlay"
+        self._pixmap_b_full = QPixmap()
         self.prefix = ""
         self.edit_for = lambda path: None     # lo rellena la ventana principal
         self.note_for = lambda path: None     # nota y comentario, tambien
@@ -11475,6 +16735,14 @@ class PreviewPane(QWidget):
             self.scene.addItem(it)
         self.item_b.setZValue(1)
         self.item_b.hide()
+        # linea divisoria del modo Split wipe (oculta fuera de ese modo)
+        self._wipe_line = QGraphicsLineItem()
+        pen_wipe = QPen(QColor("#ffffff"), 2)
+        pen_wipe.setCosmetic(True)
+        self._wipe_line.setPen(pen_wipe)
+        self._wipe_line.setZValue(2)
+        self._wipe_line.hide()
+        self.scene.addItem(self._wipe_line)
         self.view = ZoomView(self.scene, self)
         self.view.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.view.setRenderHints(QPainter.RenderHint.SmoothPixmapTransform)
@@ -11570,6 +16838,13 @@ class PreviewPane(QWidget):
         self.lbl_cmp = QLabel("")
         themed(self.lbl_cmp, css="color:%(caption)s;")
         cmp_lay.addWidget(self.lbl_cmp, 1)
+        self.cmb_cmp_mode = QComboBox()
+        for clave, nombre in COMPARE_MODES:
+            self.cmb_cmp_mode.addItem(nombre, clave)
+        self.cmb_cmp_mode.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.cmb_cmp_mode.setToolTip("Comparison mode: Overlay, Side by side, or Split wipe")
+        self.cmb_cmp_mode.currentIndexChanged.connect(self._on_compare_mode)
+        cmp_lay.addWidget(self.cmb_cmp_mode)
         self.sld_opacity = QSlider(Qt.Orientation.Horizontal)
         self.sld_opacity.setRange(0, 100)
         self.sld_opacity.setValue(50)
@@ -11626,6 +16901,16 @@ class PreviewPane(QWidget):
         # anotar: comentarios y dibujos sobre un fotograma, que van a la biblioteca
         self.reviews_for = lambda path: []
         self.on_reviews_changed = lambda path, items, desc: None
+        self.arcs_for = lambda path: []
+        self.on_arcs_changed = lambda path, items, desc: None
+        self._active_arc_id: str | None = None
+        self.splines_for = lambda path: []
+        self.on_splines_changed = lambda path, items, desc, coalesce=False: None
+        self._active_spline_id: str | None = None
+        self._spline_play_on = False
+        self._spline_play_step = 0
+        self._spline_timer = QTimer(self)
+        self._spline_timer.timeout.connect(self._tick_spline_preview)
         self.on_export_review = lambda path: None
         self.on_export_review_video = lambda path: None
         self.overlay = None                         # se crea con el reproductor
@@ -11646,6 +16931,13 @@ class PreviewPane(QWidget):
         self.cache = FrameCache(self)
         self.cache.changed.connect(self._on_cache_changed)
         self._cache_key = None
+        self.waveform = WaveformLoader(self)
+        self._wf_target: str | None = None
+        self.waveform.ready.connect(self._on_waveform_ready)
+        self._wf_delay = QTimer(self)               # en video, no decodificar si se pasa de largo
+        self._wf_delay.setSingleShot(True)
+        self._wf_delay.setInterval(FRAME_CACHE_DELAY_MS)
+        self._wf_delay.timeout.connect(self._begin_video_waveform)
         self.scrub_item = QGraphicsPixmapItem()     # el fotograma de memoria, encima del video
         self.scrub_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
         self.scrub_item.setZValue(1)
@@ -11882,6 +17174,8 @@ class PreviewPane(QWidget):
         rb.sld_smooth.setValue(PreviewPane.review_smooth)
         rb.undoShape.connect(self.undo_review_shape)
         rb.clearDrawing.connect(self.clear_review_drawing)
+        rb.clearArcs.connect(self.clear_all_arcs)
+        rb.clearSplines.connect(self.clear_all_splines)
         rb.commentTyped.connect(self._on_review_typed)
         rb.commentSubmitted.connect(self.flush_review)
         rb.deleteHere.connect(self.delete_review)
@@ -11891,6 +17185,33 @@ class PreviewPane(QWidget):
         rb.holdChanged.connect(self._on_review_hold)
         rb.jumpTo.connect(self._on_review_jump)
         self.review_bar.hide()
+
+        # barra de la herramienta de curva Bezier (solo visible con la herramienta activa)
+        self.spline_bar = SplineBar()
+        sb = self.spline_bar
+        sb.newPath.connect(self._on_spline_new)
+        sb.finishDraft.connect(self._on_spline_finish_draft)
+        sb.stepsChanged.connect(lambda v: self._update_active_spline(
+            steps=v, desc="change path steps", coalesce=True))
+        sb.easeInChanged.connect(lambda v: self._set_active_spline_ease(ease_in=v))
+        sb.easeOutChanged.connect(lambda v: self._set_active_spline_ease(ease_out=v))
+        sb.shapeChanged.connect(lambda s: self._update_active_spline(
+            shape=s, desc="change follower shape"))
+        sb.playToggled.connect(self._set_spline_play)
+        sb.anchorStart.connect(self._on_spline_anchor)
+        self.spline_bar.hide()
+
+        # atajos de teclado activos SOLO mientras se colocan puntos del borrador de curva
+        self._sp_draft_shortcuts = [
+            QShortcut(QKeySequence(Qt.Key.Key_Return), self, self._on_spline_finish_draft),
+            QShortcut(QKeySequence(Qt.Key.Key_Enter), self, self._on_spline_finish_draft),
+            QShortcut(QKeySequence(Qt.Key.Key_Backspace), self, self._on_spline_pop_draft),
+        ]
+        self._sp_esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self,
+                                          self._on_spline_cancel_draft)
+        for sc in self._sp_draft_shortcuts + [self._sp_esc_shortcut]:
+            sc.setContext(Qt.ShortcutContext.WindowShortcut)
+            sc.setEnabled(False)
 
         # barra de GIF: solo con un GIF animado puesto. Arranca solo (no suena)
         # y se mueve fotograma a fotograma con las mismas teclas que un video
@@ -12001,6 +17322,7 @@ class PreviewPane(QWidget):
         lay.setSpacing(0)
         lay.addWidget(self.header)
         lay.addWidget(self.area, 1)
+        lay.addWidget(self.spline_bar)
         lay.addWidget(self.review_bar)
         lay.addWidget(self.video_bar)
         lay.addWidget(self.gif_bar)
@@ -12395,6 +17717,8 @@ class PreviewPane(QWidget):
         """Abre parado, o sonando si la casilla Autoplay esta puesta."""
         self.stop_gif()
         self._ensure_sound()
+        self._stop_waveform()
+        self.sld_audio.set_waveform(None)
         qt_call(self.sound, "stop")
         self.showing_audio = True
         self.loaded_path = path
@@ -12409,12 +17733,17 @@ class PreviewPane(QWidget):
         self.sound.setLoops(-1 if self.b_au_loop.isChecked() else 1)
         if PreviewPane.autoplay:
             qt_call(self.sound, "play")
+        self._wf_target = "audio"
+        self.waveform.load(path)
         self._enable_shortcuts()
         self._caption_audio()
         self.fit()
 
     def stop_audio(self):
         """Para y suelta el archivo."""
+        if self._wf_target == "audio":
+            self._stop_waveform()
+        self.sld_audio.set_waveform(None)
         if not self.showing_audio:
             return
         self.showing_audio = False
@@ -12422,6 +17751,25 @@ class PreviewPane(QWidget):
         qt_call(self.sound, "setSource", ("QUrl", QUrl()))
         self.audio_bar.hide()
         self._enable_shortcuts()
+
+    def _stop_waveform(self):
+        self._wf_delay.stop()
+        self._wf_target = None
+        self.waveform.cancel()
+
+    def _begin_video_waveform(self):
+        if (self.showing_video and self._wf_target == "video"
+                and self.loaded_path and self.player is not None
+                and self.player.audioTracks()):
+            self.waveform.load(self.loaded_path)
+
+    def _on_waveform_ready(self, path: str, peaks):
+        if path != self.loaded_path:
+            return
+        if self._wf_target == "audio" and self.showing_audio:
+            self.sld_audio.set_waveform(peaks)
+        elif self._wf_target == "video" and self.showing_video:
+            self.sld_pos.set_waveform(peaks)
 
     def audio_playing(self) -> bool:
         return (self.sound is not None and self.sound.playbackState()
@@ -12507,6 +17855,13 @@ class PreviewPane(QWidget):
         self.overlay.can_draw = self._review_can_draw
         self.overlay.on_shape = self._on_review_shape
         self.overlay.on_text = self._on_review_text
+        self.overlay.on_arc_point = self._on_arc_point
+        self.overlay.on_arc_remove = self._on_arc_remove
+        self.overlay.on_spline_draft_changed = self._on_spline_draft_changed
+        self.overlay.on_spline_created = self._on_spline_created
+        self.overlay.on_spline_selected = self._on_spline_selected
+        self.overlay.on_spline_updated = self._on_spline_updated
+        self.overlay.on_spline_step_clicked = self._on_spline_step_clicked
         self.view.pen_hold_ok = lambda: not self.overlay.tool
         self.scene.addItem(self.overlay)
         self.player = QMediaPlayer(self)
@@ -12528,6 +17883,11 @@ class PreviewPane(QWidget):
         self.stop_gif()
         self._ensure_player()
         self.flush_review()
+        self.overlay.clear_ephemeral()
+        self.overlay.cancel_spline_draft()
+        self._set_spline_play(False)
+        self._active_arc_id = None
+        self._active_spline_id = None
         self._rv_key = None
         self._rv_list_sig = None
         qt_call(self.player, "stop")
@@ -12544,9 +17904,11 @@ class PreviewPane(QWidget):
         self._fps_known = False
         self._want_us = None
         self._reset_scrub()
+        self._stop_waveform()
         self.cache.close()
         self._cache_key = None
         self.sld_pos.set_cached([])
+        self.sld_pos.set_waveform(None)
         self.sld_pos.set_frames(0)
         self.lbl_time.setText("0:00 / 0:00")
         self._enable_shortcuts()
@@ -12565,6 +17927,9 @@ class PreviewPane(QWidget):
     def stop_video(self):
         """Para y suelta el archivo (en Windows, si no, no se podria mover)."""
         self.flush_review()
+        if self._wf_target == "video":
+            self._stop_waveform()
+        self.sld_pos.set_waveform(None)
         self.cache.close()
         self._cache_key = None
         self._reset_scrub()
@@ -12649,6 +18014,9 @@ class PreviewPane(QWidget):
             self.cache.open(self.loaded_path, self._frame_us, dur)
             self.cache.hold(self.is_playing())
             self.cache.focus(self.frame_index())
+            if self.player.audioTracks():
+                self._wf_target = "video"
+                self._wf_delay.start()
 
     # --- moverse sin esperar: fotogramas de memoria -------------------------
     def _reset_scrub(self):
@@ -12904,6 +18272,12 @@ class PreviewPane(QWidget):
     def reviews(self) -> list[dict]:
         return list(self.reviews_for(self.loaded_path)) if self.loaded_path else []
 
+    def arcs(self) -> list[dict]:
+        return list(self.arcs_for(self.loaded_path)) if self.loaded_path else []
+
+    def splines(self) -> list[dict]:
+        return list(self.splines_for(self.loaded_path)) if self.loaded_path else []
+
     def _review_tol(self) -> float:
         return max(1.0, self._frame_us / 2000)
 
@@ -12933,7 +18307,14 @@ class PreviewPane(QWidget):
     def _apply_review_ui(self):
         activo = self.showing_video and self.review_on
         self.review_bar.setVisible(activo)
+        en_spline = activo and self._review_tool == "spline"
+        self.spline_bar.setVisible(en_spline)
+        if not en_spline:
+            self._set_spline_play(False)
         if self.overlay is not None:
+            if not activo:
+                self.overlay.clear_ephemeral()
+                self.overlay.cancel_spline_draft()
             self.overlay.setVisible(self.showing_video
                                     and (activo or PreviewPane.show_comments))
             self.overlay.set_tool(self._review_tool if activo else None)
@@ -12966,6 +18347,16 @@ class PreviewPane(QWidget):
         tiene_texto = bool(s and s["comment"].strip())
         self.overlay.set_content(list(s["draw"]) if s else [],
                                  review_text(s) if tiene_texto and not self.review_on else "")
+        arcos = self.arcs()
+        curvas = self.splines()
+        ms_now = self._review_ms_now()
+        self.overlay.set_arcs(arcos, ms_now, self._review_tol())
+        sp_sel = self._active_spline_index(curvas)
+        sel_id = curvas[sp_sel]["id"] if sp_sel is not None else None
+        self._active_spline_id = sel_id
+        prev_map = ({sel_id: self._spline_play_step}
+                    if self._spline_play_on and sel_id is not None else {})
+        self.overlay.set_splines(curvas, sel_id, ms_now, prev_map)
         margen = self._frame_us / 2
         antes = any(x["ms"] * 1000 < self.current_frame_us() - margen for x in lista)
         despues = any(x["ms"] * 1000 > self.current_frame_us() + margen for x in lista)
@@ -12982,17 +18373,29 @@ class PreviewPane(QWidget):
             if s is not None and a is None:
                 # el dibujo que se ve viene de antes: de que fotograma
                 marca += "  \u21e4%d" % self.frame_index(s["ms"] * 1000)
-            self.review_bar.set_state(marca, bool(a and a["draw"]), a is not None, len(lista),
-                                      review_stamp(dur, n_total) + "  \u21e4%d" % n_total)
+            self.review_bar.set_state(
+                marca, bool(a and a["draw"]), a is not None, len(lista),
+                review_stamp(dur, n_total) + "  \u21e4%d" % n_total,
+                has_arcs=bool(arcos), arc_active=(self._review_tool == "arc"),
+                has_splines=(bool(curvas) or bool(self.overlay.spline_draft)),
+                spline_active=(self._review_tool == "spline"))
             self.review_bar.lbl_stamp.setToolTip(
                 "The drawing on screen is held from frame %d. Drawing here starts a new one."
                 % self.frame_index(s["ms"] * 1000) if s is not None and a is None else "")
             self.review_bar.set_hold(review_hold(a) if a is not None
                                      else PreviewPane.review_hold)
-            sig = [(x["ms"], x["comment"], x.get("frame", 0)) for x in lista]
+            sp_cur = curvas[sp_sel] if sp_sel is not None else None
+            sp_step = (spline_active_step(sp_cur, ms_now,
+                                          self._spline_play_step if self._spline_play_on else None)
+                       if sp_cur is not None else None)
+            self.spline_bar.set_values(
+                sp_cur, playing=self._spline_play_on,
+                step=sp_step, frame_num=self.frame_index(ms_now * 1000))
+            sig = ([(x["ms"], x["comment"], x.get("frame", 0)) for x in lista],
+                   len(arcos), len(curvas))
             if sig != self._rv_list_sig:
                 self._rv_list_sig = sig
-                self.review_bar.set_list(lista)
+                self.review_bar.set_list(lista, len(arcos), len(curvas))
 
     def _store_review(self, ms: int, comment: str | None = None,
                       draw: list | None = None, desc: str = "", hold=None):
@@ -13072,9 +18475,346 @@ class PreviewPane(QWidget):
                  "grosor": self.overlay.pen(), "puntos": [[round(punto.x(), 1), round(punto.y(), 1)]]}
         self._on_review_shape(forma)
 
+    def _active_arc_index(self, arcos: list[dict]) -> int | None:
+        if not arcos:
+            return None
+        if self._active_arc_id is not None:
+            for i, arc in enumerate(arcos):
+                if arc.get("id") == self._active_arc_id:
+                    return i
+        return len(arcos) - 1
+
+    def _on_arc_point(self, punto: QPointF, new_arc: bool = False):
+        if not self.loaded_path or not self.showing_video or self.overlay is None:
+            return
+        self.flush_review()
+        ms = self._review_ms_now()
+        tol = self._review_tol()
+        frame = self.frame_index(ms * 1000)
+        arcos = [copy.deepcopy(a) for a in self.arcs()]
+        color = self.overlay.color
+        grosor = self.overlay.pen()
+        idx = None if new_arc else self._active_arc_index(arcos)
+        if idx is not None and arcos[idx].get("color") != color:
+            idx = None                       # cambiar de color inicia un arco distinto
+        if idx is None:
+            tam = self.video_item.size()
+            arc = {"id": new_layer_id(), "color": color, "grosor": grosor,
+                   "w": int(tam.width()), "h": int(tam.height()), "puntos": []}
+            arcos.append(arc)
+            idx = len(arcos) - 1
+        arc = arcos[idx]
+        self._active_arc_id = arc["id"]
+        pt = {"ms": int(ms), "frame": frame,
+              "x": round(float(punto.x()), 1), "y": round(float(punto.y()), 1)}
+        pts = [p for p in arc["puntos"] if abs(p["ms"] - ms) > tol]
+        pts.append(pt)
+        pts.sort(key=lambda p: p["ms"])
+        arc["puntos"] = pts
+        self.on_arcs_changed(self.loaded_path, arcos, self._review_desc("arc point", ms))
+        self._sync_review(force=True)
+
+    def _on_arc_remove(self):
+        """Quita el punto del fotograma actual en el arco activo (o en el ultimo que tenga uno)."""
+        if not self.loaded_path or not self.showing_video:
+            return
+        arcos = [copy.deepcopy(a) for a in self.arcs()]
+        if not arcos:
+            return
+        ms = self._review_ms_now()
+        tol = self._review_tol()
+        idx = self._active_arc_index(arcos)
+        orden = ([idx] if idx is not None else []) + [i for i in range(len(arcos) - 1, -1, -1)
+                                                      if i != idx]
+        for i in orden:
+            antes = len(arcos[i]["puntos"])
+            arcos[i]["puntos"] = [p for p in arcos[i]["puntos"] if abs(p["ms"] - ms) > tol]
+            if len(arcos[i]["puntos"]) < antes:
+                if not arcos[i]["puntos"]:
+                    arcos.pop(i)
+                self.on_arcs_changed(self.loaded_path, arcos,
+                                     self._review_desc("remove arc point", ms))
+                self._sync_review(force=True)
+                return
+
+    def clear_all_arcs(self):
+        if not self.loaded_path or not self.showing_video or not self.arcs():
+            return
+        self._active_arc_id = None
+        self.on_arcs_changed(self.loaded_path, [], "clear all arcs")
+        self._sync_review(force=True)
+
+    # --- trayectorias Bezier (motion path con tiradores, spacing y figura) ---
+    def _active_spline_index(self, curvas: list[dict]) -> int | None:
+        if not curvas:
+            return None
+        if self._active_spline_id is not None:
+            for i, sp in enumerate(curvas):
+                if sp.get("id") == self._active_spline_id:
+                    return i
+        return len(curvas) - 1
+
+    def _on_spline_draft_changed(self, n: int):
+        self.spline_bar.set_draft_count(n)
+        for sc in self._sp_draft_shortcuts:
+            sc.setEnabled(n > 0)
+        # ImageViewer ya tiene su propio atajo Escape; evitar ambiguedad alli
+        self._sp_esc_shortcut.setEnabled(n > 0 and not isinstance(self.window(), ImageViewer))
+        if n > 0:
+            self.view.setFocus()
+        if self.showing_video and self.review_on:
+            self._sync_review(force=True)
+
+    def undo_spline_draft(self) -> bool:
+        """Deshace el ultimo punto puesto en el borrador de curva (para Ctrl+Z / Cmd+Z)."""
+        if (self.showing_video and self.review_on and self.overlay is not None
+                and self.overlay.spline_draft and not self.review_bar.txt.hasFocus()):
+            return self.overlay.pop_spline_draft()
+        return False
+
+    def _on_spline_new(self):
+        if self.overlay is None:
+            return
+        self._set_spline_play(False)
+        self.overlay.cancel_spline_draft()
+        self._active_spline_id = None
+        self.overlay.selected_spline_id = None
+        self.overlay.update()
+        self.flash("Click points on the frame, then press Enter to build the curve")
+
+    def _on_spline_finish_draft(self):
+        if self.review_bar.txt.hasFocus():
+            return
+        if self.overlay is not None:
+            self.overlay.finish_spline_draft()
+
+    def _on_spline_cancel_draft(self):
+        if self.review_bar.txt.hasFocus():
+            return
+        if self.overlay is not None:
+            self.overlay.cancel_spline_draft()
+
+    def _on_spline_pop_draft(self):
+        if self.review_bar.txt.hasFocus():
+            return
+        if self.overlay is not None:
+            self.overlay.pop_spline_draft()
+
+    def _selected_spline_shape(self) -> str:
+        for sh, b in self.spline_bar.shape_buttons.items():
+            if b.isChecked():
+                return sh
+        return "circle"
+
+    def _on_spline_created(self, pts: list):
+        if not self.loaded_path or not self.showing_video or self.overlay is None:
+            return
+        if len(pts) < 2:
+            return
+        self.flush_review()
+        tam = self.video_item.size()
+        ms = self._review_ms_now()
+        f_ms = round(self._frame_us / 1000.0, 2) if self._frame_us > 0 else 40.0
+        curvas = [copy.deepcopy(s) for s in self.splines()]
+        sp = {
+            "id": new_layer_id(),
+            "color": self.overlay.color,
+            "grosor": self.overlay.pen(),
+            "w": int(tam.width()),
+            "h": int(tam.height()),
+            "start_ms": int(ms),
+            "frame_ms": f_ms,
+            "steps": self.spline_bar.sld_steps.value(),
+            "ease_start": 0,
+            "ease_end": 0,
+            "eases": {},
+            "shape": self._selected_spline_shape(),
+            "nodes": build_spline_nodes([(x, y) for x, y in pts]),
+        }
+        curvas.append(sp)
+        self._active_spline_id = sp["id"]
+        self.on_splines_changed(self.loaded_path, curvas, "create motion path")
+        self._sync_review(force=True)
+
+    def _on_spline_selected(self, sid: str):
+        self._active_spline_id = sid
+        self._sync_review(force=True)
+
+    def _on_spline_updated(self, sp: dict, desc: str):
+        if not self.loaded_path or not self.showing_video:
+            return
+        curvas = [copy.deepcopy(s) for s in self.splines()]
+        for i, old in enumerate(curvas):
+            if old.get("id") == sp.get("id"):
+                curvas[i] = copy.deepcopy(sp)
+                self._active_spline_id = sp.get("id")
+                self.on_splines_changed(self.loaded_path, curvas, desc)
+                self._sync_review(force=True)
+                return
+
+    def _update_active_spline(self, desc: str = "edit motion path",
+                              coalesce: bool = False, **cambios):
+        if not self.loaded_path or not self.showing_video:
+            return
+        curvas = [copy.deepcopy(s) for s in self.splines()]
+        idx = self._active_spline_index(curvas)
+        if idx is None:
+            return
+        sp = curvas[idx]
+        antes = copy.deepcopy(sp)
+        if "steps" in cambios:
+            rescale_spline_eases(sp, cambios.pop("steps"))
+        if "ease_start" in cambios:
+            set_spline_step_ease(sp, 0, ease_out=cambios.pop("ease_start"))
+        if "ease_end" in cambios:
+            st = max(SPLINE_STEPS_MIN, min(SPLINE_STEPS_MAX, int(sp.get("steps") or SPLINE_STEPS_DEFAULT)))
+            set_spline_step_ease(sp, st, ease_in=cambios.pop("ease_end"))
+        for k, v in cambios.items():
+            sp[k] = v
+        if sp == antes:
+            return
+        self._active_spline_id = sp["id"]
+        self.on_splines_changed(self.loaded_path, curvas, desc, coalesce)
+        self._sync_review(force=True)
+
+    def _set_active_spline_ease(self, ease_in: int | None = None,
+                                ease_out: int | None = None):
+        """Ajusta Ease in / Ease out de la curva activa en el frame seleccionado."""
+        if not self.loaded_path or not self.showing_video:
+            return
+        curvas = [copy.deepcopy(s) for s in self.splines()]
+        idx = self._active_spline_index(curvas)
+        if idx is None:
+            return
+        sp = curvas[idx]
+        antes = copy.deepcopy(sp)
+        k = spline_active_step(sp, self._review_ms_now())
+        set_spline_step_ease(sp, k, ease_in=ease_in, ease_out=ease_out)
+        if sp == antes:
+            return
+        desc = "change ease in" if ease_in is not None else "change ease out"
+        self._active_spline_id = sp["id"]
+        self.on_splines_changed(self.loaded_path, curvas, desc, coalesce=True)
+        self._sync_review(force=True)
+
+    def _on_spline_step_clicked(self, step: int):
+        """Al pinchar un tick de la curva, salta al fotograma correspondiente."""
+        if not self.showing_video:
+            return
+        curvas = self.splines()
+        idx = self._active_spline_index(curvas)
+        if idx is None:
+            return
+        sp = curvas[idx]
+        steps = max(SPLINE_STEPS_MIN, min(SPLINE_STEPS_MAX, int(sp.get("steps") or SPLINE_STEPS_DEFAULT)))
+        k = max(0, min(steps, int(step)))
+        f_ms = float(sp.get("frame_ms") or (self._frame_us / 1000.0) or 40.0)
+        destino_ms = max(0, int(round(float(sp.get("start_ms") or 0.0) + k * f_ms)))
+        self._on_review_jump(destino_ms)
+
+    def _on_spline_anchor(self):
+        if not self.showing_video:
+            return
+        ms = self._review_ms_now()
+        f_ms = round(self._frame_us / 1000.0, 2) if self._frame_us > 0 else 40.0
+        self._update_active_spline(start_ms=int(ms), frame_ms=f_ms,
+                                   desc="anchor motion path")
+        self.flash("Path anchored to frame %d" % self.frame_index(ms * 1000))
+
+    def _set_spline_play(self, on: bool):
+        on = bool(on)
+        if on:
+            curvas = self.splines()
+            idx = self._active_spline_index(curvas)
+            if idx is None:
+                on = False
+            elif curvas[idx].get("shape") == "none":
+                # Si estaba sin figura, activar el circulo para que se vea el movimiento
+                self._update_active_spline(shape="circle", desc="change follower shape")
+        self._spline_play_on = on
+        if on:
+            self._spline_play_step = 0
+            intervalo = int(max(16, min(200, round(self._frame_us / 1000.0))))
+            self._spline_timer.start(intervalo)
+        else:
+            self._spline_timer.stop()
+        if self.overlay is not None and self.showing_video:
+            curvas = self.splines()
+            idx = self._active_spline_index(curvas)
+            sel_id = curvas[idx]["id"] if idx is not None else None
+            prev = {sel_id: self._spline_play_step} if (on and sel_id is not None) else {}
+            self.overlay.set_splines(curvas, sel_id, self._review_ms_now(), prev)
+            sp_cur = curvas[idx] if idx is not None else None
+            ms_now = self._review_ms_now()
+            sp_step = (spline_active_step(sp_cur, ms_now, self._spline_play_step if on else None)
+                       if sp_cur is not None else None)
+            self.spline_bar.set_values(sp_cur, playing=on, step=sp_step,
+                                       frame_num=self.frame_index(ms_now * 1000))
+
+    def _tick_spline_preview(self):
+        if not self._spline_play_on or not self.showing_video or self.overlay is None:
+            self._set_spline_play(False)
+            return
+        curvas = self.splines()
+        idx = self._active_spline_index(curvas)
+        if idx is None:
+            self._set_spline_play(False)
+            return
+        sp = curvas[idx]
+        steps = max(SPLINE_STEPS_MIN, int(sp.get("steps") or SPLINE_STEPS_DEFAULT))
+        self._spline_play_step = (self._spline_play_step + 1) % (steps + 1)
+        ms_now = self._review_ms_now()
+        self.overlay.set_splines(curvas, sp["id"], ms_now,
+                                 {sp["id"]: self._spline_play_step})
+        self.spline_bar.set_values(sp, playing=True, step=self._spline_play_step)
+
+    def clear_all_splines(self):
+        if not self.loaded_path or not self.showing_video or not self.splines():
+            return
+        self._set_spline_play(False)
+        self._active_spline_id = None
+        if self.overlay is not None:
+            self.overlay.cancel_spline_draft()
+        self.on_splines_changed(self.loaded_path, [], "clear all motion paths")
+        self._sync_review(force=True)
+
     def undo_review_shape(self):
+        if not self.showing_video:
+            return
+        if self._review_tool == "spline":
+            if self.overlay is not None and self.overlay.pop_spline_draft():
+                return
+            curvas = [copy.deepcopy(s) for s in self.splines()]
+            idx = self._active_spline_index(curvas)
+            if idx is None:
+                return
+            if len(curvas[idx]["nodes"]) > 2:
+                curvas[idx]["nodes"].pop()
+            else:
+                curvas.pop(idx)
+                self._active_spline_id = curvas[-1]["id"] if curvas else None
+            self.on_splines_changed(self.loaded_path, curvas, "remove curve point")
+            self._sync_review(force=True)
+            return
+        if self._review_tool == "arc":
+            arcos = [copy.deepcopy(a) for a in self.arcs()]
+            idx = self._active_arc_index(arcos)
+            if idx is None or not arcos[idx]["puntos"]:
+                return
+            ms = self._review_ms_now()
+            tol = self._review_tol()
+            aqui = [i for i, p in enumerate(arcos[idx]["puntos"]) if abs(p["ms"] - ms) <= tol]
+            if aqui:
+                arcos[idx]["puntos"].pop(aqui[0])
+            else:
+                arcos[idx]["puntos"].pop()
+            if not arcos[idx]["puntos"]:
+                arcos.pop(idx)
+            self.on_arcs_changed(self.loaded_path, arcos, "remove arc point")
+            self._sync_review(force=True)
+            return
         a = self._review_here()
-        if not self.showing_video or not a or not a["draw"]:
+        if not a or not a["draw"]:
             return
         self.flush_review()
         self._store_review(a["ms"], draw=list(a["draw"][:-1]),
@@ -13082,8 +18822,34 @@ class PreviewPane(QWidget):
         self._sync_review(force=True)
 
     def clear_review_drawing(self):
+        if not self.showing_video:
+            return
+        if self._review_tool == "spline":
+            if self.overlay is not None and self.overlay.spline_draft:
+                self.overlay.cancel_spline_draft()
+                return
+            curvas = [copy.deepcopy(s) for s in self.splines()]
+            idx = self._active_spline_index(curvas)
+            if idx is None:
+                return
+            self._set_spline_play(False)
+            curvas.pop(idx)
+            self._active_spline_id = curvas[-1]["id"] if curvas else None
+            self.on_splines_changed(self.loaded_path, curvas, "erase motion path")
+            self._sync_review(force=True)
+            return
+        if self._review_tool == "arc":
+            arcos = [copy.deepcopy(a) for a in self.arcs()]
+            idx = self._active_arc_index(arcos)
+            if idx is None:
+                return
+            arcos.pop(idx)
+            self._active_arc_id = arcos[-1]["id"] if arcos else None
+            self.on_arcs_changed(self.loaded_path, arcos, "erase arc")
+            self._sync_review(force=True)
+            return
         a = self._review_here()
-        if not self.showing_video or not a or not a["draw"]:
+        if not a or not a["draw"]:
             return
         self.flush_review()
         self._store_review(a["ms"], draw=[], desc=self._review_desc("erase drawing", a["ms"]))
@@ -13164,8 +18930,9 @@ class PreviewPane(QWidget):
 
     def _on_review_tool(self, tool):
         self._review_tool = tool
-        if self.overlay is not None and self.review_on:
-            self.overlay.set_tool(tool)
+        self._apply_review_ui()
+        if self.showing_video and self.review_on:
+            self._sync_review(force=True)
 
     def _on_review_color(self, color: str):
         if self.overlay is not None:
@@ -13816,6 +19583,7 @@ class PreviewPane(QWidget):
 
     def hideEvent(self, e):
         self.flush_review()
+        self._wf_delay.stop()
         self.cache.hold(True)                   # oculto no hace falta seguir leyendo
         if self.is_playing():
             qt_call(self.player, "pause")                 # oculto no deberia seguir sonando
@@ -13826,6 +19594,11 @@ class PreviewPane(QWidget):
             self._gif_resume = True
         super().hideEvent(e)
 
+    def closeEvent(self, e):
+        self._stop_waveform()
+        self.cache.close()
+        super().closeEvent(e)
+
     def showEvent(self, e):
         super().showEvent(e)
         self._sync_prefs_ui()                   # por si se cambiaron en el otro visor
@@ -13835,13 +19608,47 @@ class PreviewPane(QWidget):
             self.gif.play()
 
     # --- comparar dos imagenes --------------------------------------------
-    def compare(self, path_a: str, path_b: str, opacity: int | None = None):
+    def _sync_compare_mode_ui(self):
+        idx = self.cmb_cmp_mode.findData(self.compare_mode)
+        if idx >= 0 and self.cmb_cmp_mode.currentIndex() != idx:
+            self.cmb_cmp_mode.blockSignals(True)
+            self.cmb_cmp_mode.setCurrentIndex(idx)
+            self.cmb_cmp_mode.blockSignals(False)
+        con_deslizador = self.compare_mode != "side"
+        self.sld_opacity.setVisible(con_deslizador)
+        self.sld_opacity.setEnabled(con_deslizador)
+        self.lbl_pct.setVisible(con_deslizador)
+        if self.compare_mode == "wipe":
+            self.sld_opacity.setToolTip("Split position between image A and image B")
+        else:
+            self.sld_opacity.setToolTip("Opacity of the second image")
+
+    def set_compare_mode(self, mode: str):
+        if mode not in dict(COMPARE_MODES):
+            return
+        self.compare_mode = mode
+        self._sync_compare_mode_ui()
+        if self.comparing:
+            self._apply_compare_layout(refit=True)
+        else:
+            self._wipe_line.hide()
+
+    def _on_compare_mode(self, _index: int):
+        modo = self.cmb_cmp_mode.currentData()
+        if modo in dict(COMPARE_MODES):
+            self.set_compare_mode(modo)
+
+    def compare(self, path_a: str, path_b: str, opacity: int | None = None,
+                mode: str | None = None):
         self._timer.stop()
         self.stop_video()
         self.stop_audio()
         self.stop_gif()                         # se compara su primer fotograma
         if self.notes_box is not None:
             self.notes_box.set_path(None)       # dos archivos: la nota no es de ninguno
+        if mode is not None and mode in dict(COMPARE_MODES):
+            self.compare_mode = mode
+        self._sync_compare_mode_ui()
         self.comparing = True
         self.show_editor(False)
         self.path, self.path_b = path_a, path_b
@@ -13849,10 +19656,14 @@ class PreviewPane(QWidget):
         self._tokens[0] += 1
         self._tokens[1] += 1
         self.item.setPixmap(QPixmap())
+        self._pixmap_b_full = QPixmap()
         self.item_b.setPixmap(QPixmap())
+        self.item_b.setTransform(QTransform())
+        self.item_b.setPos(0, 0)
         self.item_b.show()
+        self._wipe_line.hide()
         if opacity is not None:
-            self.sld_opacity.setValue(int(opacity))
+            self.sld_opacity.setValue(max(0, min(100, int(opacity))))
         self._on_opacity(self.sld_opacity.value())
         self.cmp_bar.show()
         self._set_compare_label(path_a, path_b)
@@ -13870,8 +19681,13 @@ class PreviewPane(QWidget):
             return
         self.comparing = False
         self._tokens[1] += 1
+        self._wipe_line.hide()
+        self._pixmap_b_full = QPixmap()
         self.item_b.hide()
         self.item_b.setPixmap(QPixmap())
+        self.item_b.setTransform(QTransform())
+        self.item_b.setPos(0, 0)
+        self.item_b.setOpacity(1.0)
         self.path_b = self.loaded_path_b = None
         self.cmp_bar.hide()
         if refit and self.path:
@@ -13880,21 +19696,83 @@ class PreviewPane(QWidget):
 
     def swap_compare(self):
         if self.comparing and self.path and self.path_b:
-            self.compare(self.path_b, self.path, self.sld_opacity.value())
+            self.compare(self.path_b, self.path, self.sld_opacity.value(),
+                         self.compare_mode)
 
     def _on_opacity(self, v: int):
-        self.item_b.setOpacity(v / 100.0)
         self.lbl_pct.setText("%d %%" % v)
+        if self.compare_mode == "overlay":
+            self.item_b.setOpacity(v / 100.0)
+        elif self.compare_mode == "side":
+            self.item_b.setOpacity(1.0)
+        elif self.compare_mode == "wipe":
+            self.item_b.setOpacity(1.0)
+            if self.comparing:
+                self._apply_compare_layout(refit=False)
+
+    def _apply_compare_layout(self, refit: bool = False):
+        """Coloca A y B segun el modo activo (overlay, side o wipe)."""
+        a = self.item.pixmap()
+        b = self._pixmap_b_full if not self._pixmap_b_full.isNull() else self.item_b.pixmap()
+        if a.isNull():
+            self._wipe_line.hide()
+            return
+        self.item.setTransform(QTransform())
+        self.item.setPos(0.0, 0.0)
+
+        if self.compare_mode == "side":
+            self._wipe_line.hide()
+            self.item_b.setOpacity(1.0)
+            if not b.isNull() and b.height() > 0:
+                self.item_b.setPixmap(b)
+                k = a.height() / b.height()
+                gap = max(8.0, round(a.height() * 0.02))
+                self.item_b.setTransform(QTransform().scale(k, k))
+                self.item_b.setPos(a.width() + gap, 0.0)
+                self.item_b.show()
+                self.scene.setSceneRect(
+                    QRectF(0.0, 0.0, a.width() + gap + b.width() * k, float(a.height())))
+            else:
+                self.scene.setSceneRect(self.item.boundingRect())
+        elif self.compare_mode == "wipe":
+            frac = max(0.0, min(1.0, self.sld_opacity.value() / 100.0))
+            x_split = a.width() * (1.0 - frac)
+            self.item_b.setOpacity(1.0)
+            if not b.isNull() and b.width() > 0 and b.height() > 0:
+                k = min(a.width() / b.width(), a.height() / b.height())
+                bx0 = (a.width() - b.width() * k) / 2.0
+                by0 = (a.height() - b.height() * k) / 2.0
+                sx = int(round(max(0.0, min(float(b.width()), (x_split - bx0) / k))))
+                rem = b.width() - sx
+                if rem <= 0:
+                    self.item_b.setPixmap(QPixmap())
+                    self.item_b.hide()
+                else:
+                    self.item_b.setPixmap(b.copy(sx, 0, rem, b.height()))
+                    self.item_b.setTransform(QTransform().scale(k, k))
+                    self.item_b.setPos(bx0 + sx * k, by0)
+                    self.item_b.show()
+            self._wipe_line.setLine(x_split, 0.0, x_split, float(a.height()))
+            self._wipe_line.show()
+            self.scene.setSceneRect(self.item.boundingRect())
+        else:
+            self._wipe_line.hide()
+            self.item_b.setOpacity(self.sld_opacity.value() / 100.0)
+            if not b.isNull() and b.width() > 0 and b.height() > 0:
+                self.item_b.setPixmap(b)
+                k = min(a.width() / b.width(), a.height() / b.height())
+                self.item_b.setTransform(QTransform().scale(k, k))
+                self.item_b.setPos((a.width() - b.width() * k) / 2.0,
+                                   (a.height() - b.height() * k) / 2.0)
+                self.item_b.show()
+            self.scene.setSceneRect(self.item.boundingRect())
+
+        if refit:
+            self.fit()
 
     def _place_overlay(self):
-        """Encaja B dentro del rectangulo de A, centrada, sin deformarla."""
-        a, b = self.item.pixmap(), self.item_b.pixmap()
-        if a.isNull() or b.isNull():
-            return
-        k = min(a.width() / b.width(), a.height() / b.height())
-        self.item_b.setTransform(QTransform().scale(k, k))
-        self.item_b.setPos((a.width() - b.width() * k) / 2,
-                           (a.height() - b.height() * k) / 2)
+        """Compatibilidad: coloca B segun el modo de comparacion activo."""
+        self._apply_compare_layout(refit=False)
 
     @Slot(int, int, str, QImage, QSize, bool)
     def _on_loaded(self, slot: int, token: int, path: str, img: QImage,
@@ -13907,16 +19785,18 @@ class PreviewPane(QWidget):
         else:
             self.loaded_path_b = path
         if img.isNull():
+            if slot == 1:
+                self._pixmap_b_full = QPixmap()
             item.setPixmap(QPixmap())
             self.say_caption(lambda: "%sCould not open %s"
                              % (self.prefix, shown_name(path) or "this file"))
             return
-        item.setPixmap(QPixmap.fromImage(img))
+        pm = QPixmap.fromImage(img)
+        if slot == 1:
+            self._pixmap_b_full = pm
+        item.setPixmap(pm)
         if self.comparing:
-            self._place_overlay()
-            if slot == 0:
-                self.scene.setSceneRect(self.item.boundingRect())
-                self.fit()
+            self._apply_compare_layout(refit=(slot == 0 or self.compare_mode == "side"))
             if self.loaded_path and self.loaded_path_b:
                 self.say_caption(self._compare_caption)
             return
@@ -13940,7 +19820,10 @@ class PreviewPane(QWidget):
                 self.view.fitInView(self.video_item, Qt.AspectRatioMode.KeepAspectRatio)
         elif not self.item.pixmap().isNull():
             self.view.resetTransform()
-            self.view.fitInView(self.item, Qt.AspectRatioMode.KeepAspectRatio)
+            if self.comparing and self.compare_mode == "side":
+                self.view.fitInView(self.scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+            else:
+                self.view.fitInView(self.item, Qt.AspectRatioMode.KeepAspectRatio)
         self._fitted = True
         self._show_zoom()
 
@@ -13987,7 +19870,7 @@ class FullRenderTask(QRunnable):
         super().__init__()
         self.token = token
         self.src = src
-        self.edit = dict(edit)
+        self.edit = copy.deepcopy(edit)
         self.scale = scale
         self.signals = signals
         self.setAutoDelete(True)
@@ -14371,6 +20254,35 @@ def swatch_icon(color: str, size: int = 18) -> QIcon:
     return QIcon(pm)
 
 
+def folder_color_icon(color: str | None, virtual: bool = False, size: int = 16) -> QIcon:
+    """Icono de carpeta pintado con color (para carpetas virtuales o reales con color)."""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    c = QColor(color) if color and QColor(color).isValid() else QColor(theme_color("ink"))
+    m, M = 1.5, size - 1.5
+    forma = QPainterPath()
+    forma.moveTo(m, M - 1.0)
+    forma.lineTo(m, m + 1.5)
+    forma.lineTo(m + size * 0.34, m + 1.5)
+    forma.lineTo(m + size * 0.48, m + 3.6)
+    forma.lineTo(M, m + 3.6)
+    forma.lineTo(M, M - 1.0)
+    forma.closeSubpath()
+    if virtual:
+        relleno = QColor(c.red(), c.green(), c.blue(), 205)
+        p.setBrush(relleno)
+        p.setPen(QPen(c.darker(130), 1.2))
+        p.drawPath(forma)
+    else:
+        p.setBrush(c)
+        p.setPen(QPen(QColor(0, 0, 0, 110), 1.0))
+        p.drawRoundedRect(QRectF(3.0, 3.0, size - 6.0, size - 6.0), 3.0, 3.0)
+    p.end()
+    return QIcon(pm)
+
+
 def tool_icon(kind: str, size: int = 20, escala: float = 1.0) -> QIcon:
     """Iconos dibujados en codigo: sin archivos sueltos y valen en cualquier SO.
     Con escala se dibuja el mismo icono mas grande (y nitido), para los botones
@@ -14401,6 +20313,59 @@ def tool_icon(kind: str, size: int = 20, escala: float = 1.0) -> QIcon:
         p.drawLine(m, M, m + 3, M - 3)
         p.drawLine(m + 3, M - 3, M - 2, m + 2)
         p.drawLine(m, M, m + 1.2, M - 4.2)
+    elif kind == "laser":
+        # haz diagonal y destello en la punta
+        p.drawLine(m + 0.5, M - 0.5, M - 4.5, m + 4.5)
+        cx, cy = M - 3.0, m + 3.0
+        brillo = QPen(QColor("#ff3b30"), 1.6)
+        brillo.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(brillo)
+        for dx, dy in ((0, -2.8), (0, 2.8), (-2.8, 0), (2.8, 0),
+                       (-1.8, -1.8), (1.8, -1.8), (-1.8, 1.8), (1.8, 1.8)):
+            p.drawLine(QPointF(cx, cy), QPointF(cx + dx, cy + dy))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("white"))
+        p.drawEllipse(QPointF(cx, cy), 1.3, 1.3)
+    elif kind == "arc":
+        # curva de trayectoria con puntos de spacing encima
+        curva = QPainterPath(QPointF(m, M - 1.5))
+        curva.quadTo(size / 2, m - 2.0, M, M - 1.5)
+        p.drawPath(curva)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(tinta)
+        for t in (0.0, 0.3, 0.65, 1.0):
+            pt = curva.pointAtPercent(t)
+            r = 2.2 if t == 0.65 else 1.6
+            p.drawEllipse(pt, r, r)
+    elif kind == "spline":
+        # curva Bezier con tangente y tiradores tipo Graph Editor
+        curva = QPainterPath(QPointF(m, M - 1))
+        curva.cubicTo(m + 2, m + 1, M - 2, M - 1, M, m + 1)
+        p.drawPath(curva)
+        fino = QPen(tinta, 1.1)
+        p.setPen(fino)
+        p.drawLine(QPointF(size / 2 - 4.5, size / 2 - 3.0),
+                   QPointF(size / 2 + 4.5, size / 2 + 3.0))
+        p.setBrush(tinta)
+        p.drawRect(QRectF(size / 2 - 1.5, size / 2 - 1.5, 3.0, 3.0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#5ac8fa"))
+        p.drawEllipse(QPointF(size / 2 - 4.5, size / 2 - 3.0), 1.8, 1.8)
+        p.drawEllipse(QPointF(size / 2 + 4.5, size / 2 + 3.0), 1.8, 1.8)
+    elif kind == "shape_none":
+        p.drawLine(m + 2, M - 2, M - 2, m + 2)
+        p.drawEllipse(QRectF(m + 1, m + 1, M - m - 2, M - m - 2))
+    elif kind == "shape_circle":
+        p.drawEllipse(QRectF(m + 1.5, m + 1.5, M - m - 3, M - m - 3))
+    elif kind == "shape_cube":
+        p.drawRect(QRectF(m + 2, m + 2, M - m - 4, M - m - 4))
+    elif kind == "shape_triangle":
+        tri = QPainterPath()
+        tri.moveTo(M - 1.5, size / 2)
+        tri.lineTo(m + 2, m + 2)
+        tri.lineTo(m + 2, M - 2)
+        tri.closeSubpath()
+        p.drawPath(tri)
     elif kind == "marker":
         grueso = QPen(QColor(252, 209, 22, 190), 6)
         grueso.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -17772,9 +23737,20 @@ folder has videos before listing them. Hover a folder to read it in words.</li>
 nothing selected you see them all.</li>
 <li><b>Include subfolders</b> turns each folder into a tree. Choosing a folder
 includes everything below it; choose a subfolder to see only that topic.
-Empty and hidden subfolders are left out.</li>
+Empty and hidden subfolders (and hidden files) are left out, and expanded
+branches are remembered.</li>
+<li><b>Virtual folders and folder colours</b>: right-click the folders panel for
+<i>New virtual folder…</i> (or <i>New virtual folder inside…</i>) to group real
+folders inside DriloBoard without touching the disk. Drag folders in or out, or
+use <i>Move to virtual folder</i>; removing a virtual folder keeps all real
+folders inside it. Right-click ▸ <i>Folder colour</i> tints any real or virtual
+folder.</li>
+<li><b>Relocate a moved folder</b>: if a folder was moved or renamed on disk and
+shows as <i>not found</i>, right-click it ▸ <i>Relocate folder…</i> to repoint
+the folder and all of its grades, comments, categories, edits and rubrics at
+once.</li>
 <li><b>Sort</b>: drag the top-level folders to order them by hand, or pick
-A → Z / Z → A. This order decides the order of the thumbnails too.</li>
+A → Z / Z → A. This order decides the default order of the thumbnails too.</li>
 <li>Under the list, a counter shows how far you are in the selected folders (all
 of them if none is selected): <b>files graded</b> out of the total, and
 <b>students done</b>. Each folder is a student, done when every file in it has a
@@ -17795,9 +23771,21 @@ many the chosen folders hold, so you know what will appear before ticking it. Ne
 to them: how many files are empty or removed, and whether a search is on.</li>
 <li><b>Filters</b>, in the top right corner of the thumbnails, is a drop-down with
 the other tick boxes: the filters (<i>Uncategorised only</i>, <i>Show
-removed</i>), the view (<i>Preview below</i>, <i>Names</i>, <i>Grades</i>,
+removed</i>, <i>Ungraded only</i>, <i>Graded only</i>, <i>Below 5</i>,
+<i>Edited only</i>, <i>With comments</i>, plus <i>Clear filters</i> to turn them
+all off at once), the view (<i>Preview below</i>, <i>Names</i>, <i>Grades</i>,
 <i>Blind</i>) and <i>Autoplay</i> and <i>Time</i>. Ticking one does not close it.
 When a filter is hiding files the button says how many, as in <i>Filters (1)</i>.</li>
+<li><b>Grid order</b>: next to the thumbnails bar, choose how thumbnails are sorted:
+<i>Folder &amp; name</i> (default), <i>Grade (high → low)</i>, <i>Grade (low → high)</i>,
+<i>Modified (newest)</i>, <i>File type</i> or <i>Random (shuffle)</i>. In random
+order, <i>Shuffle</i> picks a new order and the layout stays stable while you grade
+(handy with <i>Blind</i> marking).</li>
+<li><b>Hover preview for videos and GIFs</b>: move the pointer across a video or
+animated GIF thumbnail to scrub through it right in the grid (a red vertical line
+tracks the position and a badge at the bottom left shows the time or frame); pause
+the pointer for a moment and it plays silently on its own. Move away and it returns
+to the normal thumbnail.</li>
 <li><b>Preview below</b> (key <b>V</b>) splits the column and shows the selected
 image large underneath, at full resolution. Move through the thumbnails with
 the arrow keys and the preview follows.</li>
@@ -17890,9 +23878,17 @@ and A− / A+ for the text size) sit right under its box. The large window has i
 grade and comment bar under the image, which follows the file you are on — also when
 you change image with ← →. Its <i>Grade</i> button shows or hides it, and
 <b>[[note]]</b> opens it and goes to the grade.</li>
+<li><b>Library ▸ Class statistics…</b> summarises the folders in view: students
+and files graded, mean, median, minimum, maximum, pass/fail counts, a grade
+histogram, a per-criterion rubric breakdown, and a button to export a <b>CSV for
+LMS</b> (one row per student).</li>
+<li><b>Library ▸ Find duplicate / similar files…</b> scans the images in view by
+perceptual hash with an adjustable similarity threshold, groups duplicates or
+near-duplicates, and lets you select them or remove extras from DriloBoard.</li>
 <li><b>Library ▸ Export grades and comments…</b> (or <i>Export to a
 document…</i> under the panel) writes the files <b>you see in the grid</b>, in
-the same order, that have a grade or a comment: a <b>PDF</b> with thumbnails,
+the same order, that have a grade or a comment — plus each student's general
+comment, whole-submission grade and rubric breakdown: a <b>PDF</b> with thumbnails,
 a <b>spreadsheet</b> (CSV, for Excel or Numbers) or a <b>Word</b> document. The
 PDF and Word list the average grade at the top.</li>
 <li><b>Reset the grade</b> with the round-arrow button (next to the grade in the large window, and under the
@@ -17931,10 +23927,20 @@ style.</li>
 <li><b>Give it your style</b>: right-click the button, <i>Instructions, style
 example and model…</i>, and paste a comment you wrote formally yourself, for
 instance the first student's. Claude copies its tone and length, never its
-content. Here you can also change the instructions and the model.</li>
-<li>For each student, dictate, press <b>Rewrite formally</b> (it takes about ten
-seconds), read the result and correct it if needed. Then export the PDF as
-always.</li>
+content. Tick <i>Save instructions and style example specifically for this phrase
+bank</i> to keep a different profile per subject or language. Here you can also
+change the instructions and the model.</li>
+<li><b>Batch rewrite and translate</b>: right-click several files or a folder ▸
+<i>Rewrite comments with Claude…</i> or <i>Translate comments…</i> to process
+every written comment in one window with a before/after review, tick the ones you
+want to keep, and apply them in one Ctrl+Z step.</li>
+<li><b>Translate with DeepL</b>: the <i>Translate</i> button supports both
+<b>DeepL API Free</b> (keys ending in <code>:fx</code>) and <b>DeepL API Pro</b>
+(detected automatically). Right-click the button to pick the <b>Target language</b>
+and <b>Source language</b>, or change/forget the key.</li>
+<li>For each student, dictate, press <b>Rewrite formally</b> (it runs in the
+background without freezing the window), read the result and correct it if needed.
+Then export the PDF as always.</li>
 </ol>
 <p>The instructions tell Claude not to add, soften or remove anything, but read
 every result before sending it: a dictated sentence can be ambiguous. If you
@@ -17984,7 +23990,10 @@ carries its rubrics along.</p>
 <ul>
 <li>Pick one thumbnail and press <b>Mark A</b> (key <b>A</b>), pick another and
 press <b>Mark B</b> (key <b>B</b>). The comparison starts on its own.</li>
-<li>The <b>opacity</b> slider cross-fades: 0 % shows only A, 100 % only B.</li>
+<li>Choose between three comparison modes (in the preview and the large viewer):
+<b>Overlay</b> (cross-fade with the <b>opacity</b> slider: 0 % shows only A, 100 %
+only B), <b>Side by side</b> (both images next to each other with synchronised zoom
+and pan) and <b>Split wipe</b> (a draggable vertical curtain between A and B).</li>
 <li>Marked images carry a blue <b>A</b> or an orange <b>B</b> badge, and
 <b>the marks stay put</b> while you browse — so you can mark A in one folder,
 go and find B in another, and compare them.</li>
@@ -17997,10 +24006,13 @@ over the finished work.</li>
 <h3>4 · Categories (right column)</h3>
 <ul>
 <li><b>Search files</b> (top of the column, <b>[[search]]</b>): type part of a file
-or folder name and the grid shows the matches. Several words work in any order;
-capitals and accents do not matter. <i>In all the folders</i> looks in everything you
-added; untick it to filter only what the grid shows now. <i>Enter</i> jumps to the
-first result. Off in blind marking, since the name is what it hides.</li>
+name, folder name or written comment and the grid shows the matches. Several words
+work in any order; capitals and accents do not matter. You can also filter by
+evaluation words (<code>ungraded</code>, <code>graded</code>, <code>edited</code>)
+or grade comparisons (such as <code>&gt;=8</code>, <code>=10</code>, or below-5
+marks). <i>In all the folders</i> looks in everything you added; untick it to
+filter only what the grid shows now. <i>Enter</i> jumps to the first result. Off in
+blind marking, since the name is what it hides.</li>
 <li><i>New</i> creates one at the top level, <i>Subcategory</i> inside the
 selected one. Deleting never removes an image from disk.</li>
 <li><b>They nest</b>: drag a category <i>onto</i> another to put it inside, or
@@ -18081,7 +24093,9 @@ in the editor); release to see it after.</li>
 <li>Drawings and crops <b>follow the image</b>: rotate afterwards and they
 rotate with it.</li>
 <li>Right-click ▸ <i>Edit</i> rotates or flips <b>every selected image at
-once</b>, without opening the editor.</li>
+once</b>, without opening the editor. From the same menu, <b>Copy edit</b> copies
+an image's recipe, and <b>Paste edit</b> or <b>Paste adjustments only</b> applies
+it to one or many selected images in a single undo step.</li>
 <li><b>Ctrl+Z undoes anything</b>, not just edits: assignments, categories and
 folders too. The status bar says what was undone.</li>
 </ul>
@@ -18092,21 +24106,25 @@ folders too. The status bar says what was undone.</li>
 resolution into the folder you choose. Existing files are never overwritten.</li>
 <li><i>Export…</i> ▸ <i>PDF, one image per page</i> (also in the right-click menu)
 puts the selected images, edits applied, in a PDF. Tick what goes under each
-image: the <b>file name</b>, the <b>grade</b> and the <b>comments</b>. Tick <b>The original
-next to the edited one</b> and every edited file shows both, with a label above each
-(<i>Original</i> / <i>Edited</i>, or write your own), so the student sees the change.
-Selected <b>videos</b> add a page per frame you drew on or commented, or their first and
-last frame if they have no annotations.</li>
+image: the <b>file name</b>, the <b>grade</b> and the <b>comments</b>. Long
+comments continue automatically onto extra pages instead of being cut off. Tick
+<b>Smaller file size (compressed images for LMS)</b> to keep uploads compact. Tick
+<b>The original next to the edited one</b> and every edited file shows both, with
+a label above each (<i>Original</i> / <i>Edited</i>, or write your own), so the
+student sees the change. Selected <b>videos</b> add a page per frame you drew on
+or commented, or their first and last frame if they have no annotations.</li>
 <li><i>Export…</i> ▸ <i>One PDF per folder</i> (also in the right-click menu and in
 <b>Library</b>) makes <b>one PDF for each student</b>: choose the class folder, with a
 subfolder per student, and every subfolder becomes <i>Name of the folder.pdf</i> (add a
 <b>prefix</b> and a <b>suffix</b> in the dialog, e.g. <i>Composition - Ana - Exercise 1.pdf</i>), with
-everything inside it (submissions in deeper folders included). With several images
-selected, only those go in.</li>
+a cover summary (whole-submission grade, general comment and rubric breakdown when
+present) and everything inside it (submissions in deeper folders included). A
+progress bar lets you cancel midway. With several images selected, only those go in.</li>
 <li><b>Library ▸ Export library…</b> saves the whole classification —
-folders, categories, assignments, edits and drawings, grades and comments
-(each student's general comment too), files marked <i>Not submitted</i>,
-removed files, folders ticked as done and the marking time — into one file.
+folders, virtual folders and folder colours, categories, assignments, edits and
+drawings, grades and comments (each student's general comment too), files marked
+<i>Not submitted</i>, removed files, folders ticked as done, video arcs/motion
+paths and the marking time — into one file.
 Paths are stored relative to a common root, so the file also works on
 another computer or after moving the images. On import DriloBoard asks
 where they are now and repoints everything.</li>
@@ -18144,8 +24162,9 @@ replaced, and importing the same file twice does not count the time twice.</li>
 
 <h3>Where your things live</h3>
 <p>Everything is inside the program's own folder: <code>biblioteca.json</code>
-holds the classification, <code>cache\\</code> holds the thumbnails already
-generated (safe to delete — it rebuilds itself). Copy the folder to a USB
+holds the classification (with <code>biblioteca.json.bak</code> plus up to five
+rolling backups in <code>backups/</code>), <code>cache\\</code> holds the thumbnails
+already generated (safe to delete — it rebuilds itself). Copy the folder to a USB
 stick and your classification travels with it.</p>
 
 <h3>Dark or light</h3>
@@ -18231,9 +24250,11 @@ listed</b>: <b>Images</b> (on by default, GIFs included), <b>Videos</b> and
 with files of a kind that is not listed (Videos off, for example) is not ticked as
 done on its own: those files may still need a grade.</li>
 <li><b>Sounds</b> (mp3, wav, m4a, flac, ogg, aiff…) show a musical note with their
-duration. The bar under the preview and the large window plays and pauses
-(<b>Space</b>), moves through the sound, loops it (<b>[[loop]]</b>, off by default),
-mutes and sets the volume; <b>Autoplay</b> starts a sound as soon as you click it.</li>
+duration. The bar under the preview and the large window displays an <b>audio
+waveform</b>, plays and pauses (<b>Space</b>), moves through the sound, loops it
+(<b>[[loop]]</b>, off by default), mutes and sets the volume; <b>Autoplay</b>
+starts a sound as soon as you click it. Videos with audio show their waveform on
+the time bar too.</li>
 <li>Sounds take grades, comments and categories, and <i>Export…</i> copies them as
 they are. They cannot be edited or compared.</li>
 </ul>
@@ -18252,14 +24273,15 @@ it plays and pauses the video (or GIF) in the preview and in the large window.
 <b>Click the video</b> to play or pause it too: the window becomes the active one
 and <b>Space</b> keeps working right after the click. Click <b>anywhere on the time bar</b> (not only on its
 handle) to play from that point.</li>
-<li><b>The time bar</b> is a frame ruler. <b>Drag</b> along it to move through the video:
+<li><b>The time bar</b> is a frame ruler (with an <b>audio waveform</b> behind it
+when the video has sound). <b>Drag</b> along it to move through the video:
 it always lands on a whole frame, the frame under the pointer shows as you go, and when
 you let go you stay paused on it (if the video was playing, it carries on from there).
 Hold <b>Shift</b> while dragging for <b>fine steps</b> — one frame every few pixels, however
 long the video is — or roll the <b>wheel</b> over the bar to go one frame at a time. A
 few seconds after opening a video its frames are in memory (the <b>green line</b> under
-the bar shows how far): from then on dragging and stepping are instant, forwards and
-backwards.</li>
+the bar shows how far, shared between the preview and the large viewer): from then on
+dragging and stepping are instant, forwards and backwards.</li>
 <li><b>Speed</b>: the button next to the time (1&times;) plays at 0.25&times;, 0.5&times;,
 1.5&times; or 2&times;; <b>[[speed_down]]</b> and <b>[[speed_up]]</b> go down and up.</li>
 <li><b>Onion skin</b> (<b>[[onion]]</b>, the button with three circles): while paused, the
@@ -18285,9 +24307,19 @@ fragment turns blue on the time bar and playback goes round it.
 <b>[[loop_clear]]</b> clears the fragment. The fragment belongs to the video you set
 it on.</li>
 <li><b>Annotate</b> (button next to the volume) works like SyncSketch: pause on a frame,
-draw on it (pencil, straight line — Shift keeps it at 45° steps —, arrow, rectangle,
-ellipse, text; five colours and thicknesses) and
-write a comment. <b>Smooth</b> steadies the pencil: at 0 it follows your hand exactly;
+draw on it (pencil, <b>laser pointer</b>, <b>arc tracker</b>, <b>motion path</b>,
+straight line — Shift keeps it at 45° steps —, arrow, rectangle, ellipse, text; five
+colours and thicknesses) and write a comment.
+<b>Laser pointer</b> draws temporary bright strokes that fade out after 2 seconds
+(not saved), ideal for pointing live in class.
+<b>Arc tracker</b> plots a point on each frame to reveal motion arcs and spacing
+(Shift+click starts a new arc; right-click removes the last point).
+<b>Motion path</b> builds a Bezier curve with handles (click points, press Enter to
+finish; Alt+drag a handle to break its tangent), timing/spacing <b>Steps</b>, a
+follower shape (circle, cube, triangle) and <b>Ease in / Ease out %</b> applied at
+the currently selected frame — move the timeline or click any spacing tick on the
+curve to select that frame and adjust its slow-in / slow-out.
+<b>Smooth</b> steadies the pencil: at 0 it follows your hand exactly;
 higher, the line trails behind the pointer on a string and a shaky hand still draws a
 clean curve. <b>Hold</b> says how long the drawing and comment of a frame stay on screen:
 only that frame (1), a number of frames, or &mdash; with the arrow button next to it &mdash;
@@ -18310,7 +24342,8 @@ Enter or a click on the video gives it back to the player. Everything lives in t
 picture of the frame, your drawing on top and the comment below; a video with no
 annotations gives its first and last frame. <b>Video</b> writes an MP4 copy of the video
 with your drawings and comments on it, each for as long as it is held, and with its
-sound; the original file is never touched.</li>
+sound — choose between <i>High</i> (original resolution), <i>Compact</i> (up to 1080p)
+or <i>Light</i> (up to 720p) presets; the original file is never touched.</li>
 </ul>
 
 <h3>An AI assistant at the wheel (MCP)</h3>
@@ -18321,9 +24354,12 @@ gives the lines to paste into the assistant's configuration, and the switch.</p>
 <li>It works on <b>this window</b>: you see the folders it picks, the grades it
 sets and the drawings it makes, and DriloBoard opens by itself if it was closed.</li>
 <li>It can <b>look at the work</b> (an image with its edits, or the frames of a
-video), set grades and comments (many files at once), write a student's general
-comment, sort files into categories, edit and draw on images, comment and draw
-on video frames, compare two images and export the documents.</li>
+video), filter files by grade, comment or edit status, set grades and comments
+(many files at once), write a student's general comment, manage rubrics, phrases,
+categories and virtual folders, edit, copy edits and draw on images, comment and
+draw on video frames, compare two images (Overlay, Side by side or Split wipe),
+read class statistics and export documents, marking time or the full library (47
+tools in total, with an instant lightweight bridge startup).</li>
 <li>Every change it makes is <b>one step of Ctrl+Z</b>, like yours. Your files
 are never modified; exporting never replaces a file unless you tell the
 assistant to, and never a student's work, even then: the original, any file in the
@@ -18474,7 +24510,8 @@ class ImageViewer(QDialog):
     """Ventana grande, a resolucion completa."""
 
     def __init__(self, paths: list[str], start: int, parent=None,
-                 compare_pair=None, opacity: int | None = None):
+                 compare_pair=None, opacity: int | None = None,
+                 compare_mode: str | None = None):
         super().__init__(parent)
         self.paths = paths
         self.i = start
@@ -18526,12 +24563,16 @@ class ImageViewer(QDialog):
             self.pane.on_marks_changed = parent.set_video_marks
             self.pane.reviews_for = parent.reviews_of
             self.pane.on_reviews_changed = parent.set_video_reviews
+            self.pane.arcs_for = parent.arcs_of
+            self.pane.on_arcs_changed = parent.set_video_arcs
+            self.pane.splines_for = parent.splines_of
+            self.pane.on_splines_changed = parent.set_video_splines
             self.pane.on_export_review = parent.export_video_review
             if hasattr(parent, "export_video_annotated"):
                 self.pane.on_export_review_video = parent.export_video_annotated
             if hasattr(parent, "touch"):
                 self.pane.on_prefs_changed = parent.touch
-            QShortcut(QKeySequence.StandardKey.Undo, self, lambda: self._history(parent.undo))
+            QShortcut(QKeySequence.StandardKey.Undo, self, self._undo)
             QShortcut(QKeySequence.StandardKey.Redo, self, lambda: self._history(parent.redo))
 
         QShortcut(QKeySequence(Qt.Key.Key_Right), self, lambda: self.step(1))
@@ -18542,12 +24583,13 @@ class ImageViewer(QDialog):
                   if self.pane.showing_video or self.pane.showing_gif
                   or self.pane.showing_audio
                   else self.step(1))
-        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.close)
+        QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self._escape)
         QShortcut(QKeySequence("F"), self, self._toggle_full)
         QShortcut(QKeySequence("F11"), self, self._toggle_full)
         SK.bind(self, "fit", self.pane.fit)
         if compare_pair:
-            self.pane.compare(compare_pair[0], compare_pair[1], opacity)
+            self.pane.compare(compare_pair[0], compare_pair[1], opacity,
+                              mode=compare_mode)
         else:
             self.load()
 
@@ -18594,6 +24636,17 @@ class ImageViewer(QDialog):
     def _toggle_full(self):
         self.showNormal() if self.isFullScreen() else self.showFullScreen()
         QTimer.singleShot(60, self.pane.fit)
+
+    def _undo(self):
+        if self.pane.undo_spline_draft():
+            return
+        self._history(self.host.undo)
+
+    def _escape(self):
+        if self.pane.overlay is not None and self.pane.overlay.spline_draft:
+            self.pane._on_spline_cancel_draft()
+            return
+        self.close()
 
     def _history(self, fn):
         self.pane.flush_review()
@@ -18962,10 +25015,24 @@ class MainWindow(QMainWindow):
         self.exts = set(self.image_exts)
 
         self.folders: list[str] = []
+        self.virtual_folders: list[dict] = []        # carpetas solo dentro de DriloBoard
+        self.folder_colors: dict[str, str] = {}      # ruta real -> color hex
+        self.folder_root_order: list[str] = []       # orden en raiz (vfolder:... o ruta real)
+        self.folders_expanded: set[str] | None = None  # memoria de carpetas desplegadas
+        self._force_expand: set[str] = set()         # solo carpetas recien anadidas o destino de drop
         self.categories: list[dict] = []     # {name, color, images:[...]}
         self._index: dict[str, list[str]] = {}   # path -> colores (ver rebuild_index)
         self._tree_cache: dict[str, dict] = {}       # carpeta -> arbol
+        self._nodes_by_path: dict[str, tuple[str, dict]] = {}  # ruta -> (raiz, nodo)
+        self._known_files: set[str] = set()          # archivos conocidos en los arboles cacheados
+        self._nodes_roots_snap: tuple[str, ...] = ()
         self._files_cache: dict[tuple, list] = {}    # (carpeta, recursivo) -> rutas
+        self._exists_cache: dict[str, bool] = {}     # existencia de rutas por sesion
+        self._removed_idx_src: set[str] = set()
+        self._removed_idx: tuple[dict, dict] = ({}, {})
+        self._empties_idx_src: set[str] = set()
+        self._empties_idx: tuple[dict, dict] = ({}, {})
+        self._snap_cache: dict[str, object] = {}     # cache de copias congeladas para undo/redo
         self.mark_a: str | None = None               # imagenes marcadas para
         self.mark_b: str | None = None               # comparar
         self.edits: dict[str, dict] = {}             # ruta -> receta de edicion
@@ -18975,11 +25042,14 @@ class MainWindow(QMainWindow):
         self.folder_comments: dict[str, str] = {}    # comentario general de cada alumno
         self.folders_auto: set[str] = set()          # carpetas que ya se marcaron solas una vez
         self.video_reviews: dict[str, list[dict]] = {}   # ruta de video -> anotaciones
+        self.video_arcs: dict[str, list[dict]] = {}      # ruta de video -> arcos de movimiento
+        self.video_splines: dict[str, list[dict]] = {}   # ruta de video -> trayectorias Bezier
         self.note_editors: list = []                 # los editores de notas abiertos
         self.note_font = 0                           # pt de la letra del comentario; 0: la de siempre
         self.note_heights = dict(NOTE_HEIGHTS)       # alto de la caja del comentario
         self.pdf_before_after = {"on": False, "labels": list(BEFORE_AFTER_LABELS)}
         self.pdf_affixes = ["", ""]                  # prefijo y sufijo de los PDF por alumno
+        self.pdf_compact = False                     # PDFs comprimidos para campus virtuales
         self.removed: set[str] = set()               # quitados de DriloBoard (no del disco)
         self.empties: set[str] = set()               # archivos vacios: lo no entregado
         self.bank_store = PhraseBank(BANK_FILE)      # frases hechas para comentar
@@ -19008,9 +25078,12 @@ class MainWindow(QMainWindow):
         self.preview_notes = True                    # barra de nota bajo la vista previa
         self.viewer_notes = True                     # y en la ventana grande
         self.export_dir = ""
+        self._video_export_preset = "high"
         self._undo: list = []
         self._redo: list = []
         self.recursive = False
+        self._shuffle_seed: int = 1                  # semilla estable para orden aleatorio
+        self._copied_edit: dict | None = None        # receta copiada con Copy edit
 
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -19041,7 +25114,9 @@ class MainWindow(QMainWindow):
         self.load_state()
         self.apply_ui_parts()               # lo escondido en Settings
         self.fit_to_screen()
-        self.refresh_folders(expand_roots=True)
+        self.refresh_folders(expand_roots=(self.folders_expanded is None))
+        if self.folders_expanded is None:
+            self.folders_expanded = self.folder_tree.expanded_paths()
         self.refresh_categories()
         self.refresh_images()
         if self._missing_at_start:
@@ -19113,6 +25188,11 @@ class MainWindow(QMainWindow):
         b_add = QPushButton("  Add…")
         themed(b_add, std="SP_DirOpenIcon")
         b_add.clicked.connect(self.pick_folders)
+        b_grp = QPushButton("  Group")
+        themed(b_grp, icon="folder")
+        b_grp.setToolTip("Create a virtual folder inside DriloBoard (does not touch Finder). "
+                         "Drag folders into it and give it a colour.")
+        b_grp.clicked.connect(lambda: self.ask_new_virtual_folder(None))
         b_del = QPushButton("  Remove")
         themed(b_del, std="SP_DialogDiscardButton")
         b_del.clicked.connect(self.remove_folders)
@@ -19121,6 +25201,7 @@ class MainWindow(QMainWindow):
         b_upd.setToolTip("Re-read the folders from disk (%s)" % SK.text("refresh"))
         b_upd.clicked.connect(self.rescan)
         row.addWidget(b_add)
+        row.addWidget(b_grp)
         row.addWidget(b_del)
         row.addWidget(b_upd)
         lay.addLayout(row)
@@ -19143,9 +25224,12 @@ class MainWindow(QMainWindow):
         self.folder_tree = FolderTree()
         self.folder_tree.setItemDelegate(FolderDelegate(self.folder_tree))
         self.folder_tree.foldersDropped.connect(self.add_folders)
+        self.folder_tree.foldersDroppedInto.connect(self.add_folders_into)
         self.folder_tree.reorderRequested.connect(self.reorder_folders)
         self.folder_tree.itemSelectionChanged.connect(self.refresh_images)
         self.folder_tree.itemChanged.connect(self.on_folder_checked)
+        self.folder_tree.itemExpanded.connect(self._on_folder_expand_changed)
+        self.folder_tree.itemCollapsed.connect(self._on_folder_expand_changed)
         self.folder_tree.setAlternatingRowColors(True)
         lay.addWidget(self.folder_tree, 1)
 
@@ -19160,20 +25244,95 @@ class MainWindow(QMainWindow):
             "subfolders. Drag folders onto each other to reorder.")
         return w
 
+    def _filter_checks(self) -> tuple:
+        return (self.chk_unassigned, self.chk_removed, self.chk_ungraded,
+                self.chk_graded, self.chk_failed, self.chk_edited, self.chk_commented)
+
+    def _note_filter_checks(self) -> tuple:
+        return (self.chk_ungraded, self.chk_graded, self.chk_failed, self.chk_commented)
+
     def _sync_filters_button(self, *_):
-        """El boton Filters dice cuantos filtros quitan archivos de la vista
-        (lo que no es lo de siempre), para que no se olvide uno puesto."""
+        """El boton Filters dice cuantos filtros quitan o alteran archivos de la
+        vista (lo que no es lo de siempre), para que no se olvide uno puesto."""
         if not hasattr(self, "b_filters"):
             return
-        puestos = sum((self.chk_unassigned.isChecked(), self.chk_removed.isChecked()))
+        activos = [
+            self.chk_unassigned.isChecked(),
+            self.chk_removed.isChecked(),
+            self.chk_edited.isChecked(),
+        ]
+        if self.show_notes:
+            activos.extend(c.isChecked() for c in self._note_filter_checks())
+        puestos = sum(bool(x) for x in activos)
         self.b_filters.setText(" Filters (%d)" % puestos if puestos else " Filters")
         self.b_filters.setProperty("active", bool(puestos))
         self.b_filters.style().unpolish(self.b_filters)
         self.b_filters.style().polish(self.b_filters)
-        self.b_filters.setToolTip("Which files show in the grid and how: uncategorised "
-                                  "only, removed files, the preview, names, grades, blind "
-                                  "marking, autoplay and marking time. Images, videos and "
-                                  "sounds are ticked at the top left, next to their count.")
+        if hasattr(self, "b_reset_filters"):
+            self.b_reset_filters.setEnabled(any(c.isChecked() for c in self._filter_checks()))
+        self.b_filters.setToolTip("Which files show in the grid and how: evaluation filters, "
+                                  "grid order, uncategorised only, removed files, the preview, "
+                                  "names, grades, blind marking, autoplay and marking time. "
+                                  "Images, videos and sounds are ticked at the top left, next "
+                                  "to their count.")
+
+    def _on_ungraded_toggled(self, on: bool):
+        if on and self.chk_graded.isChecked():
+            self.chk_graded.blockSignals(True)
+            self.chk_graded.setChecked(False)
+            self.chk_graded.blockSignals(False)
+        self._sync_filters_button()
+        self.refresh_images()
+
+    def _on_graded_toggled(self, on: bool):
+        if on and self.chk_ungraded.isChecked():
+            self.chk_ungraded.blockSignals(True)
+            self.chk_ungraded.setChecked(False)
+            self.chk_ungraded.blockSignals(False)
+        self._sync_filters_button()
+        self.refresh_images()
+
+    def reset_filters(self):
+        """Limpia de golpe todos los filtros de la seccion FILTER."""
+        for c in self._filter_checks():
+            if c.isChecked():
+                c.blockSignals(True)
+                c.setChecked(False)
+                c.blockSignals(False)
+        self._sync_filters_button()
+        self.refresh_images()
+
+    def grid_sort(self) -> str:
+        cmb = getattr(self, "cmb_grid_sort", None)
+        return (cmb.currentData() or "default") if cmb is not None else "default"
+
+    def _sync_grid_sort_ui(self):
+        if not hasattr(self, "b_reshuffle"):
+            return
+        es_random = self.grid_sort() == "random"
+        self.b_reshuffle.setVisible(es_random)
+        self.b_reshuffle.setEnabled(es_random)
+
+    def on_grid_sort(self, *_):
+        self._sync_grid_sort_ui()
+        self.refresh_images()
+        self.touch()
+
+    def reshuffle_grid(self):
+        """Cambia la semilla aleatoria y reordena la rejilla."""
+        actual = list(self.model.paths())
+        self._shuffle_seed += 1
+        if len(actual) > 1:
+            for _ in range(16):
+                nuevo = sorted(actual, key=lambda p: _shuffle_key(self._shuffle_seed, p))
+                if nuevo != actual:
+                    break
+                self._shuffle_seed += 1
+        if self.grid_sort() != "random":
+            self._set_mode(self.cmb_grid_sort, "random")
+            self._sync_grid_sort_ui()
+            self.touch()
+        self.refresh_images()
 
     def _build_center(self) -> QWidget:
         w = QWidget()
@@ -19215,6 +25374,49 @@ class MainWindow(QMainWindow):
                                     "with a red X. Right-click one to recover it")
         self.chk_removed.toggled.connect(self.refresh_images)
         bar.addWidget(self.chk_removed)
+
+        self.chk_ungraded = QCheckBox("Ungraded only")
+        themed(self.chk_ungraded, icon="grade")
+        self.chk_ungraded.setToolTip("Show only files that do not have a grade yet")
+        self.chk_ungraded.toggled.connect(self._on_ungraded_toggled)
+
+        self.chk_graded = QCheckBox("Graded only")
+        themed(self.chk_graded, icon="grade")
+        self.chk_graded.setToolTip("Show only files that already have a grade")
+        self.chk_graded.toggled.connect(self._on_graded_toggled)
+
+        self.chk_failed = QCheckBox("Below 5")
+        themed(self.chk_failed, icon="grade")
+        self.chk_failed.setToolTip("Show only graded files with a mark below 5")
+        self.chk_failed.toggled.connect(self.refresh_images)
+
+        self.chk_edited = QCheckBox("Edited only")
+        themed(self.chk_edited, icon="pencil")
+        self.chk_edited.setToolTip("Show only images with edits or drawings")
+        self.chk_edited.toggled.connect(self.refresh_images)
+
+        self.chk_commented = QCheckBox("With comments")
+        themed(self.chk_commented, icon="comment")
+        self.chk_commented.setToolTip("Show only files with a written comment")
+        self.chk_commented.toggled.connect(self.refresh_images)
+
+        self.b_reset_filters = QPushButton("Clear filters")
+        themed(self.b_reset_filters, icon="reset")
+        self.b_reset_filters.setToolTip("Turn off every active filter at once")
+        self.b_reset_filters.setEnabled(False)
+        self.b_reset_filters.clicked.connect(self.reset_filters)
+
+        self.cmb_grid_sort = QComboBox()
+        for clave_ord, rot_ord in GRID_SORTS:
+            self.cmb_grid_sort.addItem(rot_ord, clave_ord)
+        self.cmb_grid_sort.setToolTip("Order of the thumbnails in the grid")
+        self.cmb_grid_sort.currentIndexChanged.connect(self.on_grid_sort)
+
+        self.b_reshuffle = QPushButton("Shuffle")
+        themed(self.b_reshuffle, icon="refresh")
+        self.b_reshuffle.setToolTip("Pick a new random order for the grid")
+        self.b_reshuffle.clicked.connect(self.reshuffle_grid)
+        self._sync_grid_sort_ui()
 
         self.chk_images = QCheckBox("Images")
         themed(self.chk_images, icon="picture")
@@ -19310,7 +25512,9 @@ class MainWindow(QMainWindow):
             self._kind_tips[c] = c.toolTip()
             self.kind_bar.addWidget(c)
         for titulo, casillas in (
-                ("FILTER", (self.chk_unassigned, self.chk_removed)),
+                ("FILTER", (self.chk_unassigned, self.chk_removed,
+                            self.chk_ungraded, self.chk_graded, self.chk_failed,
+                            self.chk_edited, self.chk_commented)),
                 ("VIEW", (self.chk_preview, self.chk_names, self.chk_notes,
                           self.chk_blind)),
                 ("PLAYBACK & TIME", (self.chk_autoplay, self.chk_time))):
@@ -19319,6 +25523,16 @@ class MainWindow(QMainWindow):
             bar.addWidget(rot)
             for c in casillas:
                 bar.addWidget(c)
+            if titulo == "FILTER":
+                bar.addWidget(self.b_reset_filters)
+            elif titulo == "VIEW":
+                fila_ord = QHBoxLayout()
+                fila_ord.setContentsMargins(0, 2, 0, 2)
+                fila_ord.setSpacing(6)
+                fila_ord.addWidget(QLabel("Sort:"))
+                fila_ord.addWidget(self.cmb_grid_sort, 1)
+                fila_ord.addWidget(self.b_reshuffle)
+                bar.addLayout(fila_ord)
         # el desplegable: un menu con el panel de casillas dentro. Marcar una
         # no lo cierra, asi se cambian varias seguidas
         self.b_filters = QToolButton()
@@ -19333,7 +25547,8 @@ class MainWindow(QMainWindow):
         accion.setDefaultWidget(self.filters_panel)
         menu.addAction(accion)
         self.b_filters.setMenu(menu)
-        for c in (self.chk_unassigned, self.chk_removed):
+        for c in (self.chk_unassigned, self.chk_removed,
+                  self.chk_failed, self.chk_edited, self.chk_commented):
             c.toggled.connect(self._sync_filters_button)
         self._sync_filters_button()
         # en una fila si cabe; si no, los tipos arriba y Size y Filters debajo:
@@ -19348,10 +25563,12 @@ class MainWindow(QMainWindow):
         self.model.note_for = self.visible_note_of
         self.view = QListView()
         self.view.setModel(self.model)
+        self.thumb_hover = ThumbHoverPreview(self.view, self.model, self.edit_of, self)
         self.view.setItemDelegate(
             ThumbDelegate(self.colors_for_path, self.mark_of, self.is_edited,
                           self.view, note_of=self.visible_note_of,
-                          removed_of=lambda p: p in self.removed))
+                          removed_of=lambda p: p in self.removed,
+                          hover_of=self.thumb_hover.state_for))
         self.view.setViewMode(QListView.ViewMode.IconMode)
         self.view.setResizeMode(QListView.ResizeMode.Adjust)
         self.view.setMovement(QListView.Movement.Static)
@@ -19401,6 +25618,10 @@ class MainWindow(QMainWindow):
         self.preview.on_marks_changed = self.set_video_marks
         self.preview.reviews_for = self.reviews_of
         self.preview.on_reviews_changed = self.set_video_reviews
+        self.preview.arcs_for = self.arcs_of
+        self.preview.on_arcs_changed = self.set_video_arcs
+        self.preview.splines_for = self.splines_of
+        self.preview.on_splines_changed = self.set_video_splines
         self.preview.on_export_review = self.export_video_review
         self.preview.on_export_review_video = self.export_video_annotated
         self.preview.on_prefs_changed = self.touch
@@ -19487,7 +25708,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(titulo_busca)
         self.search_box = QLineEdit()
         self.search_box.setClearButtonEnabled(True)
-        self.search_box.setPlaceholderText("File or folder name…")
+        self.search_box.setPlaceholderText("File, folder or comment\u2026")
         self.search_box.textChanged.connect(lambda _t: self._search_timer.start())
         self.search_box.returnPressed.connect(self.search_enter)
         lay.addWidget(self.search_box)
@@ -19609,6 +25830,15 @@ class MainWindow(QMainWindow):
                 w.setChecked(on)
                 w.blockSignals(False)
         self.note_panel.setVisible(on and self.part_shown("note_panel"))
+        # proyectando en clase (notas ocultas) los filtros de nota/comentario se
+        # apagan para no delatar notas indirectamente
+        nota_filtro_activo = False
+        if hasattr(self, "chk_ungraded"):
+            for c in self._note_filter_checks():
+                c.setEnabled(on)
+                if c.isChecked():
+                    nota_filtro_activo = True
+            self._sync_filters_button()
         self.update_average()
         foco = QApplication.focusWidget()
         if not on and foco is not None and self.note_panel.isAncestorOf(foco):
@@ -19617,6 +25847,9 @@ class MainWindow(QMainWindow):
             pane = getattr(e, "pane", None)
             if pane is not None:
                 pane.sync_notes_ui()
+        if nota_filtro_activo or self.grid_sort() in ("grade_desc", "grade_asc") \
+                or self.search_terms_now():
+            self.refresh_images()
         self.view.viewport().update()
         self.preview.refresh_note()
         self.touch()
@@ -19934,16 +26167,20 @@ class MainWindow(QMainWindow):
 
     def notes_export_rows(self, paths: list[str]) -> list[dict]:
         """Las filas del documento de notas: los archivos con nota o comentario
-        y, delante de los de cada alumno puntuado como entrega, su fila."""
+        y, delante de los de cada alumno con nota, rubrica o comentario general
+        de entrega, su fila."""
         filas = notes_rows(paths, self.notes, self.rubric_breakdown)
         grupos = folder_groups(paths, self.folders or [])
-        if not any(al in self.folder_grades or al in self.rubric_marks for al, _ in grupos):
+        if not any(al in self.folder_grades or al in self.rubric_marks
+                   or (self.folder_comments.get(al) or "").strip() for al, _ in grupos):
             return filas
         de = {f["path"]: f for f in filas}
         out = []
         for alumno, suyos in grupos:
-            nota, desglose = self.folder_grades.get(alumno), self.rubric_breakdown(alumno)
-            if nota is not None or desglose:
+            nota = self.folder_grades.get(alumno)
+            desglose = self.rubric_breakdown(alumno)
+            general = (self.folder_comments.get(alumno) or "").strip()
+            if nota is not None or desglose or general:
                 out.append({"path": alumno, "thumb": suyos[0], "name": "Whole submission",
                             "folder": os.path.basename(os.path.normpath(alumno)),
                             "grade": nota, "comment": self.folder_comments.get(alumno, ""),
@@ -20066,6 +26303,173 @@ class MainWindow(QMainWindow):
 
     def show_time_report(self):
         TimeReport(self).exec()
+
+    def show_class_stats(self):
+        self.commit_note()
+        ClassStatsDialog(self).exec()
+
+    def show_duplicates(self):
+        self.commit_note()
+        d = getattr(self, "_duplicates_dialog", None)
+        if d is not None:
+            d.close()
+        self._duplicates_dialog = DuplicatesDialog(self)
+        self._duplicates_dialog.show()
+        self._duplicates_dialog.raise_()
+        self._duplicates_dialog.activateWindow()
+
+    def _batch_entries_for_files(self, paths: list[str]) -> list[dict]:
+        self.commit_note()
+        out, vistos = [], set()
+        for p in paths or ():
+            if p in vistos or p in self.removed:
+                continue
+            txt = ((self.notes.get(p) or {}).get("comment") or "")
+            if txt.strip():
+                vistos.add(p)
+                out.append({
+                    "key": p,
+                    "label": shown_name(p) or "File",
+                    "text": txt,
+                    "is_folder": False,
+                })
+        return out
+
+    def _batch_entries_for_folders(self, folders: list[str]) -> list[dict]:
+        self.commit_note()
+        reales = []
+        for k in folders or ():
+            if is_virtual_folder(k):
+                vf = find_vfolder(self.virtual_folders, k)
+                if vf is not None:
+                    reales.extend(vfolder_real_folders(vf))
+            else:
+                reales.append(k)
+        out: list[dict] = []
+        vistos: set[tuple[bool, str]] = set()
+        for f in dict.fromkeys(reales):
+            raiz = os.path.normpath(f)
+            pref = raiz.rstrip(os.sep) + os.sep
+            # Comentarios generales de esta carpeta y sus subcarpetas
+            for cf in sorted(self.folder_comments, key=natural_key):
+                cf_norm = os.path.normpath(cf)
+                if cf_norm == raiz or cf_norm.startswith(pref):
+                    txt = self.folder_comments.get(cf) or ""
+                    if txt.strip() and (True, cf) not in vistos:
+                        vistos.add((True, cf))
+                        nom = "(folder)" if _blind else os.path.basename(cf_norm) or cf_norm
+                        out.append({
+                            "key": cf,
+                            "label": "%s (general)" % nom,
+                            "text": txt,
+                            "is_folder": True,
+                        })
+            # Comentarios de archivos bajo esta carpeta
+            for p in self.files_of(f):
+                if p in self.removed or (False, p) in vistos:
+                    continue
+                txt = ((self.notes.get(p) or {}).get("comment") or "")
+                if txt.strip():
+                    vistos.add((False, p))
+                    carp = "" if _blind else os.path.basename(os.path.dirname(p))
+                    arch = shown_name(p) or "File"
+                    etiqueta = "%s / %s" % (carp, arch) if carp else arch
+                    out.append({
+                        "key": p,
+                        "label": etiqueta,
+                        "text": txt,
+                        "is_folder": False,
+                    })
+        return out
+
+    def apply_batch_ai_changes(self, changes: list[dict], descripcion: str) -> int:
+        """Aplica cambios aceptados en self.notes / self.folder_comments en un solo paso de undo."""
+        self.commit_note()
+        cambios_arch: dict[str, dict] = {}
+        cambios_carp: dict[str, str] = {}
+        for ch in changes or ():
+            clave = ch.get("key")
+            if not clave:
+                continue
+            texto = (ch.get("text") or "").rstrip()
+            if ch.get("is_folder"):
+                actual = self.folder_comment_of(clave).rstrip()
+                if texto != actual:
+                    cambios_carp[clave] = texto
+            else:
+                prev = dict(self.notes.get(clave) or {})
+                nuevo = dict(prev)
+                if texto.strip():
+                    nuevo["comment"] = texto
+                else:
+                    nuevo.pop("comment", None)
+                if nuevo != prev:
+                    cambios_arch[clave] = nuevo
+        total = len(cambios_arch) + len(cambios_carp)
+        if not total:
+            return 0
+        self.push_undo(descripcion or "batch update %d comment(s)" % total)
+        for p, n in cambios_arch.items():
+            if n:
+                self.notes[p] = n
+            else:
+                self.notes.pop(p, None)
+        for cf, t in cambios_carp.items():
+            if t.strip():
+                self.folder_comments[cf] = t
+            else:
+                self.folder_comments.pop(cf, None)
+        for ed in self.live_note_editors():
+            if ed.path in cambios_arch:
+                ed.load(ed.path)
+            if ed.gen_folder in cambios_carp:
+                ed.load_general()
+        self.refresh_note_views()
+        self.statusBar().showMessage(
+            "Updated %d comment%s." % (total, "" if total == 1 else "s"), 5000)
+        return total
+
+    def batch_ai_comments(self, entries: list[dict], mode: str = "rewrite", runner=None) -> int:
+        """Abre BatchAiDialog para redactar o traducir comentarios en lote y aplica lo aceptado."""
+        self.commit_note()
+        filtradas = [dict(e) for e in (entries or ()) if (e.get("text") or "").strip()]
+        if not filtradas:
+            self.statusBar().showMessage(
+                "There are no comments to %s." % ("rewrite" if mode == "rewrite" else "translate"),
+                5000)
+            return 0
+        if runner is None:
+            if mode == "rewrite":
+                ajustes = load_rewrite_settings()
+                if not ajustes.get("notice_accepted"):
+                    if not self.note_editor._ask_rewrite_notice():
+                        return 0
+                    ajustes["notice_accepted"] = True
+                    save_rewrite_settings(ajustes)
+            else:
+                ajustes = load_translate_settings()
+                if not ajustes.get("notice_accepted"):
+                    if not self.note_editor._ask_notice():
+                        return 0
+                    ajustes["notice_accepted"] = True
+                    save_translate_settings(ajustes)
+                clave = str(ajustes.get("deepl_key") or "")
+                if not clave:
+                    clave = self.note_editor._ask_key()
+                    if not clave:
+                        return 0
+                    ajustes["deepl_key"] = clave
+                    save_translate_settings(ajustes)
+        dlg = BatchAiDialog(filtradas, mode=mode, runner=runner, parent=self, host=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return 0
+        changes = dlg.accepted_changes()
+        if not changes:
+            return 0
+        desc = (("rewrite %d comment%s with Claude" if mode == "rewrite"
+                 else "translate %d comment%s")
+                % (len(changes), "" if len(changes) == 1 else "s"))
+        return self.apply_batch_ai_changes(changes, desc)
 
     def note_focused(self, editor):
         self._active_note = editor
@@ -20395,6 +26799,7 @@ class MainWindow(QMainWindow):
             n = self.notes.get(p) or {}
             out.append({"path": p, "name": shown_name(p), "grade": n.get("grade"),
                         "comment": n.get("comment", ""),
+                        "rubric": self.rubric_breakdown(p),
                         "edit": self.edits.get(p) if edicion else None})
         return out
 
@@ -20420,7 +26825,8 @@ class MainWindow(QMainWindow):
                 if k == 0 and (it.get("comment") or "").strip():
                     texto = it["comment"].strip() + "\n" + texto   # el del video, en la primera
                 items.append(dict(it, comment=texto, edit=None,
-                                  grade=it.get("grade") if k == 0 else None))
+                                  grade=it.get("grade") if k == 0 else None,
+                                  rubric=it.get("rubric", "") if k == 0 else ""))
                 img = review_page_image(f, a)
                 if before_after and a.get("draw"):
                     img = before_after_image(review_page_image(f, dict(a, draw=[])), img, labels)
@@ -20492,7 +26898,11 @@ class MainWindow(QMainWindow):
         chk_comment.setChecked(self.show_notes)
         for c in (chk_name, chk_grade, chk_comment):
             lay.addWidget(c)
-        if not any(self.notes.get(p) for p in paths):
+        carpetas_sel = {c for c, _ in folder_groups(paths, self.folders or [])} if paths else set()
+        hay_notas = any(self.notes.get(p) or self.rubric_marks.get(p) for p in paths) or any(
+            c in self.folder_grades or c in self.rubric_marks
+            or (self.folder_comments.get(c) or "").strip() for c in carpetas_sel)
+        if not hay_notas:
             lay.addWidget(QLabel("<i>None of these files has a grade or a comment.</i>"))
         # la original junto a la editada, para que el alumno vea el cambio
         chk_ba = QCheckBox("The original next to the edited one")
@@ -20517,6 +26927,11 @@ class MainWindow(QMainWindow):
             chk_ba.toggled.connect(w.setEnabled)
         if not editadas:
             lay.addWidget(QLabel("<i>None of these files has edits or drawings.</i>"))
+        chk_compact = QCheckBox("Smaller file size (compressed images for LMS)")
+        chk_compact.setToolTip("Reduces image resolution and JPEG quality so PDFs upload "
+                               "faster to Moodle, Blackboard, etc.")
+        chk_compact.setChecked(self.pdf_compact)
+        lay.addWidget(chk_compact)
         botones = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                                    | QDialogButtonBox.StandardButton.Cancel)
         botones.accepted.connect(dlg.accept)
@@ -20529,9 +26944,13 @@ class MainWindow(QMainWindow):
         if editadas:                            # se recuerda para la proxima vez
             self.pdf_before_after = {"on": chk_ba.isChecked(), "labels": list(rotulos)}
             self.touch()
+        if chk_compact.isChecked() != self.pdf_compact:
+            self.pdf_compact = chk_compact.isChecked()
+            self.touch()
         opciones = {"show_name": chk_name.isChecked(), "show_grade": chk_grade.isChecked(),
                     "show_comment": chk_comment.isChecked(),
-                    "before_after": chk_ba.isChecked(), "labels": rotulos}
+                    "before_after": chk_ba.isChecked(), "labels": rotulos,
+                    "compact": chk_compact.isChecked()}
         if txt_pre is not None:                 # el nombre de los PDF, y se recuerda
             self.pdf_affixes = [txt_pre.text(), txt_suf.text()]
             self.touch()
@@ -20591,23 +27010,64 @@ class MainWindow(QMainWindow):
         nombres = folder_pdf_names([c for c, _ in grupos], prefijo, sufijo)
         return [(n, c, ps) for n, (c, ps) in zip(nombres, grupos)]
 
-    def write_folder_pdfs(self, plan, carpeta: str, **opciones) -> list[str]:
-        """Sin dialogos, para que las pruebas usen este mismo camino."""
+    def student_pdf_summary(self, carpeta: str, nombre: str = "") -> dict | None:
+        """Resumen de la entrega de un alumno (nota, comentario general y rubrica)
+        para la portada de su PDF. None si esa carpeta no tiene ninguno."""
+        if not carpeta:
+            return None
+        nota = self.folder_grades.get(carpeta)
+        comentario = (self.folder_comments.get(carpeta) or "").strip()
+        rubrica = self.rubric_breakdown(carpeta)
+        if nota is None and not comentario and not rubrica:
+            return None
+        alumno = "" if _blind else (os.path.basename(os.path.normpath(carpeta)) or nombre)
+        return {"student": alumno, "grade": nota, "comment": comentario, "rubric": rubrica}
+
+    def write_folder_pdfs(self, plan, carpeta: str, con_progreso: bool = False,
+                          **opciones) -> list[str]:
+        """Sin dialogos (salvo la barra modal de progreso si se pide), para que
+        las pruebas usen este mismo camino. Si se cancela, devuelve los PDF ya
+        escritos hasta ese momento."""
         hechos = []
+        progreso = None
+        if con_progreso:
+            progreso = QProgressDialog("Writing PDFs\u2026", "Cancel", 0, len(plan), self)
+            progreso.setWindowTitle(APP_NAME)
+            progreso.setWindowModality(Qt.WindowModality.WindowModal)
+            progreso.setMinimumDuration(0)
+            progreso.setValue(0)
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            for i, (nombre, _c, ps) in enumerate(plan):
-                self.statusBar().showMessage("PDF %d of %d: %s" % (i + 1, len(plan), nombre))
-                QApplication.processEvents()
+            for i, (nombre, folder_path, ps) in enumerate(plan):
+                if progreso is not None:
+                    progreso.setLabelText("PDF %d of %d: %s" % (i + 1, len(plan), nombre))
+                    progreso.setValue(i)
+                    QApplication.processEvents()
+                    if progreso.wasCanceled():
+                        break
+                else:
+                    self.statusBar().showMessage("PDF %d of %d: %s" % (i + 1, len(plan), nombre))
                 destino = os.path.join(carpeta, nombre + ".pdf")
-                items, images = self.selection_pdf_pages(
+                paginas = self.selection_pdf_pages(
                     ps, opciones.get("before_after", False),
                     opciones.get("labels", BEFORE_AFTER_LABELS))
-                write_selection_pdf(items, destino, nombre, images=images, **opciones)
+                if paginas is None:
+                    break
+                items, images = paginas
+                resumen = self.student_pdf_summary(folder_path, nombre)
+                write_selection_pdf(items, destino, nombre, images=images,
+                                    summary=resumen, **opciones)
                 hechos.append(destino)
+                if progreso is not None:
+                    progreso.setValue(i + 1)
+                    QApplication.processEvents()
+                    if progreso.wasCanceled():
+                        break
         finally:
             QApplication.restoreOverrideCursor()
             self.statusBar().clearMessage()
+            if progreso is not None:
+                progreso.close()
         return hechos
 
     def export_folders_pdf(self):
@@ -20646,16 +27106,22 @@ class MainWindow(QMainWindow):
                 ) != QMessageBox.StandardButton.Yes:
             return
         try:
-            hechos = self.write_folder_pdfs(plan, carpeta, **opciones)
+            hechos = self.write_folder_pdfs(plan, carpeta, con_progreso=True, **opciones)
         except OSError as e:
             QMessageBox.warning(self, APP_NAME, "Could not write the PDFs:\n%s" % e)
+            return
+        if not hechos:
             return
         self.export_dir = carpeta
         self.touch()
         caja = QMessageBox(self)
         caja.setWindowTitle(APP_NAME)
-        caja.setText("%d PDF%s saved to:\n%s" % (len(hechos), "" if len(hechos) == 1 else "s",
-                                                carpeta))
+        if len(hechos) < len(plan):
+            caja.setText("%d of %d PDFs saved (cancelled) to:\n%s"
+                         % (len(hechos), len(plan), carpeta))
+        else:
+            caja.setText("%d PDF%s saved to:\n%s" % (len(hechos), "" if len(hechos) == 1 else "s",
+                                                    carpeta))
         b_abrir = caja.addButton("Show folder", QMessageBox.ButtonRole.AcceptRole)
         caja.addButton(QMessageBox.StandardButton.Close)
         caja.exec()
@@ -20717,11 +27183,75 @@ class MainWindow(QMainWindow):
             combo.setCurrentIndex(i)
             combo.blockSignals(False)
 
+    def _folder_entry_name(self, entry) -> str:
+        if isinstance(entry, dict):
+            return entry.get("name") or ""
+        return os.path.basename(entry) or entry
+
+    def _root_entries(self) -> list:
+        """Entradas de primer nivel del arbol: carpetas virtuales y carpetas reales
+        sueltas, en el orden configurado (manual, A-Z o Z-A)."""
+        agrupadas = all_vfolder_real_folders(self.virtual_folders)
+        vf_map = {vf["id"]: vf for vf in self.virtual_folders}
+        libres = [f for f in self.folders if f not in agrupadas]
+        libres_set = set(libres)
+        orden = []
+        vistos = set()
+        for k in self.folder_root_order:
+            if k in vistos:
+                continue
+            if k in vf_map:
+                orden.append(vf_map[k])
+                vistos.add(k)
+            elif k in libres_set:
+                orden.append(k)
+                vistos.add(k)
+        for vf in self.virtual_folders:
+            if vf["id"] not in vistos:
+                orden.append(vf)
+                vistos.add(vf["id"])
+        for f in libres:
+            if f not in vistos:
+                orden.append(f)
+                vistos.add(f)
+        mode = self.cmb_folder_order.currentData()
+        if mode in ("asc", "desc"):
+            rev = (mode == "desc")
+            orden.sort(key=lambda e: natural_key(self._folder_entry_name(e)), reverse=rev)
+        return orden
+
+    def _sync_folder_order(self, root_entries: list | None = None):
+        """Actualiza folder_root_order y mantiene self.folders en el orden del arbol."""
+        entries = self._root_entries() if root_entries is None else root_entries
+        self.folder_root_order = [e["id"] if isinstance(e, dict) else e for e in entries]
+        planas, vistas = [], set()
+
+        def walk(lista):
+            for it in lista:
+                if isinstance(it, dict):
+                    walk(it.get("items") or [])
+                elif isinstance(it, str) and it in self.folders and it not in vistas:
+                    vistas.add(it)
+                    planas.append(it)
+        walk(entries)
+        for f in self.folders:
+            if f not in vistas:
+                planas.append(f)
+        self.folders = planas
+
     def apply_folder_sort(self):
         mode = self.cmb_folder_order.currentData()
         if mode in ("asc", "desc"):
+            rev = (mode == "desc")
             self.folders.sort(key=lambda f: natural_key(os.path.basename(f) or f),
-                              reverse=(mode == "desc"))
+                              reverse=rev)
+
+            def sort_vf(lista):
+                lista.sort(key=lambda e: natural_key(self._folder_entry_name(e)), reverse=rev)
+                for e in lista:
+                    if isinstance(e, dict):
+                        sort_vf(e["items"])
+            sort_vf(self.virtual_folders)
 
     def apply_category_sort(self):
         mode = self.cmb_cat_order.currentData()
@@ -20737,11 +27267,103 @@ class MainWindow(QMainWindow):
         self.refresh_categories()
         self.touch()
 
-    @Slot(list, object, bool)
-    def reorder_folders(self, moved: list, target, below: bool):
-        self.push_undo("reorder folders")
-        self._set_mode(self.cmb_folder_order, "manual")   # arrastrar es manual
-        self.folders = reordered(self.folders, moved, target, below)
+    def _on_folder_expand_changed(self, _item=None):
+        self.folders_expanded = self.folder_tree.expanded_paths()
+        self.touch()
+
+    @Slot(list, object, object)
+    def reorder_folders(self, moved: list, target, position):
+        """Reordena carpetas reales y virtuales o las mete dentro de una carpeta virtual.
+        position puede ser bool (compatibilidad: True='below', False='above') o 'on'|'above'|'below'."""
+        if isinstance(position, bool):
+            pos = "below" if position else "above"
+        else:
+            pos = position if position in ("on", "above", "below") else "below"
+        if not moved:
+            return
+        # Quitar elementos que ya cuelgan de otro elemento movido (evita duplicados)
+        limpias = []
+        for k in moved:
+            if any(is_virtual_folder(otro) and otro != k
+                   and (vf := find_vfolder(self.virtual_folders, otro)) is not None
+                   and vfolder_contains(vf, k)
+                   for otro in moved):
+                continue
+            if k not in limpias:
+                limpias.append(k)
+        # No permitir meter una carpeta virtual dentro de si misma ni de una hija
+        if target is not None:
+            for k in limpias:
+                if is_virtual_folder(k):
+                    vf = find_vfolder(self.virtual_folders, k)
+                    if vf is not None and vfolder_contains(vf, target):
+                        self.statusBar().showMessage(
+                            "Cannot put '%s' inside itself." % vf["name"], 5000)
+                        return
+        # Camino rapido y compatible cuando solo se reordenan carpetas reales en raiz
+        if (pos != "on" and not any(is_virtual_folder(k) for k in limpias)
+                and (target is None or not is_virtual_folder(target))
+                and not self.virtual_folders):
+            self.push_undo("reorder folders")
+            self._set_mode(self.cmb_folder_order, "manual")
+            self.folders = reordered(self.folders, limpias, target, pos == "below")
+            self.folder_root_order = list(self.folders)
+            self.refresh_folders()
+            self.refresh_images()
+            self.touch()
+            return
+
+        self.push_undo("move folders")
+        self._set_mode(self.cmb_folder_order, "manual")
+        roots = self._root_entries()
+
+        def extract(key):
+            # Buscar primero en raiz
+            for i, e in enumerate(roots):
+                ek = e["id"] if isinstance(e, dict) else e
+                if ek == key:
+                    return roots.pop(i)
+            loc = locate_vfolder_item(self.virtual_folders, key)
+            if loc is not None:
+                lst, i, _padre = loc
+                return lst.pop(i)
+            return None
+
+        extraidos = [x for x in (extract(k) for k in limpias) if x is not None]
+        if not extraidos:
+            return
+        if target is None:
+            roots.extend(extraidos)
+        elif pos == "on" and is_virtual_folder(target):
+            dest = find_vfolder(self.virtual_folders, target)
+            if dest is not None:
+                dest["items"].extend(extraidos)
+                self._force_expand.add(target)
+            else:
+                roots.extend(extraidos)
+        else:
+            # Insertar antes/despues de target en el contenedor donde este target
+            insertado = False
+            for i, e in enumerate(roots):
+                ek = e["id"] if isinstance(e, dict) else e
+                if ek == target:
+                    j = i + (1 if pos == "below" else 0)
+                    roots[j:j] = extraidos
+                    insertado = True
+                    break
+            if not insertado:
+                loc = locate_vfolder_item(self.virtual_folders, target)
+                if loc is not None:
+                    lst, i, _padre = loc
+                    j = i + (1 if pos == "below" else 0)
+                    lst[j:j] = extraidos
+                    insertado = True
+            if not insertado:
+                roots.extend(extraidos)
+
+        # Reconstruir la lista de virtual_folders de primer nivel segun roots
+        self.virtual_folders = [e for e in roots if isinstance(e, dict)]
+        self._sync_folder_order(roots)
         self.refresh_folders()
         self.refresh_images()
         self.touch()
@@ -20792,25 +27414,215 @@ class MainWindow(QMainWindow):
         for f in folders:
             if f not in self.folders:
                 self.folders.append(f)
+                if f not in self.folder_root_order:
+                    self.folder_root_order.append(f)
                 added += 1
         if added:
+            if self.recursive:
+                for f in nuevas:
+                    self._force_expand.add(canon_path(os.path.normpath(f)))
             self.refresh_folders()
             self.refresh_images()
             self.touch()
             self.statusBar().showMessage("%d folder(s) added" % added, 4000)
 
+    @Slot(list, object)
+    def add_folders_into(self, folders: list[str], dest_vid: str | None):
+        """Anade carpetas del disco y las mete directamente dentro de una carpeta virtual."""
+        if not dest_vid or find_vfolder(self.virtual_folders, dest_vid) is None:
+            self.add_folders(folders)
+            return
+        folders = list(dict.fromkeys(canon_path(f) for f in folders))
+        self.push_undo("add %d folder(s) into group" % len(folders))
+        dest = find_vfolder(self.virtual_folders, dest_vid)
+        for f in folders:
+            if f not in self.folders:
+                self.folders.append(f)
+            loc = locate_vfolder_item(self.virtual_folders, f)
+            if loc is not None:
+                loc[0].pop(loc[1])
+            if f in self.folder_root_order:
+                self.folder_root_order.remove(f)
+            if f not in dest["items"]:
+                dest["items"].append(f)
+        self._force_expand.add(dest_vid)
+        self._sync_folder_order()
+        self.refresh_folders()
+        self.refresh_images()
+        self.touch()
+        self.statusBar().showMessage("%d folder(s) added into '%s'" % (len(folders), dest["name"]), 4000)
+
+    def create_virtual_folder(self, name: str, color: str | None = None,
+                              parent_id: str | None = None,
+                              initial_folders: list[str] | None = None) -> dict | None:
+        """Crea una carpeta virtual interna (sin tocar Finder). Si parent_id se
+        da, la anida dentro de esa carpeta virtual; si initial_folders se da,
+        mete esas carpetas dentro."""
+        name = (name or "").strip()
+        if not name:
+            return None
+        total = len(list(iter_vfolders(self.virtual_folders)))
+        col = color if (color and QColor(color).isValid()) else PALETTE[total % len(PALETTE)]
+        self.push_undo("create virtual folder '%s'" % name)
+        vf = {"id": new_vfolder_id(), "name": name, "color": col, "items": []}
+        if parent_id and (padre := find_vfolder(self.virtual_folders, parent_id)) is not None:
+            padre["items"].append(vf)
+            self._force_expand.add(parent_id)
+        else:
+            self.virtual_folders.append(vf)
+            self.folder_root_order.append(vf["id"])
+        if initial_folders:
+            for f in initial_folders:
+                if f not in self.folders:
+                    continue
+                loc = locate_vfolder_item(self.virtual_folders, f)
+                if loc is not None:
+                    loc[0].pop(loc[1])
+                if f in self.folder_root_order:
+                    self.folder_root_order.remove(f)
+                if f not in vf["items"]:
+                    vf["items"].append(f)
+            self._force_expand.add(vf["id"])
+        self._sync_folder_order()
+        self.refresh_folders()
+        self.refresh_images()
+        self.touch()
+        return vf
+
+    def ask_new_virtual_folder(self, parent_id: str | None = None,
+                               initial_folders: list[str] | None = None):
+        padre = find_vfolder(self.virtual_folders, parent_id) if parent_id else None
+        titulo = ("New virtual folder in '%s'" % padre["name"]) if padre else "New virtual folder"
+        name, ok = QInputDialog.getText(self, titulo, "Name (inside DriloBoard only):")
+        if not ok or not name.strip():
+            return
+        self.create_virtual_folder(name.strip(), parent_id=parent_id,
+                                   initial_folders=initial_folders)
+
+    def rename_virtual_folder(self, vid: str, new_name: str | None = None):
+        vf = find_vfolder(self.virtual_folders, vid)
+        if vf is None:
+            return
+        if new_name is None:
+            new_name, ok = QInputDialog.getText(self, "Rename virtual folder", "Name:",
+                                                text=vf["name"])
+            if not ok or not new_name.strip():
+                return
+        new_name = new_name.strip()
+        if new_name == vf["name"]:
+            return
+        self.push_undo("rename virtual folder '%s'" % vf["name"])
+        vf["name"] = new_name
+        self.refresh_folders()
+        self.touch()
+
+    def set_folder_color(self, keys: list[str], color: str):
+        """Pone o quita ('') el color de una o varias carpetas (virtuales o reales)."""
+        if not keys:
+            return
+        val = QColor(color).name() if color and QColor(color).isValid() else ""
+        self.push_undo("colour folder")
+        for k in keys:
+            if is_virtual_folder(k):
+                vf = find_vfolder(self.virtual_folders, k)
+                if vf is not None:
+                    vf["color"] = val
+            else:
+                if val:
+                    self.folder_colors[k] = val
+                else:
+                    self.folder_colors.pop(k, None)
+        self.refresh_folders()
+        self.touch()
+
+    def pick_folder_color(self, keys: list[str]):
+        if not keys:
+            return
+        k0 = keys[0]
+        actual = (find_vfolder(self.virtual_folders, k0).get("color")
+                  if is_virtual_folder(k0) and find_vfolder(self.virtual_folders, k0)
+                  else self.folder_colors.get(k0, ""))
+        c = QColorDialog.getColor(QColor(actual or PALETTE[0]), self, "Folder colour")
+        if c.isValid():
+            self.set_folder_color(keys, c.name())
+
+    def move_to_virtual_folder(self, keys: list[str], dest_vid: str | None):
+        if dest_vid is None:
+            self.reorder_folders(keys, None, "below")
+        else:
+            self.reorder_folders(keys, dest_vid, "on")
+
+    def delete_virtual_folders(self, vids: list[str]):
+        """Borra carpetas virtuales sin tocar el disco: lo que contenian sube al nivel padre."""
+        vids = [v for v in vids if is_virtual_folder(v) and find_vfolder(self.virtual_folders, v)]
+        if not vids:
+            return
+        self.push_undo("remove %d virtual folder(s)" % len(vids))
+        roots = self._root_entries()
+        for vid in vids:
+            # Si esta en raiz, sustituirlo in situ por sus hijos
+            en_raiz = False
+            for i, e in enumerate(roots):
+                if isinstance(e, dict) and e.get("id") == vid:
+                    hijos = list(e.get("items") or [])
+                    roots[i:i + 1] = hijos
+                    en_raiz = True
+                    break
+            if not en_raiz:
+                loc = locate_vfolder_item(self.virtual_folders, vid)
+                if loc is not None:
+                    lst, i, _padre = loc
+                    hijos = list(lst[i].get("items") or [])
+                    lst[i:i + 1] = hijos
+            if self.folders_expanded is not None:
+                self.folders_expanded.discard(vid)
+        self.virtual_folders = [e for e in roots if isinstance(e, dict)]
+        self._sync_folder_order(roots)
+        self.refresh_folders()
+        self.refresh_images()
+        self.touch()
+        self.statusBar().showMessage(
+            "Virtual folder removed (folders inside were kept). %s brings it back."
+            % keys_text("Ctrl+Z"), 5000)
+
     def remove_folders(self):
-        sel = set(self.folder_tree.paths_of(self.folder_tree.selectedItems()))
-        gone = [f for f in self.folders if f in sel]
-        if not gone:
+        sel = self.folder_tree.paths_of(self.folder_tree.selectedItems())
+        sel_set = set(sel)
+        vids = [k for k in sel if is_virtual_folder(k) and find_vfolder(self.virtual_folders, k)]
+        gone = [f for f in self.folders if f in sel_set]
+        if not gone and not vids:
             self.statusBar().showMessage(
-                "Only top-level folders can be removed, not subfolders.",
+                "Only top-level folders or virtual folders can be removed, not disk subfolders.",
                 5000)
             return
-        self.push_undo("remove %d folder(s)" % len(gone))
+        if vids and not gone:
+            self.delete_virtual_folders(vids)
+            return
+        self.push_undo("remove %d folder(s)" % (len(gone) + len(vids)))
         for f in gone:
             self.folders.remove(f)
             self._tree_cache.pop(f, None)
+            loc = locate_vfolder_item(self.virtual_folders, f)
+            if loc is not None:
+                loc[0].pop(loc[1])
+            if f in self.folder_root_order:
+                self.folder_root_order.remove(f)
+        if vids:
+            roots = self._root_entries()
+            for vid in vids:
+                en_raiz = False
+                for i, e in enumerate(roots):
+                    if isinstance(e, dict) and e.get("id") == vid:
+                        roots[i:i + 1] = list(e.get("items") or [])
+                        en_raiz = True
+                        break
+                if not en_raiz:
+                    loc = locate_vfolder_item(self.virtual_folders, vid)
+                    if loc is not None:
+                        lst, i, _p = loc
+                        lst[i:i + 1] = list(lst[i].get("items") or [])
+            self.virtual_folders = [e for e in roots if isinstance(e, dict)]
+            self._sync_folder_order(roots)
         self.refresh_folders()
         self.refresh_images()
         self.touch()
@@ -20831,17 +27643,53 @@ class MainWindow(QMainWindow):
     def rescan(self):
         """Relee el disco: util si has anadido imagenes con el visor abierto."""
         self._tree_cache.clear()
+        self._nodes_by_path.clear()
+        self._known_files.clear()
+        self._nodes_roots_snap = ()
         self._files_cache.clear()
+        self._exists_cache.clear()
         self.refresh_folders()
         self.refresh_images()
         self.statusBar().showMessage("Folders re-read from disk", 3000)
 
+    def _index_tree(self, root_key: str, node: dict):
+        pila = [node]
+        while pila:
+            n = pila.pop()
+            self._nodes_by_path[n["path"]] = (root_key, n)
+            self._known_files.update(n.get("files_own") or ())
+            pila.extend(n.get("children") or ())
+
+    def _sync_nodes_index(self):
+        raices = tuple(self._tree_cache.keys())
+        if raices == self._nodes_roots_snap:
+            return
+        self._nodes_by_path.clear()
+        self._known_files.clear()
+        for rk, nodo in self._tree_cache.items():
+            self._index_tree(rk, nodo)
+        self._nodes_roots_snap = raices
+
+    def _find_cached_node(self, folder: str) -> dict | None:
+        clave = canon_path(os.path.normpath(folder))
+        nodo = self._tree_cache.get(clave)
+        if nodo is not None:
+            return nodo
+        self._sync_nodes_index()
+        hit = self._nodes_by_path.get(clave)
+        if hit is not None and hit[0] in self._tree_cache:
+            return hit[1]
+        return None
+
     def tree_of(self, folder: str) -> dict:
-        node = self._tree_cache.get(folder)
+        clave = canon_path(os.path.normpath(folder))
+        node = self._find_cached_node(clave)
         if node is None:
-            node = build_tree(folder, self.exts, {"image": set(self.image_exts),
-                                                  "video": VIDEO_EXTS, "sound": AUDIO_EXTS})
-            self._tree_cache[folder] = node
+            node = build_tree(clave, self.exts, {"image": set(self.image_exts),
+                                                 "video": VIDEO_EXTS, "sound": AUDIO_EXTS})
+            self._tree_cache[clave] = node
+            self._index_tree(clave, node)
+            self._nodes_roots_snap = tuple(self._tree_cache.keys())
         return node
 
     def students_of(self, folder: str) -> list[str]:
@@ -20855,22 +27703,29 @@ class MainWindow(QMainWindow):
 
     def marking_progress(self) -> dict:
         """Cuanto llevas corregido de lo elegido en la columna de carpetas."""
-        archivos, con_nota, alumnos, hechos = set(), 0, [], 0
+        archivos: set[str] = set()
+        alumnos: set[str] = set()
+        con_nota = 0
+        hechos = 0
+        removed = self.removed
+        notes = self.notes
+        folder_grades = self.folder_grades
         for f in self.selected_folders():
             for al in self.students_of(f):
                 if al in alumnos:
                     continue
-                alumnos.append(al)
-                suyos = [p for p in self.files_of(al) if p not in self.removed]
-                notas = [p for p in suyos
-                         if (self.notes.get(p) or {}).get("grade") is not None]
+                alumnos.add(al)
+                suyos = [p for p in self.files_of(al) if p not in removed]
+                notas_set = {p for p in suyos
+                             if (notes.get(p) or {}).get("grade") is not None}
                 # con nota de la entrega entera (rubrica), el alumno ya esta
-                if suyos and (len(notas) == len(suyos) or al in self.folder_grades):
+                if suyos and (len(notas_set) == len(suyos) or al in folder_grades):
                     hechos += 1
                 for p in suyos:
                     if p not in archivos:
                         archivos.add(p)
-                        con_nota += p in notas
+                        if p in notas_set:
+                            con_nota += 1
         return {"files": len(archivos), "graded": con_nota,
                 "students": len(alumnos), "done": hechos}
 
@@ -20929,6 +27784,8 @@ class MainWindow(QMainWindow):
 
     def on_folder_checked(self, item, col):
         f = item.data(0, Qt.ItemDataRole.UserRole)
+        if is_virtual_folder(f):
+            return
         on = item.checkState(0) == Qt.CheckState.Checked
         if on == (f in self.folders_done):
             return
@@ -20941,31 +27798,61 @@ class MainWindow(QMainWindow):
         self.auto_check_folders()
         self.apply_folder_sort()
         tree = self.folder_tree
-        keep = set(tree.paths_of(tree.selectedItems()))
-        expanded = tree.expanded_paths()
-        known = set(tree.root_paths())
+        keep = {tree.item_key(it) for it in tree.selectedItems()}
+        vacio_antes = (tree.topLevelItemCount() == 0)
+        if vacio_antes and self.folders_expanded is not None:
+            expanded = set(self.folders_expanded)
+        else:
+            expanded = tree.expanded_paths()
+        forzar = self._force_expand
+        self._force_expand = set()
+
+        def poblar_real(parent_it, ruta: str):
+            node = self.tree_of(ruta)
+            item = self._make_item(node, root=True)
+            if parent_it is None:
+                tree.addTopLevelItem(item)
+            else:
+                parent_it.addChild(item)
+            if self.recursive:
+                self._add_children(item, node)
+                clave = tree.item_key(item)
+                abrir = expand_roots or clave in expanded or node["path"] in forzar
+                item.setExpanded(abrir)
+                for sub in tree.all_items(item):
+                    sub.setExpanded(tree.item_key(sub) in expanded)
+
+        def poblar_vf(parent_it, vf: dict):
+            item = self._make_vfolder_item(vf)
+            if parent_it is None:
+                tree.addTopLevelItem(item)
+            else:
+                parent_it.addChild(item)
+            for hijo in vf.get("items") or []:
+                if isinstance(hijo, dict):
+                    poblar_vf(item, hijo)
+                elif isinstance(hijo, str) and hijo in self.folders:
+                    poblar_real(item, hijo)
+            clave = tree.item_key(item)
+            item.setExpanded(expand_roots or clave in expanded or vf["id"] in forzar)
 
         tree.blockSignals(True)
         tree.clear()
-        for f in self.folders:
-            node = self.tree_of(f)
-            item = self._make_item(node, root=True)
-            tree.addTopLevelItem(item)
-            if self.recursive:
-                self._add_children(item, node)
-                # se despliegan solas: al marcar la casilla y al anadir carpeta
-                item.setExpanded(expand_roots or f in expanded or f not in known)
-                for sub in tree.all_items(item):
-                    sub.setExpanded(sub.data(0, Qt.ItemDataRole.UserRole) in expanded)
+        for entry in self._root_entries():
+            if isinstance(entry, dict):
+                poblar_vf(None, entry)
+            else:
+                poblar_real(None, entry)
         for it in tree.all_items():
-            if it.data(0, Qt.ItemDataRole.UserRole) in keep:
+            if tree.item_key(it) in keep:
                 it.setSelected(True)
         tree.blockSignals(False)
+        self.folders_expanded = tree.expanded_paths()
 
     def _folder_label(self, node: dict) -> str:
         """El nombre de la carpeta. Cuanto tiene de cada tipo va aparte, con su
         icono (folder_kinds): lo pinta FolderDelegate a continuacion."""
-        if not node["total"] and not os.path.isdir(node["path"]):
+        if not node["total"] and not node.get("exists", True):
             return "%s   (not found)" % node["name"]
         return node["name"]
 
@@ -20976,17 +27863,62 @@ class MainWindow(QMainWindow):
             return lambda d: d == raiz or d.startswith(raiz.rstrip(os.sep) + os.sep)
         return lambda d: d == raiz
 
+    def _removed_index(self) -> tuple[dict, dict]:
+        """Indice por directorio de los archivos quitados (propios y recursivos)."""
+        if self._removed_idx_src == self.removed:
+            return self._removed_idx
+        own: dict[str, dict[str, int]] = {}
+        rec: dict[str, dict[str, int]] = {}
+        for p in self.removed:
+            tipo = media_kind(p)
+            d = os.path.normpath(os.path.dirname(p))
+            o = own.setdefault(d, {})
+            o[tipo] = o.get(tipo, 0) + 1
+            cur = d
+            while True:
+                r = rec.setdefault(cur, {})
+                r[tipo] = r.get(tipo, 0) + 1
+                padre = os.path.dirname(cur)
+                if padre == cur:
+                    break
+                cur = padre
+        self._removed_idx_src = set(self.removed)
+        self._removed_idx = (own, rec)
+        return self._removed_idx
+
+    def _empties_index(self) -> tuple[dict, dict]:
+        """Indice por directorio de los archivos vacios (propios y recursivos)."""
+        if self._empties_idx_src == self.empties:
+            return self._empties_idx
+        own: dict[str, list[str]] = {}
+        rec: dict[str, list[str]] = {}
+        for p in self.empties:
+            d = os.path.normpath(os.path.dirname(p))
+            own.setdefault(d, []).append(p)
+            cur = d
+            while True:
+                rec.setdefault(cur, []).append(p)
+                padre = os.path.dirname(cur)
+                if padre == cur:
+                    break
+                cur = padre
+        self._empties_idx_src = set(self.empties)
+        self._empties_idx = (own, rec)
+        return self._empties_idx
+
     def kind_counts(self, node: dict) -> dict:
         """Cuantos archivos de cada tipo tiene la carpeta, se vean o no su tipo:
         los del disco mas los vacios, menos los quitados de DriloBoard."""
         cuenta = dict.fromkeys((t for t, _i in KINDS), 0)
         cuenta.update(node.get("kinds" if self.recursive else "kinds_own") or {})
-        cuenta["empty"] = len(self.empties_in(node["path"], self.recursive))
+        raiz = os.path.normpath(node["path"])
+        if self.empties:
+            emp_own, emp_rec = self._empties_index()
+            cuenta["empty"] = len((emp_rec if self.recursive else emp_own).get(raiz, ()))
         if self.removed:
-            dentro = self._inside(node["path"])
-            for p in self.removed:
-                if dentro(os.path.normpath(os.path.dirname(p))):
-                    cuenta[media_kind(p)] -= 1
+            rem_own, rem_rec = self._removed_index()
+            for tipo, n in (rem_rec if self.recursive else rem_own).get(raiz, {}).items():
+                cuenta[tipo] -= n
         return {t: max(0, c) for t, c in cuenta.items()}
 
     def kind_visible(self, tipo: str) -> bool:
@@ -21038,14 +27970,76 @@ class MainWindow(QMainWindow):
         media = grade_stats(files, self.notes)["avg"]
         return None if media is None else round(media, 2)
 
+    def _vfolder_kinds(self, vf: dict) -> list:
+        reales = [f for f in vfolder_real_folders(vf) if f in self.folders]
+        if not reales:
+            return []
+        total = dict.fromkeys((t for t, _i in KINDS), 0)
+        for f in reales:
+            cuenta = self.kind_counts(self.tree_of(f))
+            for t, c in cuenta.items():
+                total[t] += c
+        return [(t, total[t], self.kind_visible(t)) for t, _i in KINDS if total[t]]
+
+    def _vfolder_avg(self, vf: dict) -> float | None:
+        if not self.show_notes:
+            return None
+        reales = [f for f in vfolder_real_folders(vf) if f in self.folders]
+        if not reales:
+            return None
+        archivos, vistos = [], set()
+        for f in reales:
+            for p in self.files_of(f):
+                if p not in self.removed and p not in vistos:
+                    vistos.add(p)
+                    archivos.append(p)
+        media = grade_stats(archivos, self.notes)["avg"]
+        return None if media is None else round(media, 2)
+
+    def _vfolder_tip(self, vf: dict) -> str:
+        reales = [f for f in vfolder_real_folders(vf) if f in self.folders]
+        que = ["%d %s%s" % (c, self.KIND_WORDS[t][c != 1], "" if visto else " (not listed)")
+               for t, c, visto in self._vfolder_kinds(vf)]
+        lineas = ["%s  (virtual folder — DriloBoard only, does not affect Finder)" % vf["name"],
+                  "%d folder(s) inside" % len(reales)]
+        if que:
+            lineas.append("  \u00b7  ".join(que))
+        return "\n".join(lineas)
+
+    def _make_vfolder_item(self, vf: dict) -> QTreeWidgetItem:
+        it = QTreeWidgetItem([vf["name"]])
+        it.setData(0, Qt.ItemDataRole.UserRole, vf["id"])
+        it.setData(0, NODE_ROLE, None)
+        it.setData(0, AVG_ROLE, self._vfolder_avg(vf))
+        it.setData(0, KINDS_ROLE, self._vfolder_kinds(vf))
+        it.setIcon(0, folder_color_icon(vf.get("color"), virtual=True))
+        it.setToolTip(0, self._vfolder_tip(vf))
+        flags = (it.flags()
+                 | Qt.ItemFlag.ItemIsDragEnabled
+                 | Qt.ItemFlag.ItemIsDropEnabled) & ~Qt.ItemFlag.ItemIsUserCheckable
+        it.setFlags(flags)
+        f = it.font(0)
+        f.setBold(True)
+        it.setFont(0, f)
+        return it
+
     def update_folder_labels(self):
         """Pone al dia contadores y medias sin reconstruir el arbol."""
         for it in self.folder_tree.all_items():
+            key = it.data(0, Qt.ItemDataRole.UserRole)
+            if is_virtual_folder(key):
+                vf = find_vfolder(self.virtual_folders, key)
+                if vf is not None:
+                    it.setText(0, vf["name"])
+                    it.setData(0, AVG_ROLE, self._vfolder_avg(vf))
+                    it.setData(0, KINDS_ROLE, self._vfolder_kinds(vf))
+                    it.setToolTip(0, self._vfolder_tip(vf))
+                continue
             node = it.data(0, NODE_ROLE)
             if node:
                 it.setText(0, self._folder_label(node))
                 it.setData(0, AVG_ROLE, self._folder_avg(node))
-                if os.path.isdir(node["path"]):
+                if node.get("exists", True):
                     it.setData(0, KINDS_ROLE, self.folder_kinds(node))
                     it.setToolTip(0, self._folder_tip(node))
 
@@ -21059,14 +28053,17 @@ class MainWindow(QMainWindow):
         it.setCheckState(0, Qt.CheckState.Checked if node["path"] in self.folders_done
                          else Qt.CheckState.Unchecked)
         it.setToolTip(0, self._folder_tip(node))
-        # solo las principales se arrastran; nada acepta que le suelten encima
+        col = self.folder_colors.get(node["path"])
+        if col:
+            it.setIcon(0, folder_color_icon(col, virtual=False))
+        # solo las principales se arrastran; las reales no aceptan que les suelten encima
         flags = it.flags() & ~Qt.ItemFlag.ItemIsDropEnabled
         it.setFlags(flags | Qt.ItemFlag.ItemIsDragEnabled if root
                     else flags & ~Qt.ItemFlag.ItemIsDragEnabled)
         if root:
             f = it.font(0)
             f.setBold(True)
-            if not os.path.isdir(node["path"]):
+            if not node.get("exists", True):
                 # no esta ahora (USB, OneDrive): se ve, apagada, y conserva todo
                 f.setItalic(True)
                 it.setForeground(0, QColor(140, 140, 140))
@@ -21088,10 +28085,24 @@ class MainWindow(QMainWindow):
             self._add_children(child, kid)
 
     def selected_folders(self) -> list[str]:
-        # en el orden en que se ven, no en el que se fueron seleccionando
-        sel = [it.data(0, Qt.ItemDataRole.UserRole)
-               for it in self.folder_tree.all_items() if it.isSelected()]
-        return sel or list(self.folders)
+        # en el orden en que se ven, expandiendo carpetas virtuales a sus carpetas reales
+        seleccionados = [it.data(0, Qt.ItemDataRole.UserRole)
+                         for it in self.folder_tree.all_items() if it.isSelected()]
+        if not seleccionados:
+            return list(self.folders)
+        out, vistos = [], set()
+        for k in seleccionados:
+            if is_virtual_folder(k):
+                vf = find_vfolder(self.virtual_folders, k)
+                if vf is not None:
+                    for f in vfolder_real_folders(vf):
+                        if f in self.folders and f not in vistos:
+                            vistos.add(f)
+                            out.append(f)
+            elif k not in vistos:
+                vistos.add(k)
+                out.append(k)
+        return out
 
     # ---------------- categorias ------------------------------------------ #
     def cat_by_name(self, name: str) -> dict | None:
@@ -21290,7 +28301,13 @@ class MainWindow(QMainWindow):
         key = (folder, self.recursive)
         files = self._files_cache.get(key)
         if files is None:
-            files = scan_folder(folder, self.recursive, self.exts)
+            nodo = self._find_cached_node(folder)
+            if nodo is None and canon_path(os.path.normpath(folder)) in self.folders:
+                nodo = self.tree_of(folder)
+            if nodo is not None and "files_own" in nodo:
+                files = _collect_node_files(nodo, self.recursive)
+            else:
+                files = scan_folder(folder, self.recursive, self.exts)
             vacios = self.empties_in(folder, self.recursive)
             if vacios:                          # en su sitio, por orden de nombre
                 files = sorted(files + vacios, key=lambda p: (
@@ -21300,11 +28317,11 @@ class MainWindow(QMainWindow):
 
     def empties_in(self, folder: str, recursive: bool = True) -> list[str]:
         """Los archivos vacios de esa carpeta (y de las de debajo, con recursive)."""
+        if not self.empties:
+            return []
         raiz = os.path.normpath(folder)
-        return [p for p in self.empties
-                if os.path.normpath(os.path.dirname(p)) == raiz
-                or (recursive and os.path.normpath(os.path.dirname(p)).startswith(
-                    raiz.rstrip(os.sep) + os.sep))]
+        emp_own, emp_rec = self._empties_index()
+        return list((emp_rec if recursive else emp_own).get(raiz, ()))
 
     def add_empty_file(self, folder: str, name: str | None = None,
                        select: bool = True) -> str | None:
@@ -21397,12 +28414,87 @@ class MainWindow(QMainWindow):
                 (shown_name(paths[0]) or "Empty file") if len(paths) == 1
                 else "%d empty files" % len(paths), keys_text("Ctrl+Z")), 6000)
 
+    def _path_exists(self, path: str) -> bool:
+        """Comprueba existencia reutilizando archivos ya escaneados y cache de sesion."""
+        if path in self.empties:
+            return True
+        self._sync_nodes_index()
+        if path in self._known_files:
+            return True
+        res = self._exists_cache.get(path)
+        if res is None:
+            res = os.path.exists(path)
+            self._exists_cache[path] = res
+        return res
+
+    def _filter_grid_paths(self, paths: list[str]) -> list[str]:
+        if self.chk_unassigned.isChecked():
+            paths = [p for p in paths if p not in self._index]
+        if self.show_notes:
+            if self.chk_ungraded.isChecked():
+                paths = [p for p in paths
+                         if (self.notes.get(p) or {}).get("grade") is None]
+            elif self.chk_graded.isChecked():
+                paths = [p for p in paths
+                         if (self.notes.get(p) or {}).get("grade") is not None]
+            if self.chk_failed.isChecked():
+                paths = [p for p in paths
+                         if (self.notes.get(p) or {}).get("grade") is not None
+                         and self.notes[p]["grade"] < 5]
+            if self.chk_commented.isChecked():
+                paths = [p for p in paths
+                         if ((self.notes.get(p) or {}).get("comment") or "").strip()]
+        if self.chk_edited.isChecked():
+            paths = [p for p in paths if not is_empty_edit(self.edits.get(p))]
+        return paths
+
+    def _sort_grid_paths(self, paths: list[str]) -> list[str]:
+        mode = self.grid_sort()
+        if mode == "default" or len(paths) < 2:
+            return paths
+        if mode in ("grade_desc", "grade_asc"):
+            if not self.show_notes:
+                return paths
+            signo = -1.0 if mode == "grade_desc" else 1.0
+
+            def _k_grade(par):
+                idx, p = par
+                g = (self.notes.get(p) or {}).get("grade")
+                return (0, signo * float(g), idx) if g is not None else (1, 0.0, idx)
+            return [p for _, p in sorted(enumerate(paths), key=_k_grade)]
+        if mode == "mtime_desc":
+            def _k_mtime(par):
+                idx, p = par
+                if is_empty_file(p):
+                    return (1, 0.0, idx)
+                try:
+                    return (0, -os.path.getmtime(p), idx)
+                except OSError:
+                    return (1, 0.0, idx)
+            return [p for _, p in sorted(enumerate(paths), key=_k_mtime)]
+        if mode == "kind":
+            def _k_kind(p: str):
+                if is_empty_file(p):
+                    rk = 3
+                elif is_video(p):
+                    rk = 1
+                elif is_audio(p):
+                    rk = 2
+                else:
+                    rk = 0
+                return (rk, natural_key(os.path.basename(p)), natural_key(p))
+            return sorted(paths, key=_k_kind)
+        if mode == "random":
+            seed = self._shuffle_seed
+            return sorted(paths, key=lambda p: _shuffle_key(seed, p))
+        return paths
+
     def refresh_images(self):
         if self.chk_only_cat.isChecked():
             c = self.current_category()
             # una categoria ensena tambien lo que hay en sus subcategorias
             paths = [p for p in subtree_images(c)
-                     if p in self.empties or os.path.exists(p)] if c else []
+                     if self._path_exists(p)] if c else []
         else:
             seen, paths = set(), []
             for f in self.selected_folders():
@@ -21415,8 +28507,6 @@ class MainWindow(QMainWindow):
         paths = [p for p in paths if self.kind_shown(p)]
         if self.removed and not self.chk_removed.isChecked():   # lo quitado no se ve
             paths = [p for p in paths if p not in self.removed]
-        if self.chk_unassigned.isChecked():
-            paths = [p for p in paths if p not in self._index]
         terms = self.search_terms_now()
         if terms:
             if self.chk_search_all.isChecked():
@@ -21428,7 +28518,18 @@ class MainWindow(QMainWindow):
                             todo.append(p)
                 paths = [p for p in todo if self.kind_shown(p)
                          and (p not in self.removed or self.chk_removed.isChecked())]
-            paths = [p for p in paths if matches_search(p, terms)]
+            paths = self._filter_grid_paths(paths)
+            paths = [p for p in paths
+                     if matches_search(
+                         p, terms,
+                         note=self.notes.get(p) if self.show_notes else None,
+                         edited=not is_empty_edit(self.edits.get(p)),
+                     )]
+        else:
+            paths = self._filter_grid_paths(paths)
+        paths = self._sort_grid_paths(paths)
+        if hasattr(self, "thumb_hover"):
+            self.thumb_hover.stop()
         self.model.set_paths(paths)
         if self.preview.path and self.preview.path not in self.model._row:
             # otra carpeta: lo que ensenaba ya no esta en la rejilla, y su barra
@@ -21560,8 +28661,9 @@ class MainWindow(QMainWindow):
         self.chk_search_all.setEnabled(not _blind)
         box.setToolTip("Blind marking hides the file names, so the search is off"
                        if _blind else
-                       "Type part of a file or folder name (%s). Words can come in "
-                       "any order; accents and capitals do not matter."
+                       "Search by file name, folder or comment (%s). "
+                       "Words can come in any order; accents and capitals do not matter.\n"
+                       "Quick filters: <5, <=5, >7, >=8, =10, ungraded, graded, edited."
                        % SK.text("search"))
 
     def focus_search(self):
@@ -21637,11 +28739,16 @@ class MainWindow(QMainWindow):
                      | (VIDEO_EXTS if self.show_videos else set())
                      | (AUDIO_EXTS if self.show_sounds else set()))
         self._tree_cache.clear()
+        self._nodes_by_path.clear()
+        self._known_files.clear()
+        self._nodes_roots_snap = ()
         self._files_cache.clear()
         if self.preview.path and not self.kind_shown(self.preview.path):
             self.preview.show_path(None)
 
     def on_icon_size(self, px: int):
+        if hasattr(self, "thumb_hover"):
+            self.thumb_hover.stop()
         self.apply_icon_size(px)
         self.touch()
 
@@ -21731,6 +28838,10 @@ class MainWindow(QMainWindow):
         a.setToolTip("Files you removed from DriloBoard (they stay on the disk): bring them back")
         a = m.addAction("Marking time…", self.show_time_report)
         a.setToolTip("The time spent on each student and file, to review it or export it")
+        a = m.addAction("Class statistics…", self.show_class_stats)
+        a.setToolTip("Grade distribution, averages, rubric breakdown and CSV summary for your LMS")
+        a = m.addAction("Find duplicate / similar files…", self.show_duplicates)
+        a.setToolTip("Find exact duplicates or visually similar images using perceptual dHash")
         a = m.addAction("One PDF per folder (per student)…", self.export_folders_pdf)
         a.setToolTip("A PDF for each student folder in view, named after the folder, "
                      "with the edits applied")
@@ -22023,6 +29134,21 @@ class MainWindow(QMainWindow):
             "applied on the fly; use <i>Export</i> to write edited copies."
             "<br><br>Library file: <code>%s</code>" % (APP_NAME, VERSION, STATE_FILE))
 
+    def build_library_export(self) -> dict:
+        """Construye el diccionario portable .driloboard de la biblioteca actual."""
+        datos = build_export(
+            self.folders, self.categories, self.edits,
+            {"recursive": self.recursive,
+             "folder_order": self.cmb_folder_order.currentData(),
+             "category_order": self.cmb_cat_order.currentData()},
+            video_marks=self.video_marks, notes=self.notes,
+            video_reviews=self.video_reviews,
+            video_arcs=self.video_arcs,
+            video_splines=self.video_splines)
+        datos.update(self.rubric_export(datos["raiz"]))
+        datos.update(self.extras_export(datos["raiz"]))
+        return datos
+
     def export_library(self):
         sugerido = os.path.join(
             self.export_dir or str(DATA_DIR),
@@ -22034,15 +29160,7 @@ class MainWindow(QMainWindow):
             return
         if not os.path.splitext(destino)[1]:
             destino += LIB_EXT
-        datos = build_export(
-            self.folders, self.categories, self.edits,
-            {"recursive": self.recursive,
-             "folder_order": self.cmb_folder_order.currentData(),
-             "category_order": self.cmb_cat_order.currentData()},
-            video_marks=self.video_marks, notes=self.notes,
-            video_reviews=self.video_reviews)
-        datos.update(self.rubric_export(datos["raiz"]))
-        datos.update(self.extras_export(datos["raiz"]))
+        datos = self.build_library_export()
         try:
             with open(destino, "w", encoding="utf-8") as f:
                 json.dump(datos, f, indent=1, ensure_ascii=False)
@@ -22151,6 +29269,10 @@ class MainWindow(QMainWindow):
              "removed": rutas(self.removed),
              "folders_done": rutas(self.folders_done),
              "folders_auto": rutas(self.folders_auto),
+             "virtual_folders": export_virtual_folders(self.virtual_folders, raiz),
+             "folder_colors": export_folder_colors(self.folder_colors, raiz),
+             "folder_root_order": [k if is_virtual_folder(k) else to_portable(k, raiz)
+                                   for k in self.folder_root_order],
              "times": {to_portable(p, raiz): t for p, t in self.times.items()}}
         return {k: v for k, v in d.items() if v}
 
@@ -22180,6 +29302,22 @@ class MainWindow(QMainWindow):
             self.empties |= vacios
         self.folders_done |= rutas("folders_done")
         self.folders_auto |= rutas("folders_auto")
+        vfolders = clean_virtual_folders(datos.get("virtual_folders"), set(self.folders), raiz)
+        colores = clean_folder_colors(datos.get("folder_colors"), raiz)
+        crudo_ord = datos.get("folder_root_order")
+        orden_raiz = [k if is_virtual_folder(k) else canon_path(from_portable(k, raiz))
+                      for k in crudo_ord if isinstance(k, str) and k] if isinstance(crudo_ord, list) else []
+        if reemplazar:
+            self.virtual_folders = vfolders
+            self.folder_colors = colores
+            self.folder_root_order = orden_raiz
+        else:
+            self.virtual_folders = merge_virtual_folders(self.virtual_folders, vfolders)
+            for k, v in colores.items():
+                self.folder_colors.setdefault(k, v)
+            for k in orden_raiz:
+                if k not in self.folder_root_order:
+                    self.folder_root_order.append(k)
         for p, tramos in clean_times(datos.get("times")).items():
             mios = self.times.setdefault(from_portable(p, raiz), [])
             ya = {tuple(t) for t in mios}           # importar dos veces no duplica
@@ -22209,6 +29347,8 @@ class MainWindow(QMainWindow):
         marcas = read_export_marks(datos, raiz)
         notas = read_export_notes(datos, raiz)
         revisiones = read_export_reviews(datos, raiz)
+        arcos = read_export_arcs(datos, raiz)
+        curvas = read_export_splines(datos, raiz)
         self.commit_note()                   # lo escrito, antes; y los editores se sueltan
         self.detach_note_editors()
         self.push_undo("import library")     # se puede deshacer con Ctrl+Z
@@ -22219,6 +29359,8 @@ class MainWindow(QMainWindow):
             self.edits = edits
             self.video_marks = marcas
             self.video_reviews = revisiones
+            self.video_arcs = arcos
+            self.video_splines = curvas
             self.notes = notas
             nuevas_cats = len(list(iter_cats(cats)))
             nuevas_edits = len(edits)
@@ -22238,6 +29380,10 @@ class MainWindow(QMainWindow):
                 self.video_marks[p] = sorted(set(self.video_marks.get(p, [])) | set(ms))
             for p, a in revisiones.items():     # y las anotaciones; en un fotograma, la tuya
                 self.video_reviews[p] = merge_reviews(self.video_reviews.get(p, []), a)
+            for p, a in arcos.items():          # y los arcos de movimiento
+                self.video_arcs[p] = merge_arcs(self.video_arcs.get(p, []), a)
+            for p, s in curvas.items():         # y las trayectorias Bezier
+                self.video_splines[p] = merge_splines(self.video_splines.get(p, []), s)
             nuevas_notas = 0
             for p, n in notas.items():          # la nota o el comentario tuyos no se pisan
                 mia = self.notes.get(p, {})
@@ -22254,8 +29400,14 @@ class MainWindow(QMainWindow):
         if "recursive" in datos:
             self.chk_recursive.setChecked(bool(datos["recursive"]))
         self._tree_cache.clear()
+        self._nodes_by_path.clear()
+        self._known_files.clear()
+        self._nodes_roots_snap = ()
         self._files_cache.clear()
-        self.refresh_folders(expand_roots=True)
+        self._exists_cache.clear()
+        self.refresh_folders(expand_roots=(self.folders_expanded is None))
+        if self.folders_expanded is None:
+            self.folders_expanded = self.folder_tree.expanded_paths()
         self.refresh_categories()
         self.refresh_images()
         self.reload_note_editors()
@@ -22268,24 +29420,53 @@ class MainWindow(QMainWindow):
                 "notes": nuevas_notas}
 
     # ---------------- deshacer y rehacer ---------------------------------- #
+    def _snap_dict(self, clave: str, live: dict) -> dict:
+        prev = self._snap_cache.get(clave)
+        compartido = _share_dict(live, prev if isinstance(prev, dict) else None)
+        self._snap_cache[clave] = compartido
+        return compartido
+
+    def _snap_val(self, clave: str, live):
+        prev = self._snap_cache.get(clave)
+        compartido = _share_value(live, prev)
+        self._snap_cache[clave] = compartido
+        return compartido
+
     def snapshot(self) -> dict:
-        """Foto de lo que se puede deshacer. Las marcas A/B quedan fuera:
-        deshacer una categoria no deberia moverte las marcas."""
+        """Foto de lo que se puede deshacer con structural sharing por seccion.
+
+        Las marcas A/B quedan fuera: deshacer una categoria no deberia moverte
+        las marcas. Las entradas sin cambios reutilizan las copias congeladas
+        del snapshot anterior sin compartir referencias con el estado vivo.
+        """
+        exp = (self.folder_tree.expanded_paths()
+               if self.folder_tree.topLevelItemCount()
+               else (set(self.folders_expanded) if self.folders_expanded is not None else None))
         return {
             "folders": list(self.folders),
-            "categories": copy.deepcopy(self.categories),
-            "edits": copy.deepcopy(self.edits),
-            "video_marks": copy.deepcopy(self.video_marks),
-            "video_reviews": copy.deepcopy(self.video_reviews),
-            "notes": copy.deepcopy(self.notes),
+            "virtual_folders": self._snap_val("virtual_folders", self.virtual_folders),
+            "folder_colors": dict(self.folder_colors),
+            "folder_root_order": list(self.folder_root_order),
+            "folders_expanded": exp,
+            "categories": self._snap_val("categories", self.categories),
+            "edits": self._snap_dict("edits", self.edits),
+            "video_marks": self._snap_dict("video_marks", self.video_marks),
+            "video_reviews": self._snap_dict("video_reviews", self.video_reviews),
+            "video_arcs": self._snap_dict("video_arcs", self.video_arcs),
+            "video_splines": self._snap_dict("video_splines", self.video_splines),
+            "notes": self._snap_dict("notes", self.notes),
             "folder_comments": dict(self.folder_comments),
-            "folder_rubrics": copy.deepcopy(self.folder_rubrics),
-            "rubric_marks": copy.deepcopy(self.rubric_marks),
+            "folder_rubrics": self._snap_dict("folder_rubrics", self.folder_rubrics),
+            "rubric_marks": self._snap_dict("rubric_marks", self.rubric_marks),
             "folder_grades": dict(self.folder_grades),
             "removed": set(self.removed),
             "empties": set(self.empties),
+            "folders_done": set(self.folders_done),
+            "folders_auto": set(self.folders_auto),
+            "times": self._snap_dict("times", self.times),
             "folder_order": self.cmb_folder_order.currentData(),
             "category_order": self.cmb_cat_order.currentData(),
+            "grid_sort": self.cmb_grid_sort.currentData(),
         }
 
     def push_undo(self, descripcion: str):
@@ -22300,32 +29481,68 @@ class MainWindow(QMainWindow):
         # el panel se suelta antes: lo que ensena es de antes de restaurar y
         # al cambiar de imagen se guardaria encima
         self.detach_note_editors()
-        visibles = list(self.model.paths())
         # tras deshacer sueles querer repetir sobre lo mismo: no se pierde
         antes = set(self.selected_images())
         actual = self.current_image_path()
-        self.folders = snap["folders"]
-        self.categories = snap["categories"]
-        self.edits = snap["edits"]
-        self.video_marks = snap.get("video_marks", {})
-        self.video_reviews = snap.get("video_reviews", {})
-        self.notes = snap.get("notes", {})
+        folders_antes = list(self.folders)
+        edits_antes = self.edits
+        empties_antes = set(self.empties)
+        times_antes = self.times
+        self.folders = list(snap["folders"])
+        self.virtual_folders = _restore_value(self.virtual_folders,
+                                              snap.get("virtual_folders", []))
+        self.folder_colors = dict(snap.get("folder_colors", {}))
+        self.folder_root_order = list(snap.get("folder_root_order", []))
+        self.categories = _restore_value(self.categories, snap["categories"])
+        self.edits = _restore_dict(self.edits, snap["edits"])
+        self.video_marks = _restore_dict(self.video_marks, snap.get("video_marks", {}))
+        self.video_reviews = _restore_dict(self.video_reviews, snap.get("video_reviews", {}))
+        self.video_arcs = _restore_dict(self.video_arcs, snap.get("video_arcs", {}))
+        self.video_splines = _restore_dict(self.video_splines, snap.get("video_splines", {}))
+        self.notes = _restore_dict(self.notes, snap.get("notes", {}))
         self.folder_comments = dict(snap.get("folder_comments", {}))
-        self.folder_rubrics = snap.get("folder_rubrics", {})
-        self.rubric_marks = snap.get("rubric_marks", {})
+        self.folder_rubrics = _restore_dict(self.folder_rubrics, snap.get("folder_rubrics", {}))
+        self.rubric_marks = _restore_dict(self.rubric_marks, snap.get("rubric_marks", {}))
         self.folder_grades = dict(snap.get("folder_grades", {}))
         self.removed = set(snap.get("removed", set()))
-        if self.empties != snap.get("empties", set()):
-            self.empties = set(snap.get("empties", set()))
+        empties_snap = set(snap.get("empties", set()))
+        if self.empties != empties_snap:
+            self.empties = empties_snap
             self._files_cache.clear()
+        if "folders_done" in snap:
+            self.folders_done = set(snap["folders_done"])
+        if "folders_auto" in snap:
+            self.folders_auto = set(snap["folders_auto"])
+        if "times" in snap:
+            self.times = _restore_dict(self.times, snap["times"])
+        carpetas_cambiadas = (self.folders != folders_antes)
+        if carpetas_cambiadas:
+            self._files_cache.clear()
+            self._exists_cache.clear()
+            if "folders_expanded" in snap:
+                exp = snap["folders_expanded"]
+                self.folders_expanded = set(exp) if exp is not None else None
+                self.folder_tree.clear()
         self._set_mode(self.cmb_folder_order, snap["folder_order"])
         self._set_mode(self.cmb_cat_order, snap["category_order"])
         self.refresh_folders()
         self.refresh_categories()
         self.refresh_images()
-        self.model.invalidate(set(visibles) | set(self.model.paths()))
+        # solo se invalidan las miniaturas cuya receta o estado de vacio cambio
+        cambiadas: set[str] = set()
+        if edits_antes is not self.edits:
+            cambiadas |= {
+                p for p in (set(edits_antes) | set(self.edits))
+                if edit_signature(edits_antes.get(p)) != edit_signature(self.edits.get(p))
+            }
+        if empties_antes != self.empties:
+            cambiadas |= (empties_antes ^ self.empties)
+        if cambiadas:
+            self.model.invalidate(cambiadas)
         self.reselect(antes, actual)
         self.reload_note_editors()
+        if self.times is not times_antes:
+            self.tracker.changed.emit()
         self.view.viewport().update()
         if self.preview.comparing:
             self.preview.compare(self.preview.path, self.preview.path_b,
@@ -22358,6 +29575,8 @@ class MainWindow(QMainWindow):
             sm.setCurrentIndex(primera, sm.SelectionFlag.NoUpdate)
 
     def undo(self):
+        if self.preview.undo_spline_draft():
+            return
         self.commit_note()                  # lo recien escrito es lo primero que se deshace
         self._commit_panel()                # y lo recien dibujado en la vista previa
         if not self._undo:
@@ -22425,6 +29644,36 @@ class MainWindow(QMainWindow):
             self.video_reviews[path] = list(items)
         else:
             self.video_reviews.pop(path, None)
+        self.touch()
+
+    # ---------------- arcos de movimiento sobre los videos ---------------- #
+    def arcs_of(self, path: str | None) -> list[dict]:
+        return list(self.video_arcs.get(path, [])) if path else []
+
+    def set_video_arcs(self, path: str, items: list[dict], descripcion: str):
+        """Como las anotaciones: a la biblioteca, y se deshace."""
+        self.push_undo(with_name(descripcion, path))
+        if items:
+            self.video_arcs[path] = list(items)
+        else:
+            self.video_arcs.pop(path, None)
+        self.touch()
+
+    # ---------------- trayectorias Bezier sobre los videos ----------------- #
+    def splines_of(self, path: str | None) -> list[dict]:
+        return list(self.video_splines.get(path, [])) if path else []
+
+    def set_video_splines(self, path: str, items: list[dict], descripcion: str,
+                          coalesce: bool = False):
+        """Como las anotaciones: a la biblioteca, y se deshace. Con coalesce
+        agrupa los tics de un slider en un unico paso de deshacer."""
+        etiqueta = with_name(descripcion, path)
+        if not (coalesce and self._undo and self._undo[-1][0] == etiqueta):
+            self.push_undo(etiqueta)
+        if items:
+            self.video_splines[path] = list(items)
+        else:
+            self.video_splines.pop(path, None)
         self.touch()
 
     def video_pdf_frames(self, paths: list[str], con_progreso: bool = True
@@ -22529,7 +29778,8 @@ class MainWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(destino))
 
     def write_video_annotated(self, path: str, destino: str,
-                              con_progreso: bool = True) -> tuple[bool, str]:
+                              con_progreso: bool = True,
+                              preset: str = "high") -> tuple[bool, str]:
         """El video con sus anotaciones encima, en 'destino'. (bien, por que no)."""
         if not HAS_VIDEO_EXPORT:
             return False, "this build cannot write video"
@@ -22547,7 +29797,10 @@ class MainWindow(QMainWindow):
                 return True
             progreso.setValue(min(999, int(ms * 1000 / total)) if total > 0 else 0)
             return not progreso.wasCanceled()
-        escritor = AnnotatedVideoWriter(path, self.reviews_of(path), destino, self)
+        escritor = AnnotatedVideoWriter(path, self.reviews_of(path), destino, self,
+                                        arcs=self.arcs_of(path),
+                                        splines=self.splines_of(path),
+                                        preset=preset)
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             return escritor.run(avanza)
@@ -22557,7 +29810,36 @@ class MainWindow(QMainWindow):
                 progreso.close()
             escritor.deleteLater()
 
-    def export_video_annotated(self, path: str):
+    def video_export_preset(self) -> str | None:
+        """Pequeno selector de calidad/escala antes de elegir donde guardar el video."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Export annotated video")
+        lay = QVBoxLayout(dlg)
+        fila = QHBoxLayout()
+        fila.addWidget(QLabel("Quality:"))
+        cmb = QComboBox()
+        for clave, spec in VIDEO_EXPORT_PRESETS.items():
+            cmb.addItem(spec["label"], clave)
+        idx = cmb.findData(self._video_export_preset)
+        if idx >= 0:
+            cmb.setCurrentIndex(idx)
+        fila.addWidget(cmb, 1)
+        lay.addLayout(fila)
+        botones = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                                   | QDialogButtonBox.StandardButton.Cancel)
+        ok_btn = botones.button(QDialogButtonBox.StandardButton.Ok)
+        if ok_btn is not None:
+            ok_btn.setText("Export\u2026")
+        botones.accepted.connect(dlg.accept)
+        botones.rejected.connect(dlg.reject)
+        lay.addWidget(botones)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        elegido = cmb.currentData() or "high"
+        self._video_export_preset = elegido
+        return elegido
+
+    def export_video_annotated(self, path: str, preset: str | None = None):
         """El boton Video del modo anotar."""
         self.commit_note()
         if not HAS_VIDEO_EXPORT:
@@ -22565,10 +29847,16 @@ class MainWindow(QMainWindow):
                                     "video: it needs Qt 6.8 or later.")
             return
         lista = self.reviews_of(path)
-        if not lista:
-            QMessageBox.information(self, APP_NAME, "This video has no drawings or comments "
+        arcos = self.arcs_of(path)
+        curvas = self.splines_of(path)
+        if not lista and not arcos and not curvas:
+            QMessageBox.information(self, APP_NAME, "This video has no drawings, arcs or comments "
                                     "yet: there is nothing to put on it.")
             return
+        if preset is None:
+            preset = self.video_export_preset()
+            if preset is None:
+                return
         base = os.path.splitext(shown_name(path) or "video")[0]
         destino, _ = QFileDialog.getSaveFileName(
             self, "Export the video with its annotations",
@@ -22583,7 +29871,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, APP_NAME, "Choose another name: that is the original "
                                 "video, and DriloBoard never writes over your files.")
             return
-        bien, error = self.write_video_annotated(path, destino)
+        bien, error = self.write_video_annotated(path, destino, preset=preset)
         if not bien:
             if error != "cancelled":
                 QMessageBox.warning(self, APP_NAME, "Could not write the video:\n%s" % error)
@@ -22910,6 +30198,64 @@ class MainWindow(QMainWindow):
         self.refresh_edited(sel)
         self.statusBar().showMessage("%d image(s) changed" % len(sel), 4000)
 
+    def copy_edit(self, path: str) -> bool:
+        """Copia en memoria la receta de edicion de una imagen para pegarla en otras."""
+        if self._panel is not None and self._panel.path == path:
+            self._commit_panel()
+        if not path or not is_image(path):
+            return False
+        receta = self.edits.get(path)
+        if is_empty_edit(receta):
+            self.statusBar().showMessage("This image has no edits to copy.", 4000)
+            return False
+        self._copied_edit = extract_edit_parts(receta, "all")
+        self.statusBar().showMessage(
+            "Edit copied" if _blind else "Edit copied from %s" % os.path.basename(path),
+            4000,
+        )
+        return True
+
+    def paste_edit(self, paths: list[str], mode: str = "all") -> int:
+        """Pega la receta copiada sobre las imagenes dadas en un solo paso de Ctrl+Z."""
+        if self._copied_edit is None:
+            self.statusBar().showMessage("Copy an image's edit first.", 4000)
+            return 0
+        targets = [p for p in dict.fromkeys(paths) if is_image(p)]
+        if not targets:
+            if paths:
+                self.statusBar().showMessage("Videos and sounds cannot be edited.", 4000)
+            return 0
+        self._commit_panel()
+        cambian: list[tuple[str, dict]] = []
+        for p in targets:
+            anterior = self.edits.get(p)
+            nuevo = merge_edit_paste(anterior, self._copied_edit, mode)
+            if edit_signature(anterior) != edit_signature(nuevo):
+                cambian.append((p, nuevo))
+        if not cambian:
+            self.statusBar().showMessage("No changes to paste.", 3000)
+            return 0
+        etiqueta = {"adjust": "paste adjustments", "geometry": "paste geometry"}.get(
+            mode, "paste edit")
+        self.push_undo("%s (%d image%s)" % (
+            etiqueta, len(cambian), "" if len(cambian) == 1 else "s"))
+        cambiadas = []
+        for p, nuevo in cambian:
+            drop_thumb_cache(p, self.edits.get(p))
+            if is_empty_edit(nuevo):
+                self.edits.pop(p, None)
+            else:
+                self.edits[p] = nuevo
+            cambiadas.append(p)
+        self.refresh_edited(cambiadas)
+        que = {"adjust": "adjustments", "geometry": "geometry"}.get(mode, "edit")
+        self.statusBar().showMessage(
+            "Pasted %s onto %d image%s" % (
+                que, len(cambiadas), "" if len(cambiadas) == 1 else "s"),
+            4000,
+        )
+        return len(cambiadas)
+
     def export_selected(self):
         sel = [p for p in self.selected_images() if not is_empty_file(p)]  # no hay que copiar
         if not sel:
@@ -23039,16 +30385,19 @@ class MainWindow(QMainWindow):
             return
         if not self.chk_preview.isChecked():
             self.chk_preview.setChecked(True)      # hace falta donde ensenarlas
-        self.preview.compare(a, b, self.preview.sld_opacity.value())
+        self.preview.compare(a, b, self.preview.sld_opacity.value(),
+                             mode=self.preview.compare_mode)
         self.statusBar().showMessage(
-            "Comparing A and B: drag the opacity slider to cross-fade.", 6000)
+            "Comparing A and B (%s)." % dict(COMPARE_MODES).get(self.preview.compare_mode, "Overlay"),
+            6000)
 
     def open_viewer_current(self):
         if self.preview.comparing and self.preview.path and self.preview.path_b:
-            # la comparacion se lleva tal cual a la ventana grande
+            # la comparacion se lleva tal cual a la ventana grande (incluyendo modo y deslizador)
             ImageViewer(self.model.paths(), 0, self,
                         compare_pair=(self.preview.path, self.preview.path_b),
-                        opacity=self.preview.sld_opacity.value()).exec()
+                        opacity=self.preview.sld_opacity.value(),
+                        compare_mode=self.preview.compare_mode).exec()
             return
         idx = self.view.currentIndex()
         self.open_viewer(idx if idx.isValid() else self.model.index(0))
@@ -23077,15 +30426,90 @@ class MainWindow(QMainWindow):
     def reset_folder(self, folder: str):
         self.restore_removed(self.removed_in(folder))
 
+    def _add_folder_color_menu(self, menu: QMenu, keys: list[str], allow_clear: bool = True):
+        sub = menu.addMenu("Colour")
+        for c in PALETTE:
+            a = sub.addAction(swatch_icon(c, 14), c,
+                              lambda _=False, col=c, ks=list(keys): self.set_folder_color(ks, col))
+        sub.addSeparator()
+        sub.addAction("Custom colour\u2026", lambda ks=list(keys): self.pick_folder_color(ks))
+        if allow_clear:
+            sub.addAction("Clear colour", lambda ks=list(keys): self.set_folder_color(ks, ""))
+
+    def _add_move_to_vfolder_menu(self, menu: QMenu, keys: list[str]):
+        sub = menu.addMenu("Move to virtual folder")
+        grupos = list(iter_vfolders(self.virtual_folders))
+        en_grupo = any(locate_vfolder_item(self.virtual_folders, k) is not None
+                       and locate_vfolder_item(self.virtual_folders, k)[2] is not None
+                       for k in keys)
+        if en_grupo:
+            sub.addAction("Top level (out of group)",
+                          lambda ks=list(keys): self.move_to_virtual_folder(ks, None))
+            if grupos:
+                sub.addSeparator()
+        for vf, depth in grupos:
+            vid = vf["id"]
+            if any(is_virtual_folder(k) and (kvf := find_vfolder(self.virtual_folders, k)) is not None
+                   and vfolder_contains(kvf, vid) for k in keys):
+                continue
+            indent = "  " * depth
+            sub.addAction(folder_color_icon(vf.get("color"), virtual=True, size=14),
+                          indent + vf["name"],
+                          lambda _=False, ks=list(keys), d=vid: self.move_to_virtual_folder(ks, d))
+        if grupos or en_grupo:
+            sub.addSeparator()
+        reales = [k for k in keys if not is_virtual_folder(k) and k in self.folders]
+        sub.addAction("New virtual folder\u2026",
+                      lambda rf=reales: self.ask_new_virtual_folder(None, rf or None))
+
     def folder_menu(self, pos):
         it = self.folder_tree.itemAt(pos)
+        m = QMenu(self)
         if it is None:
+            m.addAction(folder_color_icon(PALETTE[0], virtual=True, size=14),
+                        "New virtual folder\u2026", lambda: self.ask_new_virtual_folder(None))
+            m.exec(self.folder_tree.viewport().mapToGlobal(pos))
             return
         folder = it.data(0, Qt.ItemDataRole.UserRole)
-        m = QMenu(self)
+        sel = self.folder_tree.paths_of(self.folder_tree.selectedItems())
+        if folder not in sel:
+            sel = [folder]
+        if is_virtual_folder(folder):
+            m.addAction("New virtual folder inside\u2026",
+                        lambda vid=folder: self.ask_new_virtual_folder(vid))
+            m.addAction("Rename\u2026", lambda vid=folder: self.rename_virtual_folder(vid))
+            self._add_folder_color_menu(m, [k for k in sel if is_virtual_folder(k)] or [folder])
+            self._add_move_to_vfolder_menu(m, [k for k in sel if is_virtual_folder(k) or k in self.folders])
+            m.addSeparator()
+            m.addAction("Remove virtual folder (keeps folders inside)",
+                        lambda vids=[k for k in sel if is_virtual_folder(k)] or [folder]:
+                        self.delete_virtual_folders(vids))
+            if self.show_notes:
+                entradas_vf = self._batch_entries_for_folders(sel)
+                m.addSeparator()
+                a_rw = m.addAction("Rewrite comments with Claude\u2026",
+                                   lambda ks=list(sel): self.batch_ai_comments(
+                                       self._batch_entries_for_folders(ks), "rewrite"))
+                a_tr = m.addAction("Translate comments\u2026",
+                                   lambda ks=list(sel): self.batch_ai_comments(
+                                       self._batch_entries_for_folders(ks), "translate"))
+                a_rw.setEnabled(bool(entradas_vf))
+                a_tr.setEnabled(bool(entradas_vf))
+            m.exec(self.folder_tree.viewport().mapToGlobal(pos))
+            return
         m.addAction("Show in Finder" if MAC else "Show in file manager",
                     lambda: open_folder_in_file_manager(folder))
         m.addAction("Copy path", lambda: QApplication.clipboard().setText(folder))
+        if folder in self.folders:
+            a_rel = m.addAction("Relocate folder\u2026",
+                                lambda f=folder: self.ask_relocate_folder(f))
+            a_rel.setToolTip("Point this folder (and all its grades, notes, categories and edits) "
+                             "to its new location on disk")
+        m.addSeparator()
+        self._add_folder_color_menu(m, sel)
+        movibles = [k for k in sel if is_virtual_folder(k) or k in self.folders]
+        if movibles:
+            self._add_move_to_vfolder_menu(m, movibles)
         m.addSeparator()
         n = len(self.removed_in(folder))
         a = m.addAction("Reset folder (%d removed)" % n if n else "Reset folder",
@@ -23099,6 +30523,17 @@ class MainWindow(QMainWindow):
                      "folder's average counts it. Nothing is written to the disk.")
         m.addSeparator()
         self.rubric_folder_menu(m, folder)
+        if self.show_notes:
+            entradas_f = self._batch_entries_for_folders(sel)
+            m.addSeparator()
+            a_rw = m.addAction("Rewrite comments with Claude\u2026",
+                               lambda ks=list(sel): self.batch_ai_comments(
+                                   self._batch_entries_for_folders(ks), "rewrite"))
+            a_tr = m.addAction("Translate comments\u2026",
+                               lambda ks=list(sel): self.batch_ai_comments(
+                                   self._batch_entries_for_folders(ks), "translate"))
+            a_rw.setEnabled(bool(entradas_f))
+            a_tr.setEnabled(bool(entradas_f))
         m.exec(self.folder_tree.viewport().mapToGlobal(pos))
 
     def image_menu(self, pos):
@@ -23151,6 +30586,19 @@ class MainWindow(QMainWindow):
             ed.addAction("Flip vertically", lambda: self.quick_edit("flip_v"))
             ed.addSeparator()
             ed.addAction("Adjust (live sliders)\u2026", self.open_adjust)
+            ed.addSeparator()
+            tiene_ed = is_image(path) and (
+                self.is_edited(path)
+                or (self._panel is not None and self._panel.path == path
+                    and not is_empty_edit(self._panel.edit))
+            )
+            a_copy = ed.addAction("Copy edit", lambda: self.copy_edit(path))
+            a_copy.setEnabled(tiene_ed)
+            a_paste = ed.addAction("Paste edit", lambda: self.paste_edit(sel, "all"))
+            a_paste.setEnabled(self._copied_edit is not None)
+            a_paste_adj = ed.addAction("Paste adjustments only",
+                                       lambda: self.paste_edit(sel, "adjust"))
+            a_paste_adj.setEnabled(self._copied_edit is not None)
             if any(self.is_edited(p) for p in sel):
                 ed.addSeparator()
                 ed.addAction("Remove the edits", lambda: self.quick_edit("reset"))
@@ -23176,6 +30624,14 @@ class MainWindow(QMainWindow):
         m.addAction("One PDF per folder (per student)\u2026", self.export_folders_pdf)
         if self.show_notes:
             m.addAction("Grade / comment\u2026", lambda: self.note_from_menu(idx))
+            entradas_sel = self._batch_entries_for_files(sel)
+            if entradas_sel:
+                m.addAction("Rewrite comments with Claude\u2026",
+                            lambda ps=list(sel): self.batch_ai_comments(
+                                self._batch_entries_for_files(ps), "rewrite"))
+                m.addAction("Translate comments\u2026",
+                            lambda ps=list(sel): self.batch_ai_comments(
+                                self._batch_entries_for_files(ps), "translate"))
         m.addSeparator()
         if self.categories:
             sub = m.addMenu("Assign to")
@@ -23195,13 +30651,151 @@ class MainWindow(QMainWindow):
         self.sync_note_panel()
         self.focus_note()
 
+    def ask_relocate_folder(self, old_folder: str) -> bool:
+        """Pregunta la nueva ubicacion de una carpeta raiz y la reubica."""
+        if old_folder not in self.folders:
+            return False
+        inicio = os.path.dirname(old_folder)
+        if not os.path.isdir(inicio):
+            inicio = str(Path.home())
+        nueva = QFileDialog.getExistingDirectory(
+            self,
+            "Relocate folder '%s'" % (os.path.basename(old_folder) or old_folder),
+            inicio,
+        )
+        if not nueva:
+            return False
+        return self.relocate_folder(old_folder, nueva)
+
+    def relocate_folder(self, old_folder: str, new_folder: str) -> bool:
+        """Reapunta una carpeta raiz (y todas las rutas bajo ella) a una nueva ubicacion.
+
+        Conserva notas, ediciones, categorias, comentarios generales, rubricas,
+        tiempos, carpetas virtuales, colores y estados en un solo paso de Ctrl+Z.
+        """
+        if not old_folder or not new_folder:
+            return False
+        old_root = canon_path(os.path.normpath(old_folder))
+        new_root = canon_path(os.path.normpath(new_folder))
+        if old_root == new_root or old_root not in self.folders or not os.path.isdir(new_root):
+            return False
+        prefijo = old_root.rstrip(os.sep) + os.sep
+
+        def remap(p: str) -> str:
+            norm = canon_path(os.path.normpath(p))
+            if norm == old_root:
+                return new_root
+            if norm.startswith(prefijo):
+                return canon_path(os.path.join(new_root, norm[len(prefijo):]))
+            return p
+
+        def remap_exp(s: str) -> str:
+            return "\t".join(part if is_virtual_folder(part) else remap(part)
+                             for part in s.split("\t"))
+
+        def remap_vfolders(vfs: list) -> list:
+            out = []
+            for vf in vfs:
+                if not isinstance(vf, dict):
+                    continue
+                nuevos_items = []
+                vistos = set()
+                for it in vf.get("items") or []:
+                    if isinstance(it, dict):
+                        nuevos_items.append(remap_vfolders([it])[0])
+                    elif isinstance(it, str):
+                        r = remap(it)
+                        if r not in vistos:
+                            vistos.add(r)
+                            nuevos_items.append(r)
+                out.append(dict(vf, items=nuevos_items))
+            return out
+
+        def remap_dict(d: dict) -> dict:
+            out = {}
+            for k, v in d.items():
+                nk = k if is_virtual_folder(k) else remap(k)
+                out[nk] = v
+            return out
+
+        self.commit_note()
+        self.tracker.flush()
+        self.push_undo("relocate folder '%s'" % (os.path.basename(old_root) or old_root))
+        self.detach_note_editors()
+
+        exp_actual = (self.folder_tree.expanded_paths()
+                      if self.folder_tree.topLevelItemCount()
+                      else self.folders_expanded)
+
+        self.folders = list(dict.fromkeys(remap(f) for f in self.folders))
+        self.virtual_folders = remap_vfolders(self.virtual_folders)
+        self.folder_colors = remap_dict(self.folder_colors)
+        self.folder_root_order = list(dict.fromkeys(
+            k if is_virtual_folder(k) else remap(k) for k in self.folder_root_order))
+        self.folders_expanded = (
+            {remap_exp(k) for k in exp_actual} if exp_actual is not None else None)
+        for c, _ in iter_cats(self.categories):
+            c["images"] = list(dict.fromkeys(remap(p) for p in c["images"]))
+        self.edits = {remap(p): v for p, v in self.edits.items()}
+        self.notes = {remap(p): v for p, v in self.notes.items()}
+        self.folder_comments = {remap(k): v for k, v in self.folder_comments.items()}
+        self.folder_rubrics = {remap(k): v for k, v in self.folder_rubrics.items()}
+        self.rubric_marks = {remap(k): v for k, v in self.rubric_marks.items()}
+        self.folder_grades = {remap(k): v for k, v in self.folder_grades.items()}
+        self.video_marks = {remap(p): v for p, v in self.video_marks.items()}
+        self.video_reviews = {remap(p): v for p, v in self.video_reviews.items()}
+        self.video_arcs = {remap(p): v for p, v in self.video_arcs.items()}
+        self.video_splines = {remap(p): v for p, v in self.video_splines.items()}
+        self.removed = {remap(p) for p in self.removed}
+        self.empties = {remap(p) for p in self.empties}
+        self.folders_done = {remap(f) for f in self.folders_done}
+        self.folders_auto = {remap(f) for f in self.folders_auto}
+        nuevos_times: dict[str, list] = {}
+        for p, v in self.times.items():
+            np_ = remap(p)
+            if np_ in nuevos_times:
+                nuevos_times[np_] = list(nuevos_times[np_]) + list(v)
+            else:
+                nuevos_times[np_] = v
+        self.times = nuevos_times
+
+        if self.mark_a:
+            self.mark_a = remap(self.mark_a)
+        if self.mark_b:
+            self.mark_b = remap(self.mark_b)
+
+        self._tree_cache.pop(old_root, None)
+        self._tree_cache.pop(new_root, None)
+        self._nodes_by_path.clear()
+        self._known_files.clear()
+        self._nodes_roots_snap = ()
+        self._files_cache.clear()
+        self._exists_cache.clear()
+
+        self.folder_tree.clear()
+        self.refresh_folders()
+        self.refresh_categories()
+        self.refresh_images()
+        self.reload_note_editors()
+        self.tracker.changed.emit()
+        self.touch()
+        self.statusBar().showMessage("Folder relocated to %s" % new_root, 5000)
+        return True
+
     # ---------------- estado ---------------------------------------------- #
     def touch(self):
         self._save_timer.start()
 
     def save_state(self):
+        expandidas = (sorted(self.folder_tree.expanded_paths())
+                      if self.folder_tree.topLevelItemCount()
+                      else sorted(self.folders_expanded or ()))
         data = {
             "folders": self.folders,
+            "virtual_folders": self.virtual_folders,
+            "folder_colors": self.folder_colors,
+            "folder_root_order": self.folder_root_order,
+            "folders_expanded": expandidas,
             "recursive": self.recursive,
             "icon": self.slider.value(),
             "show_names": self.chk_names.isChecked(),
@@ -23210,6 +30804,7 @@ class MainWindow(QMainWindow):
             "preview": self.chk_preview.isChecked(),
             "folder_order": self.cmb_folder_order.currentData(),
             "category_order": self.cmb_cat_order.currentData(),
+            "grid_sort": self.cmb_grid_sort.currentData(),
             "edits": {p: e for p, e in self.edits.items() if not is_empty_edit(e)},
             "export_dir": self.export_dir,
             "splitter": self.side_widths(),
@@ -23224,6 +30819,8 @@ class MainWindow(QMainWindow):
             "autoplay": PreviewPane.autoplay,
             "video_marks": self.video_marks,
             "video_reviews": self.video_reviews,
+            "video_arcs": self.video_arcs,
+            "video_splines": self.video_splines,
             "notes": self.notes,
             "folder_comments": self.folder_comments,
             "folder_rubrics": self.folder_rubrics,
@@ -23239,6 +30836,7 @@ class MainWindow(QMainWindow):
             "bank_window": self.bank_state(),
             "pdf_before_after": self.pdf_before_after,
             "pdf_name_affixes": self.pdf_affixes,
+            "pdf_compact": self.pdf_compact,
             "removed": sorted(self.removed),
             "empties": sorted(self.empties),
             "folders_done": sorted(self.folders_done),
@@ -23262,6 +30860,24 @@ class MainWindow(QMainWindow):
                 # la biblioteca tal como estaba al abrir: si algo sale mal en
                 # esta sesion, se puede volver a ella
                 shutil.copy2(STATE_FILE, STATE_FILE.with_name(STATE_FILE.name + ".bak"))
+                try:
+                    backup_dir = STATE_FILE.parent / "backups"
+                    backup_dir.mkdir(parents=True, exist_ok=True)
+                    sello = time.strftime("%Y%m%d-%H%M%S")
+                    destino = backup_dir / ("biblioteca-%s.json" % sello)
+                    n = 1
+                    while destino.exists():
+                        destino = backup_dir / ("biblioteca-%s-%02d.json" % (sello, n))
+                        n += 1
+                    shutil.copyfile(STATE_FILE, destino)
+                    copias = sorted(
+                        (f for f in backup_dir.glob("biblioteca-*.json") if f.is_file()),
+                        key=lambda f: (f.stat().st_mtime_ns, f.name),
+                    )
+                    for vieja in copias[:-BACKUP_KEEP]:
+                        vieja.unlink(missing_ok=True)
+                except OSError:
+                    pass
             self._backed_up = True
             tmp = STATE_FILE.with_suffix(".tmp")
             # sin sangria: con bibliotecas grandes ocupa menos de la mitad y se
@@ -23286,6 +30902,22 @@ class MainWindow(QMainWindow):
         # queda en la lista: antes se tiraba y el siguiente guardado la perdia
         self.folders = list(dict.fromkeys(
             canon_path(f) for f in data.get("folders", []) if isinstance(f, str) and f))
+        self.virtual_folders = clean_virtual_folders(data.get("virtual_folders"), set(self.folders))
+        self.folder_colors = clean_folder_colors(data.get("folder_colors"))
+        crudo_ord = data.get("folder_root_order")
+        self.folder_root_order = (
+            [k if is_virtual_folder(k) else canon_path(k)
+             for k in crudo_ord if isinstance(k, str) and k]
+            if isinstance(crudo_ord, list) else [])
+        crudo_exp = data.get("folders_expanded")
+        if isinstance(crudo_exp, list):
+            def _canon_exp(s: str) -> str:
+                return "\t".join(p if is_virtual_folder(p) else canon_path(p)
+                                 for p in s.split("\t"))
+            self.folders_expanded = {_canon_exp(k) for k in crudo_exp
+                                     if isinstance(k, str) and k}
+        else:
+            self.folders_expanded = None
         self._missing_at_start = [f for f in self.folders if not os.path.isdir(f)]
         # normalize_cats migra el formato plano de versiones anteriores
         self.categories = normalize_cats(data.get("categories", []))
@@ -23301,6 +30933,10 @@ class MainWindow(QMainWindow):
                                       lambda a, b: sorted(set(a) | set(b)))
         self.video_reviews = canon_keys(clean_reviews(data.get("video_reviews")),
                                         merge_reviews)
+        self.video_arcs = canon_keys(clean_arcs(data.get("video_arcs")),
+                                     merge_arcs)
+        self.video_splines = canon_keys(clean_splines(data.get("video_splines")),
+                                        merge_splines)
         self.notes = canon_keys(clean_notes(data.get("notes")))
         crudo = data.get("folder_comments")
         self.folder_comments = {canon_path(f): t for f, t in crudo.items()
@@ -23319,6 +30955,8 @@ class MainWindow(QMainWindow):
         self.export_dir = data.get("export_dir", "")
         self._set_mode(self.cmb_folder_order, data.get("folder_order", "manual"))
         self._set_mode(self.cmb_cat_order, data.get("category_order", "manual"))
+        self._set_mode(self.cmb_grid_sort, data.get("grid_sort", "default"))
+        self._sync_grid_sort_ui()
         self.recursive = bool(data.get("recursive", False))
         # sin avisar: on_recursive refrescaria ya, con la biblioteca a medio
         # cargar (sin los tipos que se listan, los quitados ni los vacios) y
@@ -23343,6 +30981,7 @@ class MainWindow(QMainWindow):
         af = data.get("pdf_name_affixes")
         if isinstance(af, list) and len(af) == 2 and all(isinstance(x, str) for x in af):
             self.pdf_affixes = list(af)
+        self.pdf_compact = bool(data.get("pdf_compact", False))
         quitados = data.get("removed")
         self.removed = {canon_path(p) for p in quitados if isinstance(p, str)} \
             if isinstance(quitados, list) else set()
@@ -23487,6 +31126,8 @@ class MainWindow(QMainWindow):
         self.preview.stop_video()
         self.preview.stop_gif()
         self.preview.stop_audio()
+        if hasattr(self, "thumb_hover"):
+            self.thumb_hover.stop()
         if self.model.videos is not None:
             self.model.videos.clear()
         # sin esto, una miniatura a medio cargar emite sobre un objeto ya muerto
@@ -23497,327 +31138,11 @@ class MainWindow(QMainWindow):
 
 
 # --------------------------------------------------------------------------- #
-#  MCP: que una IA maneje DriloBoard
+#  MCP (lado de la app con Qt: herramientas, servidor local y dialogo)
 #
-#  Dos piezas. La app, abierta, escucha en un socket local (QLocalServer: un
-#  socket de Unix o una tuberia con nombre de Windows, solo para este usuario;
-#  no abre ningun puerto de red) y atiende llamadas a herramientas en el hilo
-#  de la interfaz, por los mismos caminos que los botones: lo que cambia se
-#  deshace con Ctrl+Z. Y `DriloBoard --mcp` es un servidor MCP por stdio (lo
-#  que hablan Claude, Cursor, VS Code, Codex, Gemini CLI...) que no crea
-#  ventana: contesta el mismo a initialize y tools/list, y pasa cada tools/call
-#  a la app, abriendola si hace falta. El puente solo usa la biblioteca estandar.
+#  El catalogo de herramientas y el puente stdio (--mcp) viven al principio
+#  del archivo para arrancar sin cargar PySide6 ni NumPy.
 # --------------------------------------------------------------------------- #
-MCP_FILE = DATA_DIR / "mcp.json"            # donde escucha la app abierta
-MCP_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
-MCP_LAUNCH_WAIT_S = 45                      # lo que se espera a que la app arranque
-MCP_VIEW_SIDE = (256, 1024, 2048)           # lado de lo que se ensena: minimo, normal, maximo
-MCP_FRAMES_MAX = 8                          # fotogramas de un video por llamada
-MCP_SHAPES = {"arrow": "flecha", "line": "linea", "rect": "rect", "ellipse": "elipse",
-              "stroke": "trazo", "text": "texto"}
-MCP_INSTRUCTIONS = (
-    "DriloBoard is a teacher's board for reviewing images, videos and sounds: folders on the left "
-    "(each folder is a student; a class folder holds one subfolder per student), thumbnails "
-    "in the middle, categories on the right. Every file can carry a grade (0 to 10) and a "
-    "comment, each student a general comment, each video comments and drawings on single "
-    "frames. A folder may have a rubric (list_rubrics): then score_rubric gives the grade, "
-    "per file or for the student's whole submission. DriloBoard never modifies the files on disk: categories, edits and drawings "
-    "are instructions kept in its library, and every change you make is one step the user "
-    "can undo (the undo tool, or Ctrl+Z). Only the export_* tools write files, and they "
-    "never replace an existing one unless told to. Start with get_status and list_folders; "
-    "use view_file to actually look at a piece of work before judging it. Paths are "
-    "absolute. The window is live: the user sees what you do. If get_status says "
-    "blind_marking is on, the user is grading without knowing whose work it is: do not "
-    "tell them file or student names.")
-
-
-def _mcp_tool(nombre: str, texto: str, props: dict | None = None, required=(),
-              lee: bool = False) -> dict:
-    return {"name": nombre, "description": " ".join(texto.split()),
-            "inputSchema": {"type": "object", "properties": props or {},
-                            "required": list(required)},
-            "annotations": {"readOnlyHint": lee, "destructiveHint": False,
-                            "openWorldHint": False}}
-
-
-def _mcp_tools() -> list[dict]:
-    ruta = {"type": "string", "description": "Absolute path of the file."}
-    rutas = {"type": "array", "items": {"type": "string"},
-             "description": "Absolute paths of the files."}
-    pisar = {"type": "boolean",
-             "description": "Replace the destination if it already exists (default false)."}
-    formas = {
-        "type": "array",
-        "description": "Drawings. Points are fractions of what view_file shows: [0,0] is the "
-                       "top left corner and [1,1] the bottom right.",
-        "items": {"type": "object", "required": ["type", "points"], "properties": {
-            "type": {"type": "string", "enum": list(MCP_SHAPES)},
-            "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}},
-                       "description": "arrow and line: start and end (the arrow points at the "
-                                      "end). rect and ellipse: two opposite corners. stroke: "
-                                      "the path. text: where the text starts (its baseline)."},
-            "text": {"type": "string", "description": "What a 'text' drawing says."},
-            "color": {"type": "string", "description": "CSS colour, default #e6542f."},
-            "width": {"type": "number", "description": "Pen size from 1 to 5 (default 2); "
-                                                       "for text, its size."}}}}
-    return [
-        # ---- mirar --------------------------------------------------------- #
-        _mcp_tool("get_status", """What DriloBoard has open right now: version, library
-                  file, options (subfolders, videos, grades shown, blind marking, theme),
-                  what the window shows (selected folders, category filter, search, the
-                  file in the preview, the selected files), marking progress and the last
-                  step that can be undone.""", lee=True),
-        _mcp_tool("list_folders", """The folders in the library with their file counts,
-                  how many files are graded, the average grade, whether the folder is
-                  ticked as done and the student's general comment. With 'Include
-                  subfolders' on, each folder comes with its subfolders.""", lee=True),
-        _mcp_tool("list_files", """Files with their grade, comment, categories and whether
-                  they are edited. Without 'folder' or 'category' it lists what the grid
-                  shows now. 'folder' lists everything under that folder.""", {
-            "folder": {"type": "string", "description": "A library folder or one below it."},
-            "category": {"type": "string",
-                         "description": "Category name (its subcategories are included)."},
-            "search": {"type": "string",
-                       "description": "Words that the file or folder name must contain."},
-            "graded": {"type": "string", "enum": ["any", "graded", "ungraded"]},
-            "kind": {"type": "string", "enum": ["any", "image", "video", "audio", "empty"],
-                     "description": "'empty': the empty files (work not handed in)."},
-            "include_removed": {"type": "boolean",
-                                "description": "Also the files removed from DriloBoard."},
-            "limit": {"type": "integer", "description": "Default 200."},
-            "offset": {"type": "integer"}}, lee=True),
-        _mcp_tool("get_file", """Everything DriloBoard knows about one file: grade,
-                  comment, categories, size, the edit recipe, keyframes and frame
-                  comments of a video, the student folder and its general comment, and
-                  the marking time.""", {"path": ruta}, ["path"], lee=True),
-        _mcp_tool("view_file", """Look at a file: returns the picture itself. An image
-                  comes with its edits and drawings applied (original=true for the
-                  untouched file). For a video give time_ms (one time or up to 8) and you
-                  get those frames with their annotations drawn on, plus the duration and
-                  the frame rate; time_ms -1 is the last frame.""", {
-            "path": ruta,
-            "time_ms": {"description": "Video only: a time in milliseconds, or a list of "
-                                       "up to 8. Default 0.",
-                        "anyOf": [{"type": "number"},
-                                  {"type": "array", "items": {"type": "number"}}]},
-            "original": {"type": "boolean",
-                         "description": "Without edits, drawings or annotations."},
-            "max_side": {"type": "integer",
-                         "description": "Longest side in pixels, 256 to 2048 (default 1024)."}},
-                  ["path"], lee=True),
-        _mcp_tool("screenshot", """A picture of the DriloBoard window as the user sees
-                  it now.""", {"max_side": {"type": "integer",
-                                            "description": "Default 1600."}}, lee=True),
-        _mcp_tool("list_categories", """The category tree: name, colour and how many
-                  files each one holds.""", lee=True),
-        _mcp_tool("list_phrases", """The user's comment bank: the ready-made phrases they
-                  use when writing comments. Useful to write in their voice.""", lee=True),
-        _mcp_tool("get_marking_time", """The time the user has spent marking, per student
-                  and per file (only if they track it).""", lee=True),
-        # ---- moverse por la ventana ---------------------------------------- #
-        _mcp_tool("show", """Drive the window: choose folders in the left column, filter
-                  by a category, search, and select files in the grid (the first one
-                  opens in the preview). Only the keys you give change.""", {
-            "folders": {"type": "array", "items": {"type": "string"},
-                        "description": "Folders to select; an empty list shows them all."},
-            "category": {"type": ["string", "null"],
-                         "description": "Show only this category; null or '' removes the "
-                                        "filter."},
-            "uncategorised_only": {"type": "boolean"},
-            "search": {"type": "string", "description": "'' clears the search."},
-            "files": {"type": "array", "items": {"type": "string"},
-                      "description": "Files to select in the grid."}}),
-        _mcp_tool("compare", """Put two images in the preview as A and B, cross-faded, to
-                  compare them. stop=true ends the comparison.""", {
-            "a": {"type": "string"}, "b": {"type": "string"}, "stop": {"type": "boolean"}}),
-        _mcp_tool("set_options", """Switch options of the window. Only the keys you give
-                  change.""", {
-            "include_subfolders": {"type": "boolean"},
-            "show_images": {"type": "boolean",
-                            "description": "Off hides the image files."},
-            "show_videos": {"type": "boolean",
-                            "description": "Videos are only listed when this is on."},
-            "show_sounds": {"type": "boolean",
-                            "description": "Sound files are only listed when this is on."},
-            "show_grades": {"type": "boolean",
-                            "description": "Off hides grades and comments everywhere."},
-            "blind_marking": {"type": "boolean", "description": "Hide the file names."},
-            "preview": {"type": "boolean", "description": "The preview below the grid."},
-            "track_time": {"type": "boolean"},
-            "theme": {"type": "string", "enum": ["dark", "light"]}}),
-        # ---- carpetas ------------------------------------------------------ #
-        _mcp_tool("add_folders", "Add folders to the library.",
-                  {"paths": {"type": "array", "items": {"type": "string"}}}, ["paths"]),
-        _mcp_tool("remove_folders", """Take top-level folders out of the library. Nothing
-                  is deleted from the disk, and their grades stay stored.""",
-                  {"paths": {"type": "array", "items": {"type": "string"}}}, ["paths"]),
-        _mcp_tool("refresh", "Re-read the folders from the disk."),
-        _mcp_tool("set_folder_done", "Tick or untick a folder as done (marked).", {
-            "folder": {"type": "string"}, "done": {"type": "boolean"}}, ["folder", "done"]),
-        # ---- notas y comentarios ------------------------------------------- #
-        _mcp_tool("set_notes", """Set the grade and/or the comment of one or many files,
-                  as a single undo step. Leave a key out to keep what the file has.""", {
-            "notes": {"type": "array", "items": {
-                "type": "object", "required": ["path"], "properties": {
-                    "path": ruta,
-                    "grade": {"type": ["number", "null"],
-                              "description": "0 to 10, two decimals at most; null clears it."},
-                    "comment": {"type": ["string", "null"],
-                                "description": "The whole comment; '' or null clears it."},
-                    "append": {"type": "boolean",
-                               "description": "Add the comment below the one it has."}}}}},
-                  ["notes"]),
-        _mcp_tool("set_student_comment", """The general comment of a student (of a
-                  folder), the one that heads their PDF. '' clears it.""", {
-            "folder": {"type": "string",
-                       "description": "The student's folder, or any file or folder in it."},
-            "comment": {"type": "string"}}, ["folder", "comment"]),
-        # ---- rubricas ------------------------------------------------------ #
-        _mcp_tool("list_rubrics", """The grading rubrics the user keeps (criteria with their
-                  weight, and the levels of each with their points and descriptor) and the
-                  folders each one is assigned to. A rubric covers everything inside its
-                  folder and scores each file (scope 'file') or the whole submission of each
-                  student (scope 'student').""", lee=True),
-        _mcp_tool("assign_rubric", """Assign a rubric to a folder (normally the class
-                  folder, so it covers every student in it), or take it away with
-                  rubric=''. One undo step.""", {
-            "folder": {"type": "string"},
-            "rubric": {"type": "string",
-                       "description": "Name or id of the rubric (list_rubrics); '' removes it."},
-            "scope": {"type": "string", "enum": ["file", "student"],
-                      "description": "'file' (default): each file gets its own grade. "
-                                     "'student': one grade for the whole submission."}},
-            ["folder", "rubric"]),
-        _mcp_tool("score_rubric", """Score with the rubric of the folder: one level per
-                  criterion. path is the file; with a rubric of scope 'student' it may be
-                  the student's folder or any file in it. Once every criterion has a level
-                  the grade (0 to 10) is worked out and set: on the file, or as the grade of
-                  the student's submission. One undo step. Look at the work first
-                  (view_file).""", {
-            "path": {"type": "string",
-                     "description": "Absolute path of the file, or of the student's folder."},
-            "levels": {"type": "object",
-                       "description": "Criterion (name or id) -> level (name, id, or its "
-                                      "position counting from 1); null clears that criterion. "
-                                      "Criteria you leave out keep what they have."},
-            "clear": {"type": "boolean",
-                      "description": "Remove every level chosen and the grade."}}, ["path"]),
-        # ---- categorias ---------------------------------------------------- #
-        _mcp_tool("create_category", "Create a category (names are unique in the tree).", {
-            "name": {"type": "string"},
-            "parent": {"type": "string", "description": "Make it a subcategory of this one."},
-            "color": {"type": "string", "description": "CSS colour; by default the next "
-                                                       "one of the palette."}}, ["name"]),
-        _mcp_tool("rename_category", "Rename a category.", {
-            "name": {"type": "string"}, "new_name": {"type": "string"}}, ["name", "new_name"]),
-        _mcp_tool("delete_category", """Delete a category and its subcategories. No file
-                  is deleted.""", {"name": {"type": "string"}}, ["name"]),
-        _mcp_tool("assign_category", """Put files in a category (a file can be in several),
-                  or take them out with remove=true.""", {
-            "category": {"type": "string"}, "paths": rutas,
-            "remove": {"type": "boolean"}}, ["category", "paths"]),
-        _mcp_tool("remove_files", """Hide files from DriloBoard (they stay on the disk),
-                  or bring them back with restore=true. An empty file is deleted
-                  instead, with its grade (undo brings it back).""", {
-            "paths": rutas, "restore": {"type": "boolean"}}, ["paths"]),
-        _mcp_tool("add_empty_file", """Add an empty file to a student's folder: a
-                  placeholder for work the student did not hand in (kind 'empty'). It
-                  is graded like any file (set_notes, or 'grade' here) and counts in the
-                  folder's average, so that average is the real one. Nothing is written
-                  to the disk. Name it after the missing work, e.g. 'Exercise 3'.""", {
-            "folder": {"type": "string", "description": "The student's folder."},
-            "name": {"type": "string", "description": "Default 'Not submitted N'."},
-            "grade": {"type": "number", "description": "0 to 10, two decimals at most."},
-            "comment": {"type": "string"}}, ["folder"]),
-        # ---- editar y anotar ----------------------------------------------- #
-        _mcp_tool("edit_image", """Change the non-destructive edit of an image. Only the
-                  keys you give change; reset=true starts from the untouched image.""", {
-            "path": ruta,
-            "reset": {"type": "boolean", "description": "Drop every edit and drawing first."},
-            "rotation": {"type": "integer", "enum": [0, 90, 180, 270],
-                         "description": "Quarter turns, clockwise."},
-            "angle": {"type": "number", "description": "Free straighten angle in degrees."},
-            "flip_h": {"type": "boolean"}, "flip_v": {"type": "boolean"},
-            "gray": {"type": "boolean"},
-            "brightness": {"type": "integer", "description": "-100 to 100."},
-            "contrast": {"type": "integer", "description": "-100 to 100."},
-            "hue": {"type": "integer", "description": "-180 to 180."},
-            "saturation": {"type": "integer", "description": "-100 to 100."},
-            "lightness": {"type": "integer", "description": "-100 to 100."},
-            "blur": {"type": "integer", "description": "0 to 50."},
-            "crop": {"description": "[x, y, width, height] as fractions (0 to 1) of the "
-                                    "ORIGINAL image, the one view_file gives with "
-                                    "original=true; null removes the crop.",
-                     "anyOf": [{"type": "array", "items": {"type": "number"}},
-                               {"type": "null"}]},
-            "clear_drawings": {"type": "boolean"}}, ["path"]),
-        _mcp_tool("annotate_image", """Draw on an image: arrows, lines, rectangles,
-                  ellipses, freehand strokes and text. The drawings are added to the ones
-                  it has (replace=true drops those first) and can be moved or deleted
-                  later in the editor.""", {
-            "path": ruta, "shapes": formas,
-            "replace": {"type": "boolean"}}, ["path", "shapes"]),
-        _mcp_tool("annotate_video", """Comment and/or draw on one frame of a video. The
-                  time snaps to the frame it falls in; giving a frame that already has an
-                  annotation changes it. delete=true removes the annotation of that
-                  frame.""", {
-            "path": ruta,
-            "time_ms": {"type": "number"},
-            "comment": {"type": "string", "description": "The whole comment of the frame."},
-            "shapes": formas,
-            "replace": {"type": "boolean",
-                        "description": "Drop the drawings the frame already has."},
-            "hold": {"description": "How long it stays on screen: a number of frames "
-                                    "(default 1) or 'next' (until the next annotation).",
-                     "anyOf": [{"type": "integer"}, {"type": "string", "enum": ["next"]}]},
-            "delete": {"type": "boolean"}}, ["path", "time_ms"]),
-        _mcp_tool("delete_video_annotations", """Delete the drawn or commented frames of
-                  a video in one undo step: the ones in 'frames' (their frame numbers,
-                  as list_files or get_file give them), or all of them without it.""", {
-            "path": ruta,
-            "frames": {"type": "array", "items": {"type": "integer"},
-                       "description": "Frame numbers; leave it out to delete them all."}},
-                  ["path"]),
-        _mcp_tool("set_keyframes", """Set the keyframes of a video (the marks on its time
-                  bar), replacing the ones it has. An empty list clears them.""", {
-            "path": ruta,
-            "times_ms": {"type": "array", "items": {"type": "number"}}}, ["path", "times_ms"]),
-        _mcp_tool("undo", "Undo the last change (yours or the user's)."),
-        _mcp_tool("redo", "Redo what was just undone."),
-        # ---- exportar ------------------------------------------------------ #
-        _mcp_tool("export_grades", """Write the grades and comments to a document: .pdf
-                  (with thumbnails), .csv or .docx, chosen by the extension. Without
-                  'paths', the files the grid shows.""", {
-            "destination": {"type": "string"}, "paths": rutas, "overwrite": pisar},
-                  ["destination"]),
-        _mcp_tool("export_pdf", """One PDF with a page per file: the picture with its
-                  edits, the grade and the comment (videos give their annotated
-                  frames).""", {
-            "paths": rutas, "destination": {"type": "string"},
-            "before_after": {"type": "boolean",
-                             "description": "Edited images next to their original."},
-            "overwrite": pisar}, ["paths", "destination"]),
-        _mcp_tool("export_student_pdfs", """One PDF per student folder, named after the
-                  folder, into a directory. Without 'paths', the files the grid
-                  shows.""", {
-            "directory": {"type": "string"}, "paths": rutas,
-            "prefix": {"type": "string"}, "suffix": {"type": "string"},
-            "before_after": {"type": "boolean"}, "overwrite": pisar}, ["directory"]),
-        _mcp_tool("export_image", """Write a copy of an image with its edits and drawings
-                  applied, at full resolution.""", {
-            "path": ruta, "destination": {"type": "string"}, "overwrite": pisar},
-                  ["path", "destination"]),
-        _mcp_tool("export_video", """Write the review of a video: a .pdf with a page per
-                  annotated frame, or a .mp4 copy with the annotations burnt in (this
-                  one takes about as long as the video lasts).""", {
-            "path": ruta, "destination": {"type": "string"}, "overwrite": pisar},
-                  ["path", "destination"]),
-    ]
-
-
-MCP_TOOLS = _mcp_tools()
-MCP_TOOL_NAMES = {t["name"] for t in MCP_TOOLS}
-MCP_READ_ONLY = {t["name"] for t in MCP_TOOLS if t["annotations"]["readOnlyHint"]}
 
 
 class McpError(Exception):
@@ -24095,6 +31420,27 @@ class McpTools:
             quiero = a["graded"] == "graded"
             paths = [p for p in paths
                      if ((win.notes.get(p) or {}).get("grade") is not None) == quiero]
+        if a.get("min_grade") is not None:
+            lo = float(self._number(a["min_grade"], "min_grade", 0, GRADE_MAX))
+            paths = [p for p in paths
+                     if (g := (win.notes.get(p) or {}).get("grade")) is not None
+                     and g >= lo - 1e-9]
+        if a.get("max_grade") is not None:
+            hi = float(self._number(a["max_grade"], "max_grade", 0, GRADE_MAX))
+            paths = [p for p in paths
+                     if (g := (win.notes.get(p) or {}).get("grade")) is not None
+                     and g <= hi + 1e-9]
+        if a.get("has_comment") is not None:
+            quiere_com = bool(a["has_comment"])
+            paths = [p for p in paths
+                     if bool(((win.notes.get(p) or {}).get("comment") or "").strip()) == quiere_com]
+        if isinstance(a.get("comment_search"), str) and a["comment_search"].strip():
+            cterms = search_terms(a["comment_search"])
+            paths = [p for p in paths
+                     if (com := fold_text((win.notes.get(p) or {}).get("comment") or ""))
+                     and all(t in com for t in cterms)]
+        if a.get("edited_only"):
+            paths = [p for p in paths if win.is_edited(p)]
         if a.get("kind") in ("image", "video", "audio", "empty"):
             paths = [p for p in paths if file_kind(p) == a["kind"]]
         desde = max(0, int(a.get("offset") or 0))
@@ -24268,6 +31614,53 @@ class McpTools:
                                  **({"tag": f["tag"]} if f.get("tag") else {}))
                             for f in banco.phrases]}
 
+    def t_add_phrase(self, a):
+        store = self.win.bank_store
+        titulo = str(a.get("title") or "").strip()
+        texto = a.get("text")
+        if texto is None:
+            texto = ""
+        elif not isinstance(texto, str):
+            raise McpError("'text' must be a string.")
+        if not titulo and not texto.strip():
+            raise McpError("Give 'text' (or 'title') for the phrase.")
+        categoria = str(a.get("category") or "").strip()
+        raw_col = a.get("color")
+        if raw_col is None or str(raw_col).strip() == "":
+            color_key = "white"
+        else:
+            c_low = str(raw_col).strip().lower()
+            por_nombre = {n.lower(): k for k, n, _bg, _b in BANK_COLORS}
+            por_nombre["gray"] = "gray"
+            if c_low in BANK_COLOR:
+                color_key = c_low
+            elif c_low in por_nombre:
+                color_key = por_nombre[c_low]
+            else:
+                raise McpError("Unknown phrase colour %r. Valid: %s." % (
+                    raw_col, ", ".join(BANK_COLOR)))
+        col = a.get("column", 1)
+        if isinstance(col, bool) or col not in (1, 2):
+            raise McpError("'column' must be 1 or 2.")
+        if a.get("bank"):
+            idx = store.index_of(str(a["bank"]))
+            if idx is None:
+                raise McpError("There is no phrase bank named %r. Available: %s." % (
+                    a["bank"], ", ".join(store.names())))
+        else:
+            idx = store.current
+        frase = clean_phrase({"plano": titulo, "texto": texto, "tag": categoria,
+                              "col": int(col), "color": color_key})
+        if frase is None:
+            raise McpError("Could not build a valid phrase.")
+        store.banks[idx]["phrases"].append(frase)
+        store._done()
+        return {"bank": store.banks[idx]["name"],
+                "phrase": {"title": frase["plano"], "text": frase["texto"],
+                           "category": frase["tag"], "color": frase["color"],
+                           "column": frase["col"]},
+                "total_phrases": len(store.banks[idx]["phrases"])}
+
     def t_get_marking_time(self, a):
         win = self.win
         datos = time_dataset(folder_groups(sorted(win.times), win.folders), win.times, win.notes)
@@ -24281,6 +31674,171 @@ class McpTools:
                               "files": [{"path": f["path"], "seconds": f["seconds"],
                                          "grade": f["grade"]} for f in d["files"]]}
                              for d in datos]}
+
+    def t_get_class_stats(self, a):
+        win = self.win
+        win.commit_note()
+        if a.get("folder"):
+            f = self._folder(a["folder"])
+            paths = [p for p in sorted(scan_folder(f, True, win.exts) + win.empties_in(f),
+                                       key=lambda p: (natural_key(os.path.dirname(p)),
+                                                      natural_key(file_name(p))))
+                     if p not in win.removed]
+            raices = [f]
+        else:
+            paths = [p for p in win.model.paths() if p not in win.removed]
+            raices = win.selected_folders() or win.folders or []
+        grupos = folder_groups(paths, raices)
+        st = class_statistics(
+            paths, win.notes, grupos,
+            folder_grades=win.folder_grades,
+            folder_comments=win.folder_comments,
+            rubric_marks=win.rubric_marks,
+            rubrics=win.rubric_store,
+        )
+        if not a.get("include_students"):
+            st = dict(st)
+            st.pop("student_rows", None)
+        return st
+
+    def _vfolder(self, valor, que: str = "id") -> dict:
+        if not isinstance(valor, str) or not valor.strip():
+            raise McpError("'%s' must be a virtual folder id or name." % que)
+        v = valor.strip()
+        vf = find_vfolder(self.win.virtual_folders, v)
+        if vf is not None:
+            return vf
+        iguales = [x for x, _d in iter_vfolders(self.win.virtual_folders)
+                   if x["name"].lower() == v.lower()]
+        if len(iguales) == 1:
+            return iguales[0]
+        if len(iguales) > 1:
+            raise McpError("More than one virtual folder is named %r: pass its id." % v)
+        raise McpError("There is no virtual folder %r; list_virtual_folders shows them." % v)
+
+    @staticmethod
+    def _vfolder_dict(vf: dict) -> dict:
+        items = []
+        for it in vf.get("items") or []:
+            if isinstance(it, dict):
+                items.append(McpTools._vfolder_dict(it))
+            elif isinstance(it, str):
+                items.append(it)
+        return {
+            "id": vf["id"],
+            "name": vf["name"],
+            "color": vf.get("color") or "",
+            "items": items,
+            "real_folders": vfolder_real_folders(vf),
+        }
+
+    def t_list_virtual_folders(self, a):
+        return {"virtual_folders": [self._vfolder_dict(vf)
+                                    for vf in self.win.virtual_folders]}
+
+    def t_manage_virtual_folder(self, a):
+        win = self.win
+        action = a.get("action")
+        validas = ("create", "rename", "delete", "add_folders", "remove_folders", "set_color")
+        if action not in validas:
+            raise McpError("'action' must be one of: %s." % ", ".join(validas))
+        win.commit_note()
+
+        if action == "create":
+            nombre = a.get("name").strip() if isinstance(a.get("name"), str) else ""
+            if not nombre:
+                raise McpError("'name' is required to create a virtual folder.")
+            col = None
+            if a.get("color") is not None and str(a["color"]).strip():
+                c = QColor(str(a["color"]).strip())
+                if not c.isValid():
+                    raise McpError("Not a colour: %r" % (a["color"],))
+                col = c.name()
+            parent_id = self._vfolder(a["parent"], "parent")["id"] if a.get("parent") else None
+            iniciales = None
+            if a.get("paths"):
+                raw_ps = [a["paths"]] if isinstance(a["paths"], str) else a["paths"]
+                if not isinstance(raw_ps, list):
+                    raise McpError("'paths' must be a list of folder paths.")
+                iniciales = [self._p(x, "paths") for x in raw_ps]
+                fuera = [f for f in iniciales if f not in win.folders]
+                if fuera:
+                    raise McpError("Not a top-level library folder (add_folders adds it): %s"
+                                   % ", ".join(fuera))
+            vf = win.create_virtual_folder(nombre, color=col, parent_id=parent_id,
+                                           initial_folders=iniciales)
+            return {"action": "create", "virtual_folder": self._vfolder_dict(vf)}
+
+        vf = self._vfolder(a.get("id"))
+        vid = vf["id"]
+
+        if action == "rename":
+            nuevo = a.get("name").strip() if isinstance(a.get("name"), str) else ""
+            if not nuevo:
+                raise McpError("'name' is required to rename a virtual folder.")
+            win.rename_virtual_folder(vid, nuevo)
+            return {"action": "rename", "id": vid, "name": vf["name"]}
+
+        if action == "delete":
+            nombre = vf["name"]
+            win.delete_virtual_folders([vid])
+            return {"action": "delete", "deleted": vid, "name": nombre}
+
+        if action == "set_color":
+            if "color" not in a or a["color"] is None:
+                raise McpError("'color' is required (use '' to clear).")
+            raw_col = str(a["color"]).strip()
+            if raw_col and not QColor(raw_col).isValid():
+                raise McpError("Not a colour: %r" % (a["color"],))
+            win.set_folder_color([vid], raw_col)
+            return {"action": "set_color", "id": vid, "color": vf.get("color") or ""}
+
+        raw_ps = a.get("paths")
+        if isinstance(raw_ps, str):
+            raw_ps = [raw_ps]
+        if not isinstance(raw_ps, list) or not raw_ps:
+            raise McpError("'paths' must be a non-empty list of folders.")
+
+        if action == "add_folders":
+            claves = []
+            hay_vf = False
+            for x in raw_ps:
+                if not isinstance(x, str) or not x.strip():
+                    raise McpError("Each entry in 'paths' must be a folder path or virtual folder id.")
+                xs = x.strip()
+                if is_virtual_folder(xs):
+                    otro = self._vfolder(xs, "paths")
+                    if vfolder_contains(otro, vid):
+                        raise McpError("Cannot put '%s' inside itself." % otro["name"])
+                    claves.append(otro["id"])
+                    hay_vf = True
+                else:
+                    p = self._p(xs, "paths")
+                    if p not in win.folders and not os.path.isdir(p):
+                        raise McpError("Not a library folder or directory: %s" % p)
+                    claves.append(p)
+            if not hay_vf:
+                win.add_folders_into(claves, vid)
+            else:
+                for p in [k for k in claves if not is_virtual_folder(k) and k not in win.folders]:
+                    win.folders.append(p)
+                win.reorder_folders(claves, vid, "on")
+            return {"action": "add_folders", "id": vid,
+                    "virtual_folder": self._vfolder_dict(vf)}
+
+        # action == "remove_folders"
+        claves = []
+        for x in raw_ps:
+            if not isinstance(x, str) or not x.strip():
+                raise McpError("Each entry in 'paths' must be a folder path or virtual folder id.")
+            xs = x.strip()
+            claves.append(xs if is_virtual_folder(xs) else self._p(xs, "paths"))
+        dentro = [k for k in dict.fromkeys(claves) if k != vid and vfolder_contains(vf, k)]
+        if not dentro:
+            raise McpError("None of those folders is inside virtual folder '%s'." % vf["name"])
+        win.move_to_virtual_folder(dentro, None)
+        return {"action": "remove_folders", "id": vid, "removed": dentro,
+                "virtual_folder": self._vfolder_dict(vf)}
 
     # ---------------- moverse por la ventana ------------------------------ #
     def t_show(self, a):
@@ -24352,13 +31910,31 @@ class McpTools:
         if a.get("stop"):
             win.clear_marks()
             return "Comparison ended."
+        modo = a.get("mode")
+        if modo is not None and modo not in dict(COMPARE_MODES):
+            raise McpError("'mode' must be 'overlay', 'side' or 'wipe'.")
+        op = None
+        if "opacity" in a and a["opacity"] is not None:
+            op = int(round(self._number(a["opacity"], "opacity", 0, 100)))
+        if a.get("a") is None and a.get("b") is None and win.preview.comparing \
+                and (modo is not None or op is not None):
+            if op is not None:
+                win.preview.sld_opacity.setValue(op)
+            if modo is not None:
+                win.preview.set_compare_mode(modo)
+            return "Updated comparison (%s, %d %%)." % (
+                win.preview.compare_mode, win.preview.sld_opacity.value())
         pa, pb = self._image(a.get("a"), "a"), self._image(a.get("b"), "b")
         if pa == pb:
             raise McpError("A and B are the same file.")
+        if op is not None:
+            win.preview.sld_opacity.setValue(op)
+        if modo is not None:
+            win.preview.set_compare_mode(modo)
         win.mark_a, win.mark_b = pa, pb
         win.update_marks(compare=True)
-        return "Comparing A (%s) and B (%s) in the preview." % (os.path.basename(pa),
-                                                             os.path.basename(pb))
+        return "Comparing A (%s) and B (%s) in the preview (%s)." % (
+            os.path.basename(pa), os.path.basename(pb), win.preview.compare_mode)
 
     def t_set_options(self, a):
         win = self.win
@@ -24522,6 +32098,52 @@ class McpTools:
             "assigned": [{"folder": f, "rubric": win.rubric_store.get(x["rubric"])["name"],
                           "scope": x["scope"]} for f, x in win.folder_rubrics.items()
                          if win.rubric_store.get(x["rubric"]) is not None]}
+
+    def t_create_rubric(self, a):
+        win = self.win
+        nombre = a.get("name").strip() if isinstance(a.get("name"), str) else ""
+        if not nombre:
+            raise McpError("'name' is required.")
+        raw_crits = a.get("criteria")
+        if not isinstance(raw_crits, list) or not raw_crits:
+            raise McpError("'criteria' must be a non-empty list of criteria.")
+        criterios = []
+        for idx, c in enumerate(raw_crits, 1):
+            if not isinstance(c, dict):
+                raise McpError("Criterion %d must be an object." % idx)
+            cnombre = c.get("name").strip() if isinstance(c.get("name"), str) else ""
+            if not cnombre:
+                raise McpError("Criterion %d is missing 'name'." % idx)
+            raw_levels = c.get("levels")
+            if not isinstance(raw_levels, list) or not raw_levels:
+                raise McpError("Criterion '%s' must have a non-empty 'levels' list." % cnombre)
+            niveles = []
+            for j, l in enumerate(raw_levels, 1):
+                if not isinstance(l, dict):
+                    raise McpError("Level %d of '%s' must be an object." % (j, cnombre))
+                lnombre = str(l.get("name") or "").strip()
+                pts = self._number(l.get("points"), "points", 0, 10 ** 6)
+                desc = l.get("description") if "description" in l else l.get("text")
+                niveles.append({"name": lnombre, "points": float(pts),
+                                "text": str(desc or "")})
+            crit_d = {"name": cnombre, "description": str(c.get("description") or ""),
+                      "levels": niveles}
+            if "weight" in c and c["weight"] is not None:
+                crit_d["weight"] = float(self._number(c["weight"], "weight", 0.0001, 10 ** 6))
+            criterios.append(crit_d)
+        try:
+            rub = win.rubric_store.put({"name": nombre, "criteria": criterios})
+        except ValueError as e:
+            raise McpError("Could not create the rubric: %s" % e)
+        return {"rubric": {
+            "id": rub["id"], "name": rub["name"],
+            "criteria": [
+                {"id": c["id"], "name": c["name"], "weight": c["weight"],
+                 **({"description": c["description"]} if c["description"] else {}),
+                 "levels": [{"id": l["id"], "name": l["name"], "points": l["points"],
+                             **({"descriptor": l["text"]} if l["text"] else {})}
+                            for l in c["levels"]]}
+                for c in rub["criteria"]]}}
 
     def t_assign_rubric(self, a):
         win = self.win
@@ -24821,6 +32443,18 @@ class McpTools:
         win.set_edit(p, e)
         return {"drawings": len(e["draw"]), "added": len(nuevas)}
 
+    def t_copy_edit(self, a):
+        win = self.win
+        src = self._image(a.get("source"), "source")
+        targets = [self._image(p, "targets") for p in self._files(a, "targets")]
+        mode = a.get("mode") or "all"
+        if mode not in ("all", "adjust", "geometry"):
+            raise McpError("'mode' must be 'all', 'adjust' or 'geometry'.")
+        if not win.copy_edit(src):
+            raise McpError("Source image has no edits to copy: %s" % src)
+        changed = win.paste_edit(targets, mode=mode)
+        return {"source": src, "targets": targets, "mode": mode, "changed": changed}
+
     def _video_changed(self, path: str):
         pv = self.win.preview
         if pv.showing_video and pv.loaded_path == path:
@@ -24967,7 +32601,8 @@ class McpTools:
             raise McpError("None of those files is on the disk.")
         try:
             win.write_selection_pdf(paths, destino, before_after=bool(a.get("before_after")),
-                                    labels=tuple(win.pdf_before_after["labels"]))
+                                    labels=tuple(win.pdf_before_after["labels"]),
+                                    compact=bool(a.get("compact")))
         except OSError as e:
             raise McpError("Could not write the PDF: %s" % e)
         return {"written": destino, "files": len(paths)}
@@ -24992,7 +32627,8 @@ class McpTools:
         try:
             hechos = win.write_folder_pdfs(plan, carpeta,
                                            before_after=bool(a.get("before_after")),
-                                           labels=tuple(win.pdf_before_after["labels"]))
+                                           labels=tuple(win.pdf_before_after["labels"]),
+                                           compact=bool(a.get("compact")))
         except OSError as e:
             raise McpError("Could not write the PDFs: %s" % e)
         return {"written": hechos}
@@ -25024,17 +32660,55 @@ class McpTools:
             raise McpError("Could not write the video: %s" % (texto or "unknown reason"))
         return {"written": destino}
 
+    def t_export_marking_time(self, a):
+        win = self.win
+        destino = self._dest(a, (".csv", ".md", ".json"))
+        ext = os.path.splitext(destino)[1].lower()
+        kind = a.get("kind") or "summary"
+        if kind not in ("summary", "sessions"):
+            raise McpError("'kind' must be 'summary' or 'sessions'.")
+        win.tracker.flush()
+        paths = sorted((p for p, t in win.times.items() if time_total(t) > 0), key=natural_key)
+        grupos = sorted(folder_groups(paths, win.folders or []),
+                        key=lambda g: natural_key(os.path.basename(g[0])))
+        datos = time_dataset(grupos, win.times, win.notes)
+        try:
+            if ext == ".csv":
+                if kind == "sessions":
+                    write_time_sessions_csv(datos, destino)
+                else:
+                    write_time_summary_csv(datos, destino)
+            elif ext == ".json":
+                write_time_json(datos, destino)
+            else:
+                nombres = [os.path.basename(os.path.normpath(f)) for f in win.folders]
+                titulo = (", ".join(nombres[:3])
+                          + (" +%d" % (len(nombres) - 3) if len(nombres) > 3 else "")
+                          or APP_NAME)
+                Path(destino).write_text(time_markdown(datos, titulo), encoding="utf-8")
+        except OSError as e:
+            raise McpError("Could not write the marking time file: %s" % e)
+        return {"written": destino, "format": ext.lstrip("."),
+                "kind": kind if ext == ".csv" else ext.lstrip("."),
+                "students": len(datos), "total_seconds": sum(d["seconds"] for d in datos)}
 
-def mcp_socket_name() -> str:
-    """Donde escucha esta copia de DriloBoard: un nombre por carpeta de datos,
-    asi dos copias (la del Dock y la del USB) no se pisan."""
-    marca = hashlib.sha1(str(DATA_DIR).encode("utf-8")).hexdigest()[:12]
-    if sys.platform.startswith("win"):
-        return "\\\\.\\pipe\\driloboard-%s" % marca
-    ruta = os.path.join(tempfile.gettempdir(), "driloboard-%s.sock" % marca)
-    if len(ruta.encode("utf-8")) > 100:         # un socket de Unix no admite rutas largas
-        ruta = "/tmp/driloboard-%d-%s.sock" % (os.getuid(), marca)
-    return ruta
+    def t_export_library(self, a):
+        win = self.win
+        destino = self._dest(a, (LIB_EXT,))
+        win.commit_note()
+        win._commit_panel()
+        datos = win.build_library_export()
+        try:
+            with open(destino, "w", encoding="utf-8") as f:
+                json.dump(datos, f, indent=1, ensure_ascii=False)
+        except OSError as e:
+            raise McpError("Could not write the library file: %s" % e)
+        return {"written": destino,
+                "folders": len(win.folders),
+                "categories": len(list(iter_cats(win.categories))),
+                "edited": len(win.edits),
+                "graded_or_commented": len(win.notes),
+                "root": datos.get("raiz") or ""}
 
 
 class McpServer(QObject):
@@ -25182,245 +32856,6 @@ class McpServer(QObject):
                          + [_mcp_image_block(i) for i in imagenes], "isError": False}
         self.changed.emit()
         return resultado
-
-
-def mcp_text(texto: str, error: bool = False) -> dict:
-    return {"content": [{"type": "text", "text": texto}], "isError": error}
-
-
-# ---- el puente: `DriloBoard --mcp`, sin ventana y sin Qt ------------------- #
-class _McpWire:
-    """Un socket de Unix o una tuberia con nombre de Windows, leidos por lineas."""
-
-    def __init__(self, direccion: str):
-        self._sock = self._pipe = None
-        self._resto = b""
-        if sys.platform.startswith("win"):
-            self._pipe = open(direccion, "r+b", buffering=0)
-        else:
-            self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            try:
-                self._sock.connect(direccion)
-            except OSError:
-                self._sock.close()
-                raise
-
-    def send(self, datos: bytes):
-        if self._sock is not None:
-            self._sock.sendall(datos)
-        else:
-            self._pipe.write(datos)
-
-    def readline(self) -> bytes:
-        while b"\n" not in self._resto:
-            trozo = self._sock.recv(1 << 16) if self._sock is not None \
-                else self._pipe.read(1 << 16)
-            if not trozo:
-                raise OSError("DriloBoard closed the connection")
-            self._resto += trozo
-        linea, _sep, self._resto = self._resto.partition(b"\n")
-        return linea
-
-    def close(self):
-        for c in (self._sock, self._pipe):
-            try:
-                if c is not None:
-                    c.close()
-            except OSError:
-                pass
-
-
-def mcp_address() -> str:
-    """Donde escucha la app: lo que ella dejo apuntado o, si no, lo calculado."""
-    try:
-        d = json.loads(MCP_FILE.read_text(encoding="utf-8"))
-        if isinstance(d, dict) and isinstance(d.get("socket"), str) and d["socket"]:
-            return d["socket"]
-    except (OSError, ValueError):
-        pass
-    return mcp_socket_name()
-
-
-def mcp_alive(direccion: str) -> bool:
-    try:
-        _McpWire(direccion).close()
-        return True
-    except OSError:
-        return False
-
-
-def mcp_command() -> list[str]:
-    """La orden que arranca el puente con ESTA copia de DriloBoard."""
-    if getattr(sys, "frozen", False):
-        return [sys.executable, "--mcp"]
-    return [sys.executable, os.path.abspath(__file__), "--mcp"]
-
-
-def mcp_launch_app():
-    """Abre DriloBoard (sin heredar la entrada ni la salida del puente, que son
-    el canal de MCP)."""
-    if getattr(sys, "frozen", False):
-        exe = Path(sys.executable).resolve()
-        if MAC and exe.parent.name == "MacOS" and exe.parents[2].suffix == ".app":
-            args = ["open", str(exe.parents[2])]        # como desde el Finder
-        else:
-            args = [str(exe)]
-    else:
-        args = [sys.executable, os.path.abspath(__file__)]
-    extra = {"creationflags": 0x00000008 | 0x00000200} if sys.platform.startswith("win") \
-        else {"start_new_session": True}        # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-    subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, close_fds=True, **extra)
-
-
-class McpLink:
-    """El puente hablando con la app: la abre si no esta y reconecta si la
-    cierran y la vuelven a abrir."""
-
-    def __init__(self, direccion: str | None = None, launch=mcp_launch_app,
-                 espera_s: float = MCP_LAUNCH_WAIT_S):
-        self._fija = direccion                  # las pruebas dan la suya
-        self._launch = launch
-        self._espera = espera_s
-        self._wire: _McpWire | None = None
-        self._n = 0
-
-    def _connect(self):
-        if self._wire is not None:
-            return
-        try:
-            self._wire = _McpWire(self._fija or mcp_address())
-            return
-        except OSError:
-            pass
-        if self._launch is None:
-            raise OSError("DriloBoard is not open")
-        self._launch()
-        limite = time.time() + self._espera
-        while time.time() < limite:
-            time.sleep(0.25)
-            try:
-                self._wire = _McpWire(self._fija or mcp_address())
-                return
-            except OSError:
-                continue
-        raise OSError("DriloBoard did not answer in %d seconds (if its window is already "
-                      "open it may be an older copy, or a second window: close it and try "
-                      "again)" % self._espera)
-
-    def close(self):
-        if self._wire is not None:
-            self._wire.close()
-            self._wire = None
-
-    def call(self, nombre: str, args: dict) -> dict:
-        self._n += 1
-        pedido = (json.dumps({"id": self._n, "tool": nombre, "arguments": args})
-                  + "\n").encode("utf-8")
-        for intento in (0, 1):
-            try:
-                self._connect()
-                self._wire.send(pedido)
-                break
-            except OSError as e:
-                # la app se cerro desde la ultima llamada: se vuelve a conectar
-                # (abriendola) una vez. Aun no le habia llegado nada: no se repite nada
-                self.close()
-                if intento:
-                    return mcp_text("Could not reach DriloBoard: %s." % e, True)
-        try:
-            return json.loads(self._wire.readline().decode("utf-8"))["result"]
-        except (OSError, ValueError, KeyError) as e:
-            self.close()
-            return mcp_text("DriloBoard went away before answering (%s). The change may or "
-                            "may not have been made: check with get_status." % e, True)
-
-
-def mcp_handle(msg, link: McpLink) -> dict | None:
-    """Un mensaje JSON-RPC de MCP -> su respuesta (None si no lleva)."""
-    if not isinstance(msg, dict) or not isinstance(msg.get("method"), str):
-        return None                             # una respuesta del cliente: nada que hacer
-    if "id" not in msg:
-        return None                             # un aviso (notifications/initialized...)
-    ident, metodo = msg["id"], msg["method"]
-    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-
-    def ok(resultado):
-        return {"jsonrpc": "2.0", "id": ident, "result": resultado}
-
-    def mal(codigo, texto):
-        return {"jsonrpc": "2.0", "id": ident, "error": {"code": codigo, "message": texto}}
-    if metodo == "initialize":
-        pedida = params.get("protocolVersion")
-        return ok({"protocolVersion": pedida if pedida in MCP_PROTOCOLS else MCP_PROTOCOLS[0],
-                   "capabilities": {"tools": {"listChanged": False}},
-                   "serverInfo": {"name": "driloboard", "title": APP_NAME, "version": VERSION},
-                   "instructions": MCP_INSTRUCTIONS})
-    if metodo == "ping":
-        return ok({})
-    if metodo == "tools/list":
-        return ok({"tools": MCP_TOOLS})
-    if metodo == "tools/call":
-        nombre = params.get("name")
-        if nombre not in MCP_TOOL_NAMES:
-            return mal(-32602, "Unknown tool: %s" % nombre)
-        args = params.get("arguments")
-        return ok(link.call(nombre, args if isinstance(args, dict) else {}))
-    return mal(-32601, "Method not found: %s" % metodo)
-
-
-def mcp_bridge() -> int:
-    """`DriloBoard --mcp`: servidor MCP por la entrada y la salida estandar,
-    un mensaje JSON por linea. Lo arranca el cliente de IA, no el usuario."""
-    try:
-        entrada = sys.stdin.buffer if sys.stdin is not None else os.fdopen(0, "rb")
-        salida = sys.stdout.buffer if sys.stdout is not None else os.fdopen(1, "wb")
-    except OSError:
-        return 1                                # sin entrada ni salida no hay con quien hablar
-    link = McpLink()
-
-    def manda(obj):
-        salida.write((json.dumps(obj) + "\n").encode("utf-8"))
-        salida.flush()
-    try:
-        for cruda in iter(entrada.readline, b""):
-            linea = cruda.strip()
-            if not linea:
-                continue
-            try:
-                msg = json.loads(linea.decode("utf-8"))
-            except ValueError:
-                manda({"jsonrpc": "2.0", "id": None,
-                       "error": {"code": -32700, "message": "Parse error"}})
-                continue
-            if isinstance(msg, list):           # un lote (protocolo 2025-03-26)
-                respuestas = [r for r in (mcp_handle(m, link) for m in msg) if r is not None]
-                if respuestas:
-                    manda(respuestas)
-                continue
-            respuesta = mcp_handle(msg, link)
-            if respuesta is not None:
-                manda(respuesta)
-    except (BrokenPipeError, KeyboardInterrupt):
-        pass
-    finally:
-        link.close()
-    return 0
-
-
-def mcp_config_text() -> str:
-    """Lo que se pega en la configuracion de un cliente de IA."""
-    orden = mcp_command()
-    return ('{\n  "mcpServers": {\n    "driloboard": {\n      "command": %s,\n'
-            '      "args": %s\n    }\n  }\n}' % (json.dumps(orden[0]), json.dumps(orden[1:])))
-
-
-def mcp_shell_text() -> str:
-    orden = mcp_command()
-    if sys.platform.startswith("win"):
-        return subprocess.list2cmdline(orden)
-    import shlex
-    return " ".join(shlex.quote(x) for x in orden)
 
 
 class McpDialog(QDialog):
@@ -25614,8 +33049,8 @@ def relaunch():
 
 
 def main():
-    if "--mcp" in sys.argv:                 # el puente de MCP: sin ventana, antes de Qt
-        sys.exit(mcp_bridge())
+    if "--mcp" in sys.argv[1:]:            # respaldo si alguien llama a main() directamente
+        return mcp_bridge()
     sys.excepthook = log_errors
     # el factor de escala solo vale antes de crear la aplicacion; lo que ya
     # venga puesto en el entorno manda

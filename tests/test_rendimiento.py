@@ -143,7 +143,9 @@ esperar(lambda: not modelo._pending)
 
 # ---- 3. la cache de disco se limpia ---------------------------------------- #
 print("\n3. CACHE EN DISCO")
-cuenta = lambda: len(list(visor.CACHE_DIR.glob("*.png")))
+archivos_cache = lambda: [f for ext in ("*.png", "*.jpg")
+                          for f in visor.CACHE_DIR.glob(ext)]
+cuenta = lambda: len(archivos_cache())
 
 # 3a. editar tira la miniatura de la receta anterior
 shutil.rmtree(visor.CACHE_DIR, ignore_errors=True)
@@ -186,13 +188,13 @@ for i in range(40):                          # basura vieja, de mentira
     f.write_bytes(b"\x89PNG" + b"0" * 60000)
     os.utime(f, (1, 1))                      # con fecha antigua
 antes = cuenta()
-tope_mb = max(1, int(sum(f.stat().st_size for f in visor.CACHE_DIR.glob("*.png"))
+tope_mb = max(1, int(sum(f.stat().st_size for f in archivos_cache())
                     / 1024 / 1024 / 3))
 borrados, liberado = visor.prune_cache(tope_mb)
 print("   poda con tope de %d MB: %d archivos borrados, %.1f MB liberados"
       % (tope_mb, borrados, liberado / 1024 / 1024))
 assert borrados > 0, "la poda no borro nada"
-queda = sum(f.stat().st_size for f in visor.CACHE_DIR.glob("*.png")) / 1024 / 1024
+queda = sum(f.stat().st_size for f in archivos_cache()) / 1024 / 1024
 assert queda <= tope_mb, "se quedo por encima del tope: %.1f MB" % queda
 # borra lo viejo, no lo recien usado
 viejos = len(list(visor.CACHE_DIR.glob("viejo*.png")))

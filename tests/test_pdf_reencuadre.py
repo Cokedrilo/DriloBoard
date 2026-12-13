@@ -132,11 +132,11 @@ grande = QImage(5000, 2500, QImage.Format.Format_RGB32)
 grande.fill(QColor("#336699"))
 grande.save(str(TMP / "grande.png"))
 assert max(visor.pdf_page_image(str(TMP / "grande.png"), None).size().toTuple()) == visor.PDF_IMG_MAX
-# un comentario larguisimo no rompe la pagina
+# un comentario larguisimo continua en paginas siguientes sin truncarse
 w.notes[p2] = {"grade": 10, "comment": "texto largo " * 3000}
 largo = TMP / "largo.pdf"
 w.write_selection_pdf([p2], str(largo))
-assert paginas(largo) == 1
+assert paginas(largo) > 1
 # las imagenes originales no se tocan
 assert antes == {p: (os.stat(p).st_size, os.stat(p).st_mtime) for p in paths}
 print("   3 imagenes = 3 paginas; con y sin nota/comentario; la edicion va aplicada")

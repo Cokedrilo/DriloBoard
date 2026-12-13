@@ -220,12 +220,14 @@ assert w.chk_images.isVisible() and w.lbl_count.text() == "1 empty"
 print("   ok")
 
 print("7. LA VENTANA ESTRECHA: LA CABECERA SE PARTE Y NO OBLIGA A ENSANCHARLA")
+w.resize(2000, 800)                 # ancha de sobra tambien con la letra de Windows
+app.processEvents()
 assert not w.header_row.partida()
 w.resize(w.minimumSizeHint().width(), 700)
 app.processEvents()
 assert w.header_row.partida()
 assert all(c.isVisible() and c.width() >= c.sizeHint().width() for c in casillas)
-w.resize(1300, 800)
+w.resize(2000, 800)
 app.processEvents()
 assert not w.header_row.partida()
 print("   ok")

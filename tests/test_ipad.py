@@ -382,7 +382,7 @@ ruta = TMP / "lamina.png"
 assert lamina.save(str(ruta))
 poner(touch="on")
 d = visor.EditorDialog(str(ruta), None)
-d.resize(1000, 800)
+d.resize(1000, 1000)      # alto de sobra: la letra de Windows es mas alta
 d.show()
 pasos(6)
 assert visor.touch_on(d.view)

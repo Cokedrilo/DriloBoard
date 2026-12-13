@@ -416,7 +416,7 @@ visor.QMessageBox.information = staticmethod(lambda *a, **k: AVISOS.append(a[2])
 importada = {"name": "Rubric", "criteria": [criterio("Narrativa", 60), criterio("Ritmo", 40)]}
 modo(salida=json.dumps(importada))
 texto = TMP / "Rúbrica corto.txt"
-texto.write_text("Narrativa 60 %\nRitmo 40 %\n", encoding="utf-8")
+texto.write_bytes("Narrativa 60 %\nRitmo 40 %\n".encode("utf-8"))   # \n tambien en Windows
 assert gestor.import_path(str(texto)) and gestor.claude.busy()
 assert gestor.b_cancel.isVisibleTo(gestor) and not gestor.b_import.isEnabled()
 assert espera(lambda: not gestor.claude.busy() and REVISADAS)

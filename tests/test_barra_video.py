@@ -23,6 +23,13 @@ from PySide6.QtWidgets import QApplication, QToolButton
 app = QApplication(sys.argv)
 import driloboard as visor
 
+
+def letra(w) -> float:
+    """El tamano de letra pedido, en px. No el que sale: una letra de mapa de
+    bits (la de Windows sin pantalla) da el mismo a tamanos parecidos."""
+    f = w.font()
+    return f.pixelSize() if f.pixelSize() > 0 else f.pointSizeF() * w.logicalDpiY() / 72
+
 # Las pruebas NUNCA tocan la biblioteca real ni las preferencias de este ordenador.
 visor.STATE_FILE = TMP / "biblioteca_de_pruebas.json"
 visor.UI_SCALE_FILE = TMP / "interfaz.json"
@@ -100,7 +107,7 @@ assert p.b_gif_play.iconSize().width() == p.b_au_play.iconSize().width() == roun
     "las barras del GIF y del sonido, igual"
 assert max(s.width() for s in p.b_play.icon().availableSizes()) >= round(base * 1.2) * 2, \
     "el icono se dibuja a su tamano (y al doble, para Retina): no se estira uno pequeno"
-alto_120, letra_120 = p.b_play.height(), p.lbl_time.fontInfo().pixelSize()
+alto_120, letra_120 = p.b_play.height(), letra(p.lbl_time)
 ancho_vol = p.sld_vol.width()
 print("   icono de %d px (antes %d), boton de %d px" % (round(base * 1.2), base, alto_120))
 
@@ -117,15 +124,18 @@ assert p.b_play.iconSize().width() == base and p.video_row.styleSheet() == "", \
     "al 100 % queda como estaba antes"
 assert espera(lambda: p.b_play.height() < alto_120), "los botones encogen sin reiniciar"
 alto_100 = p.b_play.height()
-assert p.lbl_time.fontInfo().pixelSize() < letra_120 and p.sld_vol.width() < ancho_vol
+# al 100 % no lleva hoja: la letra de siempre, la que sirve de base al 120 %
+assert p.lbl_time.fontInfo().pixelSize() == p._font_base < letra_120, \
+    (p.lbl_time.fontInfo().pixelSize(), p._font_base, letra_120)
+assert p.sld_vol.width() < ancho_vol, (p.sld_vol.width(), ancho_vol)
 w.set_player_size(2.0)
 app.processEvents()
 assert p.b_play.iconSize().width() == base * 2 and guardado()["player_buttons"] == 2.0
 assert espera(lambda: p.b_play.height() >= alto_100 + base - 2), (p.b_play.height(), alto_100)
-assert p.lbl_time.fontInfo().pixelSize() > letra_120, "los rotulos crecen con los botones"
-assert p.lbl_key.fontInfo().pixelSize() == p.lbl_time.fontInfo().pixelSize(), \
+assert letra(p.lbl_time) > letra_120, "los rotulos crecen con los botones"
+assert letra(p.lbl_key) == letra(p.lbl_time), \
     "tambien los que van en negrita"
-assert p.b_annotate.fontInfo().pixelSize() == p.lbl_time.fontInfo().pixelSize()
+assert letra(p.b_annotate) == letra(p.lbl_time)
 assert s.cmb_player.currentData() == 2.0, "Settings sigue lo que hay"
 for _b, n, op in p._onion_ui:
     assert n.height() == 48 and n.width() == 148 and op.width() == 184, (n.size(), op.size())

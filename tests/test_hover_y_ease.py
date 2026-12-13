@@ -197,7 +197,9 @@ assert visor.spline_step_ease(limpio, 10) == (35, 0)
 assert abs(visor.spline_eval_ease(0.25, limpio) - visor.spline_ease(0.25, 70, 35)) < 1e-6
 
 exp = visor.build_export([], [], {}, video_splines={"/tmp/a.mp4": [sp]})
-rec = visor.read_export_splines(exp, exp["raiz"])["/tmp/a.mp4"][0]
+leidas = visor.read_export_splines(exp, exp["raiz"])    # en Windows, \\tmp\\a.mp4
+assert len(leidas) == 1, leidas
+rec = next(iter(leidas.values()))[0]
 assert visor.spline_step_ease(rec, 16) == (80, 80)
 
 # 2c. Flujo interactivo en PreviewPane: los sliders siguen al frame seleccionado

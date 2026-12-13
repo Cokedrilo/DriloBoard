@@ -50,16 +50,15 @@ thumbnail and the preview. That means:
 - Any edit can be undone months later — nothing was destroyed.
 - Deleting a category never deletes a picture.
 
-When you want real edited files, **Export ▸ Images with the edits applied**
-writes copies at full resolution into a folder you choose, and leaves the
-originals alone. **Export ▸ PDF** puts the selected images in a PDF, one per
-page, with the edits applied and, if you tick them, the file name, the grade
-and the comments underneath (long comments continue automatically onto extra
-pages instead of being clipped, and *Smaller file size* compresses images for
-LMS uploads). **Export ▸ One PDF per folder** makes a PDF for
-each student folder in view, named after the folder, with a cover summary for
-the whole-submission grade, general comment and rubric breakdown, and a
-cancellable progress bar. Both can put **the original
+When you want real files, **Export PDF** writes them in one click, without asking
+anything: **one PDF per student**, named `ClassFolder_Student_feedback.pdf`, saved
+in the class folder, with a cover summary for the whole-submission grade, general
+comment and rubric breakdown. The arrow beside it also offers *PDF, one image per
+page* and *Images with the edits applied* (full-resolution copies in
+`ClassFolder_edited`; originals are never touched). The **gear** next to each
+option changes its file name (`{folder}`, `{student}`), where it saves, whether an
+existing PDF is replaced, what goes under each file, and *Smaller file size*.
+Both can put **the original
 next to the edited image**, so the student sees the change. Videos go in too: one
 page per frame you drew on or commented, with the drawing on top and the comment
 below, or the **first and last frame** if the video has no annotations.

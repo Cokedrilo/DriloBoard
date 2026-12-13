@@ -207,6 +207,7 @@ QMessageBox.information = staticmethod(lambda *a, **k: None)
 w.view.clearSelection()
 w.view.selectionModel().select(w.model.index(fila),
                                w.view.selectionModel().SelectionFlag.Select)
+w.export_opts["images"] = {"where": "custom", "dest": str(destino)}
 w.export_selected()
 copia = destino / "animacion.gif"
 assert copia.exists(), list(destino.iterdir())

@@ -142,7 +142,7 @@ assert antes == {p: (os.stat(p).st_size, os.stat(p).st_mtime) for p in paths}
 print("   3 imagenes = 3 paginas; con y sin nota/comentario; la edicion va aplicada")
 
 print("\n4. MENU DEL BOTON EXPORT")
-acciones = [a.text() for a in w.b_export.menu().actions()]
+acciones = [a.text() for a in w.b_export_more.menu().actions()]
 assert any("PDF" in a for a in acciones) and any("edits applied" in a for a in acciones), acciones
 print("   Export tiene las dos salidas")
 

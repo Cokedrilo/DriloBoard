@@ -36,7 +36,7 @@ from collections import OrderedDict, deque
 from pathlib import Path
 
 APP_NAME = "DriloBoard"
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 MAC = sys.platform == "darwin"
 
 
@@ -5475,6 +5475,68 @@ def folder_pdf_names(carpetas: list[str], prefijo: str = "", sufijo: str = "") -
         usados[base.lower()] = n
         out.append(base if n == 1 else "%s (%d)" % (base, n))
     return out
+
+
+# --------------------------------------------------------------------------- #
+#  Exportar en un clic: el nombre y el destino salen de los ajustes (la rueda
+#  junto a cada opcion del menu Export), sin preguntar nada al exportar.
+# --------------------------------------------------------------------------- #
+EXPORT_NAME = "{folder}_{student}_feedback"
+EXPORT_KINDS = {
+    "students": {"where": "folder", "dest": "", "name": EXPORT_NAME, "replace": True},
+    "single": {"where": "folder", "dest": "", "name": EXPORT_NAME, "replace": True},
+    "images": {"where": "folder", "dest": ""},
+}
+# donde se puede guardar cada cosa: (clave, texto del desplegable)
+EXPORT_PLACES = {
+    "students": (("folder", "In the class folder (next to the student folders)"),
+                 ("student", "Inside each student's folder"),
+                 ("custom", "In another folder")),
+    "single": (("folder", "In the class folder (next to the student folders)"),
+               ("student", "Inside the student's folder"),
+               ("custom", "In another folder")),
+    "images": (("folder", "In \u201c<class>_edited\u201d, next to the class folder"),
+               ("custom", "In another folder")),
+}
+
+
+def clean_export_opts(data) -> dict:
+    """Solo lo que se conoce y con su tipo; lo demas se queda por defecto."""
+    out: dict = {}
+    if not isinstance(data, dict):
+        return out
+    for kind in EXPORT_KINDS:
+        d = data.get(kind)
+        if not isinstance(d, dict):
+            continue
+        ok = {k: d[k] for k in ("dest", "name") if isinstance(d.get(k), str)}
+        ok.update({k: d[k] for k in ("replace", "show_name", "show_grade", "show_comment",
+                                     "before_after", "compact") if isinstance(d.get(k), bool)})
+        if d.get("where") in [c for c, _ in EXPORT_PLACES[kind]]:
+            ok["where"] = d["where"]
+        rot = d.get("labels")
+        if isinstance(rot, list) and len(rot) == 2 and all(isinstance(x, str) for x in rot):
+            ok["labels"] = list(rot)
+        out[kind] = ok
+    return out
+
+
+def export_file_name(plantilla: str, carpeta: str, alumno: str) -> str:
+    """{folder} es la carpeta general y {student} la del alumno. Sin alumno (un
+    PDF de varios) no quedan separadores dobles ni sueltos."""
+    n = (plantilla or EXPORT_NAME).replace("{folder}", carpeta).replace("{student}", alumno)
+    if not alumno or not carpeta:
+        n = re.sub(r"([ _-])\1+", r"\1", n).strip(" _-")
+    return safe_file_name(n)
+
+
+def export_folder_parts(grupo: str, grupos: list[str]) -> tuple[str, str]:
+    """(carpeta general, carpeta del alumno o "") de un grupo de folder_groups.
+    Los archivos sueltos de la carpeta de la clase no son de ningun alumno."""
+    g = os.path.normpath(grupo)
+    if any(os.path.normpath(o).startswith(g.rstrip(os.sep) + os.sep) for o in grupos):
+        return g, ""
+    return os.path.dirname(g), g
 
 
 # --------------------------------------------------------------------------- #
@@ -24102,24 +24164,20 @@ folders too. The status bar says what was undone.</li>
 
 <h3>6 · Export and backup</h3>
 <ul>
-<li><i>Export…</i> ▸ <i>Images with the edits applied</i> writes copies at full
-resolution into the folder you choose. Existing files are never overwritten.</li>
-<li><i>Export…</i> ▸ <i>PDF, one image per page</i> (also in the right-click menu)
-puts the selected images, edits applied, in a PDF. Tick what goes under each
-image: the <b>file name</b>, the <b>grade</b> and the <b>comments</b>. Long
-comments continue automatically onto extra pages instead of being cut off. Tick
-<b>Smaller file size (compressed images for LMS)</b> to keep uploads compact. Tick
-<b>The original next to the edited one</b> and every edited file shows both, with
-a label above each (<i>Original</i> / <i>Edited</i>, or write your own), so the
-student sees the change. Selected <b>videos</b> add a page per frame you drew on
-or commented, or their first and last frame if they have no annotations.</li>
-<li><i>Export…</i> ▸ <i>One PDF per folder</i> (also in the right-click menu and in
-<b>Library</b>) makes <b>one PDF for each student</b>: choose the class folder, with a
-subfolder per student, and every subfolder becomes <i>Name of the folder.pdf</i> (add a
-<b>prefix</b> and a <b>suffix</b> in the dialog, e.g. <i>Composition - Ana - Exercise 1.pdf</i>), with
-a cover summary (whole-submission grade, general comment and rubric breakdown when
-present) and everything inside it (submissions in deeper folders included). A
-progress bar lets you cancel midway. With several images selected, only those go in.</li>
+<li><b>Export PDF</b> writes, in one click and without asking anything, <b>one PDF
+for each student</b>, named <i>ClassFolder_Student_feedback.pdf</i> and saved in the
+class folder. Each subfolder of the class is a student; its PDF has a cover summary
+(whole-submission grade, general comment and rubric) and everything inside it. A PDF
+with the same name is replaced. With several files selected, only those go in.</li>
+<li>The arrow beside it lists <i>PDF, one per student</i>, <i>PDF, one image per
+page</i> and <i>Images with the edits applied</i>. They export at once too, what is
+selected or, with nothing selected, what is in view. The copies of the images go to
+<i>ClassFolder_edited</i>, next to the class folder, and never overwrite a file.</li>
+<li>The <b>gear</b> beside each option changes its settings: the file name
+(<i>{folder}</i> and <i>{student}</i>), where to save, whether to replace or keep both,
+what goes under each file (name, grade, comments), <i>The original next to the edited
+one</i> and <i>Smaller file size</i>. They are remembered. <i>Videos</i> in a PDF add a
+page per frame you drew on or commented, or their first and last frame.</li>
 <li><b>Library ▸ Export library…</b> saves the whole classification —
 folders, virtual folders and folder colours, categories, assignments, edits and
 drawings, grades and comments (each student's general comment too), files marked
@@ -25078,6 +25136,7 @@ class MainWindow(QMainWindow):
         self.preview_notes = True                    # barra de nota bajo la vista previa
         self.viewer_notes = True                     # y en la ventana grande
         self.export_dir = ""
+        self.export_opts: dict = {}            # la rueda de cada exportacion
         self._video_export_preset = "high"
         self._undo: list = []
         self._redo: list = []
@@ -25679,15 +25738,30 @@ class MainWindow(QMainWindow):
         themed(self.b_edit, icon="pencil")
         self.b_edit.setToolTip("Crop, flip, rotate, draw, adjust (E)")
         self.b_edit.clicked.connect(self.edit_current)
-        self.b_export = QPushButton("  Export…")
+        self.b_export = QPushButton("  Export PDF")
         themed(self.b_export, std="SP_DialogSaveButton")
-        self.b_export.setToolTip("Save the selected images with their edits applied, "
-                                 "as image files or as a PDF")
-        menu_export = QMenu(self.b_export)
-        menu_export.addAction("Images with the edits applied\u2026", self.export_selected)
-        menu_export.addAction("PDF, one image per page\u2026", self.export_selected_pdf)
-        menu_export.addAction("One PDF per folder (per student)\u2026", self.export_folders_pdf)
-        self.b_export.setMenu(menu_export)
+        self.b_export.setToolTip("One feedback PDF per student, saved in the class folder. "
+                                 "No questions: change it with the gear in the menu beside")
+        self.b_export.clicked.connect(lambda *_: self.export_folders_pdf())
+        self.b_export_more = QPushButton()
+        self.b_export_more.setToolTip("Other exports and their settings")
+        self.b_export_more.setAccessibleName("Export options")
+        self.b_export_more.setFixedWidth(30)
+        self.b_export_more.setStyleSheet("padding-left:4px; padding-right:4px;")
+        menu_export = QMenu(self.b_export_more)
+        self._export_menu_row(menu_export, "PDF, one per student",
+                              self.export_folders_pdf, "students")
+        self._export_menu_row(menu_export, "PDF, one image per page",
+                              self.export_selected_pdf, "single")
+        self._export_menu_row(menu_export, "Images with the edits applied",
+                              self.export_selected, "images")
+        self.b_export_more.setMenu(menu_export)
+        self.box_export = QWidget()
+        caja_export = QHBoxLayout(self.box_export)
+        caja_export.setContentsMargins(0, 0, 0, 0)
+        caja_export.setSpacing(2)
+        caja_export.addWidget(self.b_export)
+        caja_export.addWidget(self.b_export_more)
         self.b_assign = QPushButton("  Assign to selected category")
         themed(self.b_assign, icon="assign")
         self.b_assign.setProperty("primary", True)
@@ -25695,7 +25769,7 @@ class MainWindow(QMainWindow):
         self.button_row = WrapRow(
             [b_all, b_none, 12, self.b_mark_a, self.b_mark_b, self.b_compare,
              self.lbl_marks, 8, self.lbl_avg],
-            [self.b_edit, self.b_export, 12, self.b_assign])
+            [self.b_edit, self.box_export, 12, self.b_assign])
         lay.addWidget(self.button_row)
         self.update_marks()
         return w
@@ -26851,151 +26925,266 @@ class MainWindow(QMainWindow):
             QApplication.restoreOverrideCursor()
         return True
 
-    def pdf_options(self, titulo: str, texto: str, paths: list[str], ejemplo: str | None = None):
-        """Que va debajo de cada imagen. None si se cancela. Con 'ejemplo' (el
-        nombre de un alumno) pide tambien prefijo y sufijo para los nombres."""
-        dlg = QDialog(self)
-        dlg.setWindowTitle(titulo)
-        lay = QVBoxLayout(dlg)
-        lay.addWidget(QLabel(texto))
-        txt_pre = txt_suf = None
-        if ejemplo is not None:
-            caja = QFrame()
-            caja.setFrameShape(QFrame.Shape.StyledPanel)
-            cl = QVBoxLayout(caja)
-            cl.addWidget(QLabel("<b>Name of each PDF</b>"))
-            fila_n = QHBoxLayout()
-            txt_pre = QLineEdit(self.pdf_affixes[0])
-            txt_suf = QLineEdit(self.pdf_affixes[1])
-            txt_pre.setPlaceholderText("Prefix")
-            txt_suf.setPlaceholderText("Suffix")
-            txt_pre.setToolTip("Goes before the student's name, e.g. \u201cComposition - \u201d")
-            txt_suf.setToolTip("Goes after the student's name, e.g. \u201c - Exercise 1\u201d")
-            fila_n.addWidget(txt_pre, 1)
-            fila_n.addWidget(QLabel("+  <i>student</i>  +"))
-            fila_n.addWidget(txt_suf, 1)
-            cl.addLayout(fila_n)
-            vista = QLabel()
-            themed(vista, css="color:%(dim)s;")
-            vista.setTextFormat(Qt.TextFormat.PlainText)
-            cl.addWidget(vista)
+    # ---------------- exportar en un clic --------------------------------- #
+    def export_settings_of(self, kind: str) -> dict:
+        d = dict(EXPORT_KINDS[kind])
+        if kind != "images":
+            d.update(show_name=True, show_grade=True, show_comment=True,
+                     before_after=bool(self.pdf_before_after.get("on")),
+                     labels=list(self.pdf_before_after.get("labels") or BEFORE_AFTER_LABELS),
+                     compact=self.pdf_compact)
+        d.update(self.export_opts.get(kind) or {})
+        return d
 
-            def ver(*_):
-                vista.setText("e.g.  " + folder_pdf_names(
-                    [ejemplo], txt_pre.text(), txt_suf.text())[0] + ".pdf")
-            txt_pre.textChanged.connect(ver)
-            txt_suf.textChanged.connect(ver)
-            ver()
-            lay.addWidget(caja)
-        chk_name = QCheckBox("File name")
-        chk_grade = QCheckBox("Grade")
-        chk_comment = QCheckBox("Comments")
-        chk_name.setChecked(not _blind)
-        chk_name.setEnabled(not _blind)
-        if _blind:
-            chk_name.setToolTip("Blind mode hides the file names")
-        chk_grade.setChecked(self.show_notes)
-        chk_comment.setChecked(self.show_notes)
-        for c in (chk_name, chk_grade, chk_comment):
-            lay.addWidget(c)
-        carpetas_sel = {c for c, _ in folder_groups(paths, self.folders or [])} if paths else set()
-        hay_notas = any(self.notes.get(p) or self.rubric_marks.get(p) for p in paths) or any(
-            c in self.folder_grades or c in self.rubric_marks
-            or (self.folder_comments.get(c) or "").strip() for c in carpetas_sel)
-        if not hay_notas:
-            lay.addWidget(QLabel("<i>None of these files has a grade or a comment.</i>"))
-        # la original junto a la editada, para que el alumno vea el cambio
-        chk_ba = QCheckBox("The original next to the edited one")
-        editadas = sum(1 for p in paths if not is_empty_edit(self.edits.get(p))
-                       or any(a.get("draw") for a in self.reviews_of(p)))
-        chk_ba.setToolTip("Files with edits or drawings show both, side by side or one above "
-                          "the other; the others, as they are")
-        chk_ba.setChecked(bool(self.pdf_before_after.get("on")) and editadas > 0)
-        chk_ba.setEnabled(editadas > 0)
-        lay.addWidget(chk_ba)
-        fila = QHBoxLayout()
-        fila.setContentsMargins(22, 0, 0, 0)
-        rot = list(self.pdf_before_after.get("labels") or BEFORE_AFTER_LABELS)
-        txt_a, txt_b = QLineEdit(rot[0]), QLineEdit(rot[1])
-        for et, txt in (("Labels:", None), (None, txt_a), (None, txt_b)):
-            fila.addWidget(QLabel(et) if et else txt)
-        txt_a.setToolTip("Written above the original")
-        txt_b.setToolTip("Written above the edited one")
-        lay.addLayout(fila)
-        for w in (txt_a, txt_b):
-            w.setEnabled(chk_ba.isChecked())
-            chk_ba.toggled.connect(w.setEnabled)
-        if not editadas:
-            lay.addWidget(QLabel("<i>None of these files has edits or drawings.</i>"))
-        chk_compact = QCheckBox("Smaller file size (compressed images for LMS)")
-        chk_compact.setToolTip("Reduces image resolution and JPEG quality so PDFs upload "
-                               "faster to Moodle, Blackboard, etc.")
-        chk_compact.setChecked(self.pdf_compact)
-        lay.addWidget(chk_compact)
-        botones = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
-                                   | QDialogButtonBox.StandardButton.Cancel)
-        botones.accepted.connect(dlg.accept)
-        botones.rejected.connect(dlg.reject)
-        lay.addWidget(botones)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return None
-        rotulos = (txt_a.text().strip() or BEFORE_AFTER_LABELS[0],
-                   txt_b.text().strip() or BEFORE_AFTER_LABELS[1])
-        if editadas:                            # se recuerda para la proxima vez
-            self.pdf_before_after = {"on": chk_ba.isChecked(), "labels": list(rotulos)}
-            self.touch()
-        if chk_compact.isChecked() != self.pdf_compact:
-            self.pdf_compact = chk_compact.isChecked()
-            self.touch()
-        opciones = {"show_name": chk_name.isChecked(), "show_grade": chk_grade.isChecked(),
-                    "show_comment": chk_comment.isChecked(),
-                    "before_after": chk_ba.isChecked(), "labels": rotulos,
-                    "compact": chk_compact.isChecked()}
-        if txt_pre is not None:                 # el nombre de los PDF, y se recuerda
-            self.pdf_affixes = [txt_pre.text(), txt_suf.text()]
-            self.touch()
-            opciones["prefix"], opciones["suffix"] = self.pdf_affixes
-        return opciones
+    def export_content(self, a: dict) -> dict:
+        """Los ajustes, como opciones de write_selection_pdf."""
+        return {"show_name": a["show_name"] and not _blind,
+                "show_grade": a["show_grade"] and self.show_notes,
+                "show_comment": a["show_comment"] and self.show_notes,
+                "before_after": a["before_after"], "labels": tuple(a["labels"]),
+                "compact": a["compact"]}
+
+    def export_scope(self, minimo: int = 1) -> list[str]:
+        """Lo seleccionado si llega a 'minimo' archivos; si no, lo que se ve."""
+        sel = self.selected_images()
+        if len(sel) < minimo:
+            sel = list(self.model.paths())
+        return [p for p in sel if p not in self.removed]
+
+    def export_groups(self, paths: list[str]) -> list[tuple[str, str, str, list[str]]]:
+        """[(carpeta general, carpeta del alumno o "", carpeta del grupo, archivos)]"""
+        raices = self.selected_folders()
+        todos = [c for c, _ in folder_groups(list(self.model.paths()), raices)]
+        out = []
+        for carpeta, ps in folder_groups(paths, raices):
+            general, alumno = export_folder_parts(carpeta, todos)
+            out.append((general, alumno, carpeta, ps))
+        return out
+
+    def export_target(self, a: dict, general: str, alumno: str) -> str:
+        if a["where"] == "custom" and a["dest"]:
+            return a["dest"]
+        if a["where"] == "student" and alumno:
+            return alumno
+        return general
+
+    def student_export_plan(self) -> list[tuple[str, str, list[str], str]]:
+        """Un PDF por alumno: [(nombre, carpeta del alumno, archivos, destino)]."""
+        a = self.export_settings_of("students")
+        usados: set = set()
+        plan = []
+        for general, alumno, carpeta, ps in self.export_groups(self.export_scope(2)):
+            nombre = export_file_name(a["name"], os.path.basename(general),
+                                      os.path.basename(alumno))
+            donde = self.export_target(a, general, alumno)
+            base, n = os.path.join(donde, nombre), 1
+            destino = base + ".pdf"
+            while destino.lower() in usados or (not a["replace"] and os.path.exists(destino)):
+                n += 1
+                destino = "%s (%d).pdf" % (base, n)
+            usados.add(destino.lower())
+            plan.append((os.path.splitext(os.path.basename(destino))[0], carpeta, ps, destino))
+        return plan
+
+    def _nothing_to_export(self):
+        QMessageBox.information(
+            self, APP_NAME, "There are no files in view.\n\nChoose the class "
+            "folder (with one subfolder per student) or the students' folders first.")
+
+    def export_folders_pdf(self):
+        """Un PDF por carpeta (por alumno), sin preguntas: es el Export del boton."""
+        self.commit_note()
+        plan = self.student_export_plan()
+        if not plan:
+            self._nothing_to_export()
+            return
+        a = self.export_settings_of("students")
+        destinos = [d for _n, _c, _p, d in plan]
+        try:
+            for d in destinos:
+                os.makedirs(os.path.dirname(d), exist_ok=True)
+            hechos = self.write_folder_pdfs([(n, c, ps) for n, c, ps, _d in plan], "",
+                                            con_progreso=True, destinos=destinos,
+                                            **self.export_content(a))
+        except OSError as e:
+            QMessageBox.warning(self, APP_NAME, "Could not write the PDFs:\n%s" % e)
+            return
+        if not hechos:
+            return
+        donde = sorted({os.path.dirname(d) for d in hechos})
+        self.statusBar().showMessage("%d%s PDF%s saved to %s" % (
+            len(hechos), " of %d" % len(plan) if len(hechos) < len(plan) else "",
+            "" if len(plan) == 1 else "s",
+            donde[0] if len(donde) == 1 else "%d folders" % len(donde)), 15000)
 
     def export_selected_pdf(self):
-        """Las imagenes elegidas, con su edicion, a un PDF de una por pagina."""
+        """Los archivos elegidos (o los de la vista) a un PDF de una pagina cada uno."""
         self.commit_note()
-        sel = self.selected_images()
+        sel = self.export_scope()
         if not sel:
-            self.statusBar().showMessage("Select the images to export first.", 5000)
+            self._nothing_to_export()
             return
-        texto = "%d file%s, one image per page, with their edits applied." % (
-            len(sel), "" if len(sel) == 1 else "s")
-        if any(is_video(p) for p in sel):
-            texto += ("\nEach video adds a page per frame you drew on or commented,\n"
-                      "or its first and last frame if it has none.")
-        opciones = self.pdf_options("Export to PDF", texto, sel)
-        if opciones is None:
-            return
-        nombre = safe_file_name(self.view_title())
-        destino, _ = QFileDialog.getSaveFileName(
-            self, "Export to PDF", os.path.join(self.export_dir or str(Path.home()),
-                                                nombre + ".pdf"), "PDF (*.pdf)")
-        if not destino:
-            return
-        if not destino.lower().endswith(".pdf"):
-            destino += ".pdf"
+        a = self.export_settings_of("single")
+        grupos = self.export_groups(sel)
+        generales = {g for g, _a, _c, _p in grupos}
+        alumnos = {x for _g, x, _c, _p in grupos}
+        general = grupos[0][0] if len(generales) == 1 else os.path.commonpath(list(generales))
+        alumno = alumnos.pop() if len(alumnos) == 1 else ""
+        base = os.path.join(self.export_target(a, general, alumno), export_file_name(
+            a["name"], os.path.basename(general), os.path.basename(alumno)))
+        destino = base + ".pdf"
+        if not a["replace"]:
+            destino = unique_path(destino)
         try:
-            if not self.write_selection_pdf(sel, destino, con_progreso=True, **opciones):
+            os.makedirs(os.path.dirname(destino), exist_ok=True)
+            if not self.write_selection_pdf(sel, destino, con_progreso=True,
+                                            **self.export_content(a)):
                 return
         except OSError as e:
             QMessageBox.warning(self, APP_NAME, "Could not write the PDF:\n%s" % e)
             return
-        self.export_dir = os.path.dirname(destino)
+        self.statusBar().showMessage("%d file%s saved to %s" % (
+            len(sel), "" if len(sel) == 1 else "s", destino), 15000)
+
+    # ---------------- la rueda: ajustes de cada exportacion ---------------- #
+    def export_settings_dialog(self, kind: str):
+        a = self.export_settings_of(kind)
+        dlg = QDialog(self)
+        dlg.setWindowTitle({"students": "Export settings \u2014 PDF per student",
+                            "single": "Export settings \u2014 one PDF",
+                            "images": "Export settings \u2014 images"}[kind])
+        dlg.setMinimumWidth(480)
+        lay = QVBoxLayout(dlg)
+        txt_name = None
+        if kind != "images":
+            lay.addWidget(QLabel("<b>File name</b>"))
+            txt_name = QLineEdit(a["name"])
+            txt_name.setObjectName("export_name")
+            txt_name.setToolTip("{folder} is the class folder and {student} the student's folder")
+            lay.addWidget(txt_name)
+            vista = QLabel()
+            themed(vista, css="color:%(dim)s;")
+            vista.setTextFormat(Qt.TextFormat.PlainText)
+            lay.addWidget(vista)
+            grupos = self.export_groups(self.export_scope(2)) if self.model.paths() else []
+            gen, alu = (grupos[0][0], grupos[0][1]) if grupos else ("Class", "Student")
+
+            def ver(*_):
+                vista.setText("{folder} + {student}, e.g.  " + export_file_name(
+                    txt_name.text(), os.path.basename(gen), os.path.basename(alu)) + ".pdf")
+            txt_name.textChanged.connect(ver)
+            ver()
+        lay.addWidget(QLabel("<b>Save in</b>"))
+        cmb = QComboBox()
+        cmb.setObjectName("export_where")
+        for clave, texto in EXPORT_PLACES[kind]:
+            cmb.addItem(texto, clave)
+        cmb.setCurrentIndex(max(0, cmb.findData(a["where"])))
+        lay.addWidget(cmb)
+        fila = QHBoxLayout()
+        txt_dest = QLineEdit(a["dest"])
+        txt_dest.setObjectName("export_dest")
+        txt_dest.setPlaceholderText("Folder")
+        b_dest = QPushButton("Choose\u2026")
+
+        def elegir():
+            d = QFileDialog.getExistingDirectory(dlg, "Save in", txt_dest.text()
+                                                 or self.export_dir or str(Path.home()))
+            if d:
+                txt_dest.setText(d)
+        b_dest.clicked.connect(elegir)
+        fila.addWidget(txt_dest, 1)
+        fila.addWidget(b_dest)
+        lay.addLayout(fila)
+
+        def otra(*_):
+            for w in (txt_dest, b_dest):
+                w.setVisible(cmb.currentData() == "custom")
+        cmb.currentIndexChanged.connect(otra)
+        otra()
+        checks = {}
+
+        def check(clave, texto, ayuda=""):
+            c = checks[clave] = QCheckBox(texto)
+            c.setChecked(a[clave])
+            c.setToolTip(ayuda)
+            lay.addWidget(c)
+        txt_a = txt_b = None
+        if kind == "images":
+            lay.addWidget(QLabel("<i>Existing files are never overwritten.</i>"))
+        else:
+            check("replace", "Replace the PDF if it already exists",
+                  "Unticked, the new one is numbered and both are kept")
+            lay.addWidget(QLabel("<b>Under each file</b>"))
+            check("show_name", "File name", "Never in blind mode")
+            check("show_grade", "Grade")
+            check("show_comment", "Comments")
+            check("before_after", "The original next to the edited one",
+                  "Files with edits or drawings show both; the others, as they are")
+            fila = QHBoxLayout()
+            fila.setContentsMargins(22, 0, 0, 0)
+            txt_a, txt_b = QLineEdit(a["labels"][0]), QLineEdit(a["labels"][1])
+            fila.addWidget(QLabel("Labels:"))
+            for t in (txt_a, txt_b):
+                fila.addWidget(t)
+                t.setEnabled(a["before_after"])
+                checks["before_after"].toggled.connect(t.setEnabled)
+            lay.addLayout(fila)
+            check("compact", "Smaller file size (compressed images for LMS)",
+                  "Lower resolution and JPEG quality, so PDFs upload faster")
+        botones = QDialogButtonBox(QDialogButtonBox.StandardButton.Save
+                                   | QDialogButtonBox.StandardButton.Cancel
+                                   | QDialogButtonBox.StandardButton.RestoreDefaults)
+        botones.accepted.connect(dlg.accept)
+        botones.rejected.connect(dlg.reject)
+        defecto = botones.button(QDialogButtonBox.StandardButton.RestoreDefaults)
+        defecto.clicked.connect(lambda: dlg.done(2))
+        lay.addWidget(botones)
+        res = dlg.exec()
+        if res == 2:
+            self.export_opts.pop(kind, None)
+            self.touch()
+            return
+        if res != QDialog.DialogCode.Accepted:
+            return
+        nuevo = {"where": cmb.currentData(), "dest": txt_dest.text().strip()}
+        if nuevo["where"] == "custom" and not nuevo["dest"]:
+            nuevo["where"] = "folder"
+        nuevo.update({k: c.isChecked() for k, c in checks.items()})
+        if txt_name is not None:
+            nuevo["name"] = txt_name.text().strip() or EXPORT_NAME
+            nuevo["labels"] = [txt_a.text().strip() or BEFORE_AFTER_LABELS[0],
+                               txt_b.text().strip() or BEFORE_AFTER_LABELS[1]]
+        self.export_opts[kind] = nuevo
         self.touch()
-        caja = QMessageBox(self)
-        caja.setWindowTitle(APP_NAME)
-        caja.setText("%d file%s saved to:\n%s" % (len(sel), "" if len(sel) == 1 else "s", destino))
-        b_abrir = caja.addButton("Open", QMessageBox.ButtonRole.AcceptRole)
-        caja.addButton(QMessageBox.StandardButton.Close)
-        caja.exec()
-        if caja.clickedButton() is b_abrir:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(destino))
+
+    def _export_menu_row(self, menu: QMenu, texto: str, fn, kind: str):
+        """Una opcion del menu Export con su rueda de ajustes al lado."""
+        fila = QWidget()
+        lay = QHBoxLayout(fila)
+        lay.setContentsMargins(4, 1, 4, 1)
+        lay.setSpacing(4)
+        b = QPushButton(texto)
+        themed(b, css="QPushButton { text-align:left; border:none; background:transparent; "
+                      "padding:5px 8px; color:%(text)s; } "
+                      "QPushButton:hover { background:%(accent_soft)s; }")
+        rueda = QToolButton()
+        rueda.setToolTip("Settings of this export")
+        rueda.setAccessibleName("Settings: " + texto)
+        themed(rueda, icon="gear")
+        lay.addWidget(b, 1)
+        lay.addWidget(rueda)
+        accion = QWidgetAction(menu)
+        accion.setText(texto)
+        accion.setDefaultWidget(fila)
+
+        def cerrar_y(f):
+            menu.close()
+            QTimer.singleShot(0, f)         # con el menu ya cerrado
+        b.clicked.connect(lambda *_: cerrar_y(fn))
+        rueda.clicked.connect(lambda *_: cerrar_y(lambda: self.export_settings_dialog(kind)))
+        accion.triggered.connect(lambda *_: fn())
+        menu.addAction(accion)
 
     def folder_pdf_plan(self, paths: list[str] | None = None, prefijo: str = "",
                         sufijo: str = "") -> list[tuple[str, str, list[str]]]:
@@ -27024,7 +27213,7 @@ class MainWindow(QMainWindow):
         return {"student": alumno, "grade": nota, "comment": comentario, "rubric": rubrica}
 
     def write_folder_pdfs(self, plan, carpeta: str, con_progreso: bool = False,
-                          **opciones) -> list[str]:
+                          destinos: list[str] | None = None, **opciones) -> list[str]:
         """Sin dialogos (salvo la barra modal de progreso si se pide), para que
         las pruebas usen este mismo camino. Si se cancela, devuelve los PDF ya
         escritos hasta ese momento."""
@@ -27047,7 +27236,7 @@ class MainWindow(QMainWindow):
                         break
                 else:
                     self.statusBar().showMessage("PDF %d of %d: %s" % (i + 1, len(plan), nombre))
-                destino = os.path.join(carpeta, nombre + ".pdf")
+                destino = destinos[i] if destinos else os.path.join(carpeta, nombre + ".pdf")
                 paginas = self.selection_pdf_pages(
                     ps, opciones.get("before_after", False),
                     opciones.get("labels", BEFORE_AFTER_LABELS))
@@ -27069,64 +27258,6 @@ class MainWindow(QMainWindow):
             if progreso is not None:
                 progreso.close()
         return hechos
-
-    def export_folders_pdf(self):
-        """Un PDF por carpeta (por alumno), con el nombre de la carpeta."""
-        self.commit_note()
-        sel = self.selected_images()
-        plan = self.folder_pdf_plan(sel if len(sel) > 1 else None)
-        if not plan:
-            QMessageBox.information(
-                self, APP_NAME, "There are no files in view.\n\nChoose the class "
-                "folder (with one subfolder per student) or the students' folders first.")
-            return
-        n_img = sum(len(ps) for _n, _c, ps in plan)
-        muestra = ", ".join(n for n, _c, _p in plan[:4]) + (u", \u2026" if len(plan) > 4 else "")
-        opciones = self.pdf_options(
-            "One PDF per folder",
-            "%d PDF%s (%s), %d file%s in all.\nEach PDF takes the name of its folder, "
-            "with the prefix and suffix you write below."
-            % (len(plan), "" if len(plan) == 1 else "s", muestra, n_img,
-               "" if n_img == 1 else "s")
-            + ("\nOnly the selected images." if len(sel) > 1 else ""),
-            [p for _n, _c, ps in plan for p in ps],
-            ejemplo=os.path.basename(os.path.normpath(plan[0][1])))
-        if opciones is None:
-            return
-        prefijo, sufijo = opciones.pop("prefix", ""), opciones.pop("suffix", "")
-        plan = self.folder_pdf_plan(sel if len(sel) > 1 else None, prefijo, sufijo)
-        carpeta = QFileDialog.getExistingDirectory(
-            self, "Where to save the PDFs", self.export_dir or str(Path.home()))
-        if not carpeta:
-            return
-        ya = [n for n, _c, _p in plan if os.path.exists(os.path.join(carpeta, n + ".pdf"))]
-        if ya and QMessageBox.question(
-                self, APP_NAME, "%d of these PDFs already exist in that folder (%s).\n"
-                "Replace them?" % (len(ya), ", ".join(ya[:3]) + (u"\u2026" if len(ya) > 3 else ""))
-                ) != QMessageBox.StandardButton.Yes:
-            return
-        try:
-            hechos = self.write_folder_pdfs(plan, carpeta, con_progreso=True, **opciones)
-        except OSError as e:
-            QMessageBox.warning(self, APP_NAME, "Could not write the PDFs:\n%s" % e)
-            return
-        if not hechos:
-            return
-        self.export_dir = carpeta
-        self.touch()
-        caja = QMessageBox(self)
-        caja.setWindowTitle(APP_NAME)
-        if len(hechos) < len(plan):
-            caja.setText("%d of %d PDFs saved (cancelled) to:\n%s"
-                         % (len(hechos), len(plan), carpeta))
-        else:
-            caja.setText("%d PDF%s saved to:\n%s" % (len(hechos), "" if len(hechos) == 1 else "s",
-                                                    carpeta))
-        b_abrir = caja.addButton("Show folder", QMessageBox.ButtonRole.AcceptRole)
-        caja.addButton(QMessageBox.StandardButton.Close)
-        caja.exec()
-        if caja.clickedButton() is b_abrir:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(carpeta))
 
     def clear_note(self):
         self.note_editor.clear()
@@ -28842,9 +28973,9 @@ class MainWindow(QMainWindow):
         a.setToolTip("Grade distribution, averages, rubric breakdown and CSV summary for your LMS")
         a = m.addAction("Find duplicate / similar files…", self.show_duplicates)
         a.setToolTip("Find exact duplicates or visually similar images using perceptual dHash")
-        a = m.addAction("One PDF per folder (per student)…", self.export_folders_pdf)
-        a.setToolTip("A PDF for each student folder in view, named after the folder, "
-                     "with the edits applied")
+        a = m.addAction("Export PDF, one per student", self.export_folders_pdf)
+        a.setToolTip("A feedback PDF for each student folder in view, with the settings "
+                     "of Export PDF")
         m.addSeparator()
         a = m.addAction("Refresh folders", self.rescan)
         themed(a, std="SP_BrowserReload")
@@ -29058,7 +29189,7 @@ class MainWindow(QMainWindow):
             "size": [self.size_box],
             "select": [self.b_all, self.b_none],
             "marks": [self.b_mark_a, self.b_mark_b, self.b_compare, self.lbl_marks],
-            "edit": [self.b_edit], "export": [self.b_export], "assign": [self.b_assign],
+            "edit": [self.b_edit], "export": [self.box_export], "assign": [self.b_assign],
             "subfolders": [self.chk_recursive],
             "folder_sort": [self.lbl_folder_sort, self.cmb_folder_order],
             "search": self.search_widgets, "categories": self.category_widgets,
@@ -30257,19 +30388,29 @@ class MainWindow(QMainWindow):
         return len(cambiadas)
 
     def export_selected(self):
-        sel = [p for p in self.selected_images() if not is_empty_file(p)]  # no hay que copiar
+        self.commit_note()
+        sel = [p for p in self.export_scope() if not is_empty_file(p)]  # no hay que copiar
         if not sel:
-            self.statusBar().showMessage("Select the images to export first.",
-                                         5000)
+            self._nothing_to_export()
             return
-        carpeta = QFileDialog.getExistingDirectory(
-            self, "Folder to export the copies into", self.export_dir or "")
-        if not carpeta:
+        a = self.export_settings_of("images")
+        carpetas = {}
+        for general, alumno, _c, ps in self.export_groups(sel):
+            if a["where"] == "custom" and a["dest"]:
+                donde = a["dest"]
+            else:
+                donde = os.path.join(general + "_edited", os.path.basename(alumno))
+            carpetas.update({p: os.path.normpath(donde) for p in ps})
+        carpeta = os.path.commonpath(list(carpetas.values()))
+        try:
+            for d in set(carpetas.values()):
+                os.makedirs(d, exist_ok=True)
+        except OSError as e:
+            QMessageBox.warning(self, APP_NAME, "Could not create the folder:\n%s" % e)
             return
-        self.export_dir = carpeta
         hechas, fallos = 0, []
         for n, p in enumerate(sel, 1):
-            destino = unique_path(os.path.join(carpeta, os.path.basename(p)))
+            destino = unique_path(os.path.join(carpetas[p], os.path.basename(p)))
             if not is_image(p) or (is_gif(p) and not self.is_edited(p)):
                 # un video no tiene ediciones: se copia tal cual. Un GIF sin
                 # editar, tambien: reescrito saldria un PNG sin la animacion
@@ -30284,11 +30425,11 @@ class MainWindow(QMainWindow):
             if not ok:
                 fallos.append("%s: %s" % (shown_name(p) or "file %d" % n,
                                           scrub_name(err, p)))
-        self.touch()
-        aviso = "%d copy/copies saved to:\n%s" % (hechas, carpeta)
+        aviso = "%d copy/copies saved to %s" % (hechas, carpeta)
+        self.statusBar().showMessage(aviso, 15000)
         if fallos:
-            aviso += "\n\nCould not be saved:\n" + "\n".join(fallos[:8])
-        QMessageBox.information(self, APP_NAME, aviso)
+            QMessageBox.information(self, APP_NAME, aviso + "\n\nCould not be saved:\n"
+                                    + "\n".join(fallos[:8]))
 
     # ---------------- marcas A y B ---------------------------------------- #
     def mark_of(self, path: str | None) -> str | None:
@@ -30619,9 +30760,9 @@ class MainWindow(QMainWindow):
         m.addAction("Add empty file to this folder (not submitted)\u2026",
                     lambda: self.add_empty_file(os.path.dirname(path)))
         m.addSeparator()
-        m.addAction("Export images with the edits applied\u2026", self.export_selected)
-        m.addAction("Export to PDF\u2026", self.export_selected_pdf)
-        m.addAction("One PDF per folder (per student)\u2026", self.export_folders_pdf)
+        m.addAction("Export images with the edits applied", self.export_selected)
+        m.addAction("Export to PDF", self.export_selected_pdf)
+        m.addAction("Export PDF, one per student", self.export_folders_pdf)
         if self.show_notes:
             m.addAction("Grade / comment\u2026", lambda: self.note_from_menu(idx))
             entradas_sel = self._batch_entries_for_files(sel)
@@ -30807,6 +30948,7 @@ class MainWindow(QMainWindow):
             "grid_sort": self.cmb_grid_sort.currentData(),
             "edits": {p: e for p, e in self.edits.items() if not is_empty_edit(e)},
             "export_dir": self.export_dir,
+            "export_opts": self.export_opts,
             "splitter": self.side_widths(),
             "side_open": [self.side_left.abierto, self.side_right.abierto],
             "center_splitter": self.center_split.sizes(),
@@ -30953,6 +31095,7 @@ class MainWindow(QMainWindow):
             if isinstance(crudo, list):
                 destino.update(canon_path(p) for p in crudo if isinstance(p, str))
         self.export_dir = data.get("export_dir", "")
+        self.export_opts = clean_export_opts(data.get("export_opts"))
         self._set_mode(self.cmb_folder_order, data.get("folder_order", "manual"))
         self._set_mode(self.cmb_cat_order, data.get("category_order", "manual"))
         self._set_mode(self.cmb_grid_sort, data.get("grid_sort", "default"))

@@ -204,6 +204,7 @@ destino = TMP / "exportados"
 destino.mkdir()
 visor.QFileDialog.getExistingDirectory = staticmethod(lambda *a, **k: str(destino))
 visor.QMessageBox.information = staticmethod(lambda *a, **k: None)
+w.export_opts["images"] = {"where": "custom", "dest": str(destino)}
 w.export_selected()
 copia = destino / video.name
 assert copia.exists() and copia.read_bytes() == video.read_bytes(), "no copio el video"

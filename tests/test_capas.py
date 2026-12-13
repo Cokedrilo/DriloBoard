@@ -273,36 +273,58 @@ assert paginas("Ana Pérez.pdf") == 2 and paginas("Luis.pdf") == 1
 assert visor.folder_pdf_names(["/a/Ana"], "Comp - ", " - Ej1") == ["Comp - Ana - Ej1"]
 assert visor.folder_pdf_names(["/a/Ana", "/b/Ana"], "1/2 ", "") == ["1-2 Ana", "1-2 Ana (2)"]
 assert [n for n, _c, _p in win.folder_pdf_plan(paths, "P ", " S")] == ["P Ana P\u00e9rez S", "P Luis S"]
-# el flujo entero: el dialogo pide prefijo y sufijo, y se recuerdan
+# en un clic, sin dialogos: clase_alumno_feedback.pdf en la carpeta de la clase
+import unicodedata                                     # macOS lista los acentos en NFD
 from PySide6.QtWidgets import QDialog, QLineEdit, QMessageBox as QMB, QFileDialog as QFD
-vistas = []
+
+
+def nada(*a, **k):
+    raise AssertionError("exportar no debe preguntar nada")
+
+
+dialogo_antes = QDialog.exec
+QDialog.exec = nada
+QFD.getExistingDirectory = staticmethod(nada)
+QFD.getSaveFileName = staticmethod(nada)
+win.view.clearSelection()
+plan = win.student_export_plan()
+clase = Path(plan[0][3]).parent
+win.export_folders_pdf()
+win.export_folders_pdf()                               # repetir sustituye, no numera
+hechos = sorted(unicodedata.normalize("NFC", p.name) for p in clase.glob("*.pdf"))
+esperado = ["%s_%s_feedback.pdf" % (clase.name, n) for n in ("Ana P\u00e9rez", "Luis")]
+assert hechos == esperado, hechos
+
+# la rueda: cambia el nombre y el destino, y se recuerda
+salida2 = TMP / "pdfs2"
+salida2.mkdir()
 
 
 def rellenar(self):
     if isinstance(self, QMB):
         return 0
-    campos = {w.placeholderText(): w for w in self.findChildren(QLineEdit)}
-    campos["Prefix"].setText("Composici\u00f3n - ")
-    campos["Suffix"].setText(" - Ej 1")
-    vistas.extend(l.text() for l in self.findChildren(visor.QLabel) if l.text().startswith("e.g."))
+    campos = {w.objectName(): w for w in self.findChildren(QLineEdit)}
+    campos["export_name"].setText("{student} - Ej 1")
+    combo = self.findChild(visor.QComboBox, "export_where")
+    combo.setCurrentIndex(combo.findData("custom"))
+    campos["export_dest"].setText(str(salida2))
     return QDialog.DialogCode.Accepted
 
 
 QDialog.exec = rellenar
-salida2 = TMP / "pdfs2"
-salida2.mkdir()
-QFD.getExistingDirectory = staticmethod(lambda *a, **k: str(salida2))
-win.view.clearSelection()
+win.export_settings_dialog("students")
+QDialog.exec = nada
 win.export_folders_pdf()
-import unicodedata                                     # macOS lista los acentos en NFD
 hechos = sorted(unicodedata.normalize("NFC", p.name) for p in salida2.iterdir())
-assert hechos == ["Composici\u00f3n - Ana P\u00e9rez - Ej 1.pdf", "Composici\u00f3n - Luis - Ej 1.pdf"], hechos
-assert vistas and vistas[-1] == "e.g.  Composici\u00f3n - Ana P\u00e9rez - Ej 1.pdf", vistas
-assert win.pdf_affixes == ["Composici\u00f3n - ", " - Ej 1"]
+assert hechos == ["Ana P\u00e9rez - Ej 1.pdf", "Luis - Ej 1.pdf"], hechos
 win.save_state()
-assert json.loads(visor.STATE_FILE.read_text(encoding="utf-8"))["pdf_name_affixes"] == \
-    ["Composici\u00f3n - ", " - Ej 1"]
-print("   agrupa por alumno, nombres sin repetir, prefijo y sufijo, y escribe un PDF por carpeta")
+assert json.loads(visor.STATE_FILE.read_text(encoding="utf-8"))["export_opts"]["students"]["name"] \
+    == "{student} - Ej 1"
+assert visor.export_file_name(visor.EXPORT_NAME, "Clase", "") == "Clase_feedback"
+win.export_selected_pdf()                              # un PDF de todo lo que se ve
+assert (clase / ("%s_feedback.pdf" % clase.name)).exists(), list(clase.iterdir())
+QDialog.exec = dialogo_antes
+print("   un clic por alumno sin preguntas; la rueda cambia nombre y carpeta")
 
 print("\n4. LA CAJA DEL COMENTARIO CAMBIA DE ALTO")
 ed = win.note_editor

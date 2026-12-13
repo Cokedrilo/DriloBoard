@@ -817,32 +817,25 @@ después.
   copias ya editadas, a resolución completa, con el nombre original. Nunca se
   pisa un archivo que ya exista — se numera. Esto es lo que te llevas a la
   presentación. El editor tiene además *Export a copy…* para una sola.
-  El botón *Export…* abre un menú: *Images with the edits applied* (lo de
-  arriba) o *PDF, one image per page*, que también está en el menú del botón
-  derecho. El PDF lleva las imágenes seleccionadas con la edición aplicada,
-  una por página, y marcas para añadir debajo el **nombre**, la **nota** y los
-  **comentarios** (los comentarios largos continúan automáticamente en páginas
-  adicionales sin cortarse). Con **Smaller file size (compressed images for
-  LMS)** se reduce la resolución y compresión JPEG para subir fácilmente al
-  campus virtual; se recuerda. Con **The original next to the edited one**, cada archivo
-  editado sale con la original al lado (o encima, si son apaisadas), cada una
-  con su rótulo: *Original* / *Edited* (puedes cambiarlos): así
-  el alumno ve el cambio. Vale también para el PDF por alumno y se recuerda.
+  El botón **Export PDF** exporta en un clic, sin preguntar nada: **un PDF por
+  alumno**, con el nombre `CarpetaDeClase_Alumno_feedback.pdf`, guardado en la
+  carpeta de la clase. La flecha de al lado abre las otras salidas (*PDF, one
+  image per page* e *Images with the edits applied*, que van a
+  `CarpetaDeClase_edited`), y la **rueda** junto a cada opción cambia sus
+  ajustes: nombre (`{folder}`, `{student}`), dónde guardar, si sustituye o
+  numera, qué va debajo (nombre, nota, comentarios), la original junto a la
+  editada y *Smaller file size*. Se recuerdan.
   Los **vídeos** también entran: una página por cada fotograma que hayas
   dibujado o comentado (con el dibujo encima y el comentario debajo) o, si el
   vídeo no tiene anotaciones, su **primer y último fotograma**.
-- **Un PDF por alumno**: *Export…* ▸ *One PDF per folder (per student)*
-  (también en el botón derecho y en *Library*). Elige la carpeta de la clase,
-  con una subcarpeta por alumno: cada subcarpeta sale como
-  `Nombre de la carpeta.pdf`. Si el alumno tiene nota de entrega entera,
+- **Un PDF por alumno**: el botón **Export PDF** (también en el botón derecho y
+  en *Library*). Elige la carpeta de la clase, con una subcarpeta por alumno.
+  Si el alumno tiene nota de entrega entera,
   comentario general o desglose de rúbrica, se añaden en una **portada** al
-  principio de su PDF. En el diálogo puedes poner un **prefijo** y un
-  **sufijo** al nombre del alumno, con vista previa (por ejemplo
-  `Composición - Ana Pérez - Ej 1.pdf`); se recuerdan. Una barra de progreso
-  muestra el avance y permite cancelar a mitad. Lleva todo lo que tenga dentro (también lo que esté
-  en carpetas más hondas, como `intento_1`). Si hay varias imágenes
-  seleccionadas, solo van esas. Si ya existe alguno, pregunta antes de
-  sustituirlo.
+  principio de su PDF. Una barra de progreso muestra el avance y permite
+  cancelar a mitad. Lleva todo lo que tenga dentro (también lo que esté en
+  carpetas más hondas, como `intento_1`). Si hay varios archivos seleccionados,
+  solo van esos. Si el PDF ya existe, se sustituye (se cambia en la rueda).
 
 ## Plegar las columnas laterales y redimensionar
 

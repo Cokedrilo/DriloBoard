@@ -30,6 +30,15 @@ def letra(w) -> float:
     f = w.font()
     return f.pixelSize() if f.pixelSize() > 0 else f.pointSizeF() * w.logicalDpiY() / 72
 
+
+def como_va(w):
+    """Lo que hace falta para saber por que falla en otro sistema."""
+    f, fi = w.font(), w.fontInfo()
+    return dict(letra=letra(w), px=f.pixelSize(), pt=f.pointSizeF(), sale=fi.pixelSize(),
+                familia=fi.family(), visible=w.isVisible(), hoja=w.styleSheet(),
+                base=p._font_base, hoja_barra=p.video_row.styleSheet())
+
+
 # Las pruebas NUNCA tocan la biblioteca real ni las preferencias de este ordenador.
 visor.STATE_FILE = TMP / "biblioteca_de_pruebas.json"
 visor.UI_SCALE_FILE = TMP / "interfaz.json"
@@ -108,6 +117,7 @@ assert p.b_gif_play.iconSize().width() == p.b_au_play.iconSize().width() == roun
 assert max(s.width() for s in p.b_play.icon().availableSizes()) >= round(base * 1.2) * 2, \
     "el icono se dibuja a su tamano (y al doble, para Retina): no se estira uno pequeno"
 alto_120, letra_120 = p.b_play.height(), letra(p.lbl_time)
+al_120 = como_va(p.lbl_time)
 ancho_vol = p.sld_vol.width()
 print("   icono de %d px (antes %d), boton de %d px" % (round(base * 1.2), base, alto_120))
 
@@ -132,10 +142,14 @@ w.set_player_size(2.0)
 app.processEvents()
 assert p.b_play.iconSize().width() == base * 2 and guardado()["player_buttons"] == 2.0
 assert espera(lambda: p.b_play.height() >= alto_100 + base - 2), (p.b_play.height(), alto_100)
-assert letra(p.lbl_time) > letra_120, "los rotulos crecen con los botones"
-assert letra(p.lbl_key) == letra(p.lbl_time), \
-    "tambien los que van en negrita"
-assert letra(p.b_annotate) == letra(p.lbl_time)
+
+# esperando: la hoja de la barra puede tardar un ciclo en llegar a cada rotulo
+assert espera(lambda: letra(p.lbl_time) > letra_120), \
+    ("los rotulos crecen con los botones", al_120, como_va(p.lbl_time))
+assert espera(lambda: letra(p.lbl_key) == letra(p.lbl_time)), \
+    ("tambien los que van en negrita", como_va(p.lbl_key), como_va(p.lbl_time))
+assert espera(lambda: letra(p.b_annotate) == letra(p.lbl_time)), \
+    (como_va(p.b_annotate), como_va(p.lbl_time))
 assert s.cmb_player.currentData() == 2.0, "Settings sigue lo que hay"
 for _b, n, op in p._onion_ui:
     assert n.height() == 48 and n.width() == 148 and op.width() == 184, (n.size(), op.size())

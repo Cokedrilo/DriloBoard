@@ -36,7 +36,7 @@ from collections import OrderedDict, deque
 from pathlib import Path
 
 APP_NAME = "DriloBoard"
-VERSION = "3.1.0"
+VERSION = "3.1.1"
 MAC = sys.platform == "darwin"
 
 
@@ -9999,6 +9999,107 @@ class ReviewOverlay(QGraphicsItem):
         paint_review_caption(p, self.box.width(), self.box.height(), self.caption)
 
 
+# la franja a la izquierda de una caja de comentario donde sale la X del parrafo
+PARA_GUTTER = 16
+
+
+def paragraph_span(lineas: list[str], i: int) -> tuple[int, int]:
+    """Las lineas [a, b) que se van al borrar el parrafo de la linea i: con el,
+    las vacias que quedarian dobles o colgando."""
+    a, b = i, i + 1
+    if a == 0 or not lineas[a - 1].strip():
+        while b < len(lineas) and not lineas[b].strip():
+            b += 1
+    if b == len(lineas):
+        while a > 0 and not lineas[a - 1].strip():
+            a -= 1
+    return a, b
+
+
+class ParagraphCloser(QObject):
+    """Una X al principio del parrafo que esta bajo el raton: un clic lo borra.
+    Es un cambio de texto normal, asi que Ctrl+Z lo trae de vuelta."""
+
+    def __init__(self, caja: QPlainTextEdit, borrado=None):
+        super().__init__(caja)
+        self.caja, self.borrado = caja, borrado
+        self.linea = -1
+        self.x = QToolButton(caja)
+        self.x.setText("\u2715")
+        self.x.setToolTip("Delete this paragraph")
+        self.x.setAccessibleName("Delete this paragraph")
+        self.x.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.x.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        themed(self.x, css="QToolButton { padding:0; border:none; font-size:11px; "
+                           "color:%(dim)s; } QToolButton:hover { color:#ff5a5a; }")
+        self.x.setFixedSize(PARA_GUTTER, PARA_GUTTER)
+        self.x.hide()
+        self.x.clicked.connect(self.delete)
+        for w in (caja, caja.viewport()):
+            w.setMouseTracking(True)
+            w.installEventFilter(self)
+        caja.textChanged.connect(self.hide)
+        caja.verticalScrollBar().valueChanged.connect(self.hide)
+
+    def hide(self, *_):
+        self.x.hide()
+        self.linea = -1
+
+    def eventFilter(self, obj, e):
+        t = e.type()
+        if t == QEvent.Type.MouseMove:
+            y = e.position().y()
+            if obj is self.caja:
+                y -= self.caja.viewport().y()
+            self.hover(y)
+        elif t == QEvent.Type.Leave and obj is self.caja:
+            self.hide()
+        return False
+
+    def hover(self, y: float):
+        """La X, en la primera linea del parrafo que hay a la altura y."""
+        caja = self.caja
+        bloque = caja.firstVisibleBlock()
+        while bloque.isValid():
+            r = caja.blockBoundingGeometry(bloque).translated(caja.contentOffset())
+            if r.top() > y:
+                break
+            if y < r.bottom():
+                if not bloque.text().strip() or caja.isReadOnly() or not caja.isEnabled():
+                    break
+                v = caja.viewport().geometry()
+                alto = caja.fontMetrics().lineSpacing()
+                arriba = max(0.0, r.top() + (bloque.blockNumber() == 0) *
+                             caja.document().documentMargin())
+                self.linea = bloque.blockNumber()
+                self.x.move(v.left() - PARA_GUTTER,
+                            v.top() + int(arriba + (alto - PARA_GUTTER) / 2))
+                self.x.show()
+                self.x.raise_()
+                return
+            bloque = bloque.next()
+        self.hide()
+
+    def delete(self):
+        doc = self.caja.document()
+        lineas = self.caja.toPlainText().split("\n")
+        if not 0 <= self.linea < len(lineas):
+            return
+        a, b = paragraph_span(lineas, self.linea)
+        c = QTextCursor(doc)
+        if b < len(lineas):
+            c.setPosition(doc.findBlockByNumber(a).position())
+            c.setPosition(doc.findBlockByNumber(b).position(), QTextCursor.MoveMode.KeepAnchor)
+        else:               # hasta el final: se va tambien el salto de antes
+            anterior = doc.findBlockByNumber(a - 1) if a else None
+            c.setPosition(anterior.position() + anterior.length() - 1 if anterior else 0)
+            c.movePosition(QTextCursor.MoveOperation.End, QTextCursor.MoveMode.KeepAnchor)
+        c.removeSelectedText()
+        self.hide()
+        if self.borrado is not None:
+            self.borrado()
+
+
 class ReviewText(QPlainTextEdit):
     """El comentario de un fotograma: Intro lo guarda, Mayus+Intro es otra linea.
     Ocupa una linea y crece con lo que se escribe, hasta cuatro: asi no le
@@ -10008,6 +10109,8 @@ class ReviewText(QPlainTextEdit):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setViewportMargins(PARA_GUTTER, 0, 0, 0)
+        self.closer = ParagraphCloser(self, self.submitted.emit)    # se guarda ya
         self.textChanged.connect(self._fit)
         self._fit()
 
@@ -12377,7 +12480,7 @@ def corner_copy_button(caja: QPlainTextEdit, ayuda: str) -> QToolButton:
     b.setCursor(Qt.CursorShape.ArrowCursor)
     b.setFocusPolicy(Qt.FocusPolicy.NoFocus)            # la caja no pierde el cursor
     b.setFixedSize(CORNER_BUTTON, CORNER_BUTTON)
-    caja.setViewportMargins(0, 0, CORNER_BUTTON + 2, 0)
+    caja.setViewportMargins(PARA_GUTTER, 0, CORNER_BUTTON + 2, 0)
     b.hide()
     return b
 
@@ -12613,6 +12716,9 @@ class NoteEditor(QWidget):
         self.gen_timer.setSingleShot(True)
         self.gen_timer.setInterval(800)
         self.gen_timer.timeout.connect(self.commit_general)
+        # la X de cada parrafo; lo borrado se guarda al momento (un paso de deshacer)
+        self.closers = (ParagraphCloser(self.txt, self.commit),
+                        ParagraphCloser(self.gen, self.commit_general))
         host.note_editors.append(self)
         self.apply_font(host.note_font_pt())
         self.load(None)
@@ -12629,7 +12735,7 @@ class NoteEditor(QWidget):
         lado = 34 if on else CORNER_BUTTON
         for caja, b in ((self.txt, self.b_copy), (self.gen, self.b_copy_gen)):
             b.setFixedSize(lado, lado)
-            caja.setViewportMargins(0, 0, lado + 2, 0)
+            caja.setViewportMargins(PARA_GUTTER, 0, lado + 2, 0)
             place_corner_button(caja, b)
 
     def set_box_height(self, h: int):
@@ -23897,7 +24003,9 @@ them back, and <b>Library ▸ Removed files…</b> lists them to bring back any 
 <li>Press <b>[[note]]</b> (or right-click ▸ <i>Grade / comment…</i>) to jump to the
 grade box; <b>Tab</b> goes on to the comment. They are saved as you type.
 The copy icon in the top right corner of the box puts the text of the tab you see on the clipboard. Drag the little handle under
-the comment box to make it taller or shorter (double-click it for the usual size).</li>
+the comment box to make it taller or shorter (double-click it for the usual size).
+Point at a paragraph of a comment and an <b>✕</b> appears at its start: a click deletes it
+(Undo brings it back).</li>
 <li><b>Comment bank</b> (<i>Phrases</i> under the comment, <b>[[bank]]</b>, or
 <i>View ▸ Comment bank</i>): your ready-made phrases, as in Feedback 3000, in two
 columns of coloured cards with a title and a category. <b>Click a card</b> and its text

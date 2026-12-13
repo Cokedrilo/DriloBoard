@@ -460,7 +460,9 @@ resultado. En modo ciego se apaga.
   se recuerda y vale para todas las cajas del mismo sitio.
 - Los botones **A+ / A−** (o `Ctrl` + rueda del ratón sobre la caja) agrandan o
   achican la letra del comentario en todas las cajas a la vez, y se recuerda.
-  **¶** añade un salto de línea donde esté el cursor. Los botones del
+  **¶** añade un salto de línea donde esté el cursor. Al pasar el ratón por un
+  párrafo aparece una **✕** al principio: un clic lo borra (`Ctrl+Z` lo trae).
+  Los botones del
   comentario (*Phrases*, *Rubric*, *Translate to EN*, *Rewrite formally*, ¶,
   quitar la nota, A− y A+) van justo debajo de su caja.
 - **Banco de frases** (como Feedback 3000): botón *Phrases* bajo el comentario,

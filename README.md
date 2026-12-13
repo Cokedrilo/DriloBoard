@@ -206,7 +206,8 @@ shows on the thumbnail, coloured red / amber / green; a speech bubble means
 there is a comment, which you can read by hovering; the copy icon in the top right corner of the comment box puts the text
 of the tab you see on the clipboard. Press `N` to jump to the grade box. **A+ / A−** (or `Ctrl` + mouse wheel over the box)
 make the comment text bigger or smaller in every comment box, and **¶**
-starts a new line where the cursor is. Saved as you type, undoable, and carried by *Export library…*.
+starts a new line where the cursor is. Point at a paragraph and an **✕** appears at its
+start: a click deletes it (`Ctrl+Z` brings it back). Saved as you type, undoable, and carried by *Export library…*.
 Grade and comment in the right column while the preview shows the file: the
 comment's buttons (*Phrases*, *Rubric*, *Translate to EN*, *Rewrite formally*, ¶,
 reset grade, A− / A+) sit right under its box. The large window has its own grade

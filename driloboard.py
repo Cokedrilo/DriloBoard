@@ -36,7 +36,7 @@ from collections import OrderedDict, deque
 from pathlib import Path
 
 APP_NAME = "DriloBoard"
-VERSION = "3.1.1"
+VERSION = "3.2.0"
 MAC = sys.platform == "darwin"
 
 
@@ -25207,6 +25207,10 @@ class MainWindow(QMainWindow):
         self.folders_done: set[str] = set()          # carpetas marcadas como corregidas
         self.folder_comments: dict[str, str] = {}    # comentario general de cada alumno
         self.folders_auto: set[str] = set()          # carpetas que ya se marcaron solas una vez
+        # numero de cada carpeta en el disco (inodo): no cambia al renombrarla
+        # en Finder, y asi se encuentra con su nombre nuevo y las notas la siguen
+        self.folder_ids: dict[str, int] = {}
+        self._ids_seen: set[str] = set()             # ya mirados en esta sesion
         self.video_reviews: dict[str, list[dict]] = {}   # ruta de video -> anotaciones
         self.video_arcs: dict[str, list[dict]] = {}      # ruta de video -> arcos de movimiento
         self.video_splines: dict[str, list[dict]] = {}   # ruta de video -> trayectorias Bezier
@@ -25279,6 +25283,9 @@ class MainWindow(QMainWindow):
         self._damaged_copy: str | None = None
         self._backed_up = False                 # biblioteca.json.bak, una vez por sesion
         self.load_state()
+        renombradas = self.relink_renamed_folders(refresh=False)
+        self.prune_folder_ids()
+        self._missing_at_start = [f for f in self.folders if not os.path.isdir(f)]
         self.apply_ui_parts()               # lo escondido en Settings
         self.fit_to_screen()
         self.refresh_folders(expand_roots=(self.folders_expanded is None))
@@ -25291,6 +25298,12 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 "%d folder(s) not found (unplugged drive or cloud folder not synced). "
                 "They stay in the library: connect them and press Refresh." % n, 15000)
+        elif renombradas:
+            self._say_renamed(renombradas)
+        # al volver a la app (p. ej. despues de renombrar una carpeta en Finder)
+        app = QApplication.instance()
+        if app is not None:
+            app.applicationStateChanged.connect(self._on_app_state)
 
     def _library_damaged(self, error: Exception):
         """biblioteca.json no se puede leer. No se pisa: se aparta una copia
@@ -27662,6 +27675,7 @@ class MainWindow(QMainWindow):
                     self._force_expand.add(canon_path(os.path.normpath(f)))
             self.refresh_folders()
             self.refresh_images()
+            self.remember_folder_ids()
             self.touch()
             self.statusBar().showMessage("%d folder(s) added" % added, 4000)
 
@@ -27881,6 +27895,7 @@ class MainWindow(QMainWindow):
 
     def rescan(self):
         """Relee el disco: util si has anadido imagenes con el visor abierto."""
+        renombradas = self.relink_renamed_folders()
         self._tree_cache.clear()
         self._nodes_by_path.clear()
         self._known_files.clear()
@@ -27889,7 +27904,10 @@ class MainWindow(QMainWindow):
         self._exists_cache.clear()
         self.refresh_folders()
         self.refresh_images()
-        self.statusBar().showMessage("Folders re-read from disk", 3000)
+        if renombradas:
+            self._say_renamed(renombradas)
+        else:
+            self.statusBar().showMessage("Folders re-read from disk", 3000)
 
     def _index_tree(self, root_key: str, node: dict):
         pila = [node]
@@ -29797,6 +29815,7 @@ class MainWindow(QMainWindow):
         elif self.preview.path:
             self.preview.show_path(self.preview.path, immediate=True)
         self._reload_panel_if_stale()
+        self.relink_renamed_folders()
         self.touch()
 
     def reselect(self, paths: set, actual: str | None):
@@ -30928,14 +30947,33 @@ class MainWindow(QMainWindow):
         new_root = canon_path(os.path.normpath(new_folder))
         if old_root == new_root or old_root not in self.folders or not os.path.isdir(new_root):
             return False
-        prefijo = old_root.rstrip(os.sep) + os.sep
+        self.commit_note()
+        self.tracker.flush()
+        self.push_undo("relocate folder '%s'" % (os.path.basename(old_root) or old_root))
+        self._remap_folders([(old_root, new_root)])
+        self.statusBar().showMessage("Folder relocated to %s" % new_root, 5000)
+        return True
+
+    def _remap_folders(self, pares: list[tuple[str, str]], refresh: bool = True):
+        """Cambia en toda la biblioteca las rutas bajo cada carpeta vieja por
+        las de la nueva: notas, ediciones, categorias, comentarios, rubricas,
+        tiempos, carpetas virtuales, colores y estados. Vale para raices y
+        para subcarpetas. No apunta paso de deshacer: eso lo decide quien llama.
+        """
+        pares = sorted(((canon_path(os.path.normpath(a)), canon_path(os.path.normpath(b)))
+                        for a, b in pares if a and b), key=lambda ab: -len(ab[0]))
+        pares = [(a, b) for a, b in pares if a != b]
+        if not pares:
+            return
+        prefijos = [(a, a.rstrip(os.sep) + os.sep, b) for a, b in pares]
 
         def remap(p: str) -> str:
             norm = canon_path(os.path.normpath(p))
-            if norm == old_root:
-                return new_root
-            if norm.startswith(prefijo):
-                return canon_path(os.path.join(new_root, norm[len(prefijo):]))
+            for old_root, prefijo, new_root in prefijos:
+                if norm == old_root:
+                    return new_root
+                if norm.startswith(prefijo):
+                    return canon_path(os.path.join(new_root, norm[len(prefijo):]))
             return p
 
         def remap_exp(s: str) -> str:
@@ -30967,10 +31005,10 @@ class MainWindow(QMainWindow):
                 out[nk] = v
             return out
 
-        self.commit_note()
-        self.tracker.flush()
-        self.push_undo("relocate folder '%s'" % (os.path.basename(old_root) or old_root))
-        self.detach_note_editors()
+        if refresh:
+            self.commit_note()
+            self.tracker.flush()
+            self.detach_note_editors()
 
         exp_actual = (self.folder_tree.expanded_paths()
                       if self.folder_tree.topLevelItemCount()
@@ -31007,29 +31045,201 @@ class MainWindow(QMainWindow):
             else:
                 nuevos_times[np_] = v
         self.times = nuevos_times
+        ids = dict(self.folder_ids)          # el nombre viejo se queda: deshacer lo trae
+        for p, n in self.folder_ids.items():
+            ids.setdefault(remap(p), n)
+        self.folder_ids = ids
+        self._ids_seen = {remap(p) for p in self._ids_seen}
 
         if self.mark_a:
             self.mark_a = remap(self.mark_a)
         if self.mark_b:
             self.mark_b = remap(self.mark_b)
 
-        self._tree_cache.pop(old_root, None)
-        self._tree_cache.pop(new_root, None)
+        self._tree_cache.clear()
         self._nodes_by_path.clear()
         self._known_files.clear()
         self._nodes_roots_snap = ()
         self._files_cache.clear()
         self._exists_cache.clear()
+        self._snap_cache.clear()
 
-        self.folder_tree.clear()
-        self.refresh_folders()
-        self.refresh_categories()
-        self.refresh_images()
-        self.reload_note_editors()
-        self.tracker.changed.emit()
+        if refresh:
+            self.folder_tree.clear()
+            self.refresh_folders()
+            self.refresh_categories()
+            self.refresh_images()
+            self.reload_note_editors()
+            self.tracker.changed.emit()
         self.touch()
-        self.statusBar().showMessage("Folder relocated to %s" % new_root, 5000)
-        return True
+
+    # ---------------- carpetas renombradas en Finder ---------------------- #
+    def data_folders(self) -> set[str]:
+        """Las carpetas del disco que tienen algo en la biblioteca: las raices,
+        las de los alumnos con comentario, rubrica o nota, las que guardan
+        archivos con nota, edicion, categoria..., y todas las de en medio."""
+        dirs = set(self.folders)
+        for d in (self.folder_comments, self.folder_rubrics, self.rubric_marks,
+                  self.folder_grades):
+            dirs.update(d)
+        dirs |= self.folders_done | self.folders_auto
+        archivos: set[str] = set(self.removed) | set(self.empties)
+        for d in (self.notes, self.edits, self.video_marks, self.video_reviews,
+                  self.video_arcs, self.video_splines, self.times):
+            archivos.update(d)
+        for c, _ in iter_cats(self.categories):
+            archivos.update(c["images"])
+        dirs.update(os.path.dirname(p) for p in archivos)
+        dirs = {d for d in dirs if isinstance(d, str) and d and not is_virtual_folder(d)}
+        raices = [r.rstrip(os.sep) + os.sep for r in self.folders]
+        extra: set[str] = set()
+        for d in dirs:
+            for r in raices:
+                if d.startswith(r):
+                    cur = os.path.dirname(d)
+                    while (cur + os.sep).startswith(r) and cur not in extra:
+                        extra.add(cur)
+                        padre = os.path.dirname(cur)
+                        if padre == cur:
+                            break
+                        cur = padre
+        return dirs | extra
+
+    def remember_folder_ids(self):
+        """Apunta el numero en el disco de las carpetas con datos (una vez por
+        sesion cada una): es lo que deja reconocerlas si cambian de nombre."""
+        for d in self.data_folders():
+            if d in self._ids_seen:
+                continue
+            try:
+                st = os.stat(d)
+            except OSError:
+                continue                    # no esta (aun): se mira otra vez luego
+            self._ids_seen.add(d)
+            if st.st_ino > 0:
+                self.folder_ids[d] = int(st.st_ino)
+
+    def prune_folder_ids(self):
+        """Olvida los numeros de carpetas que ya no tienen nada en la
+        biblioteca. Solo al arrancar: con la pila de deshacer vacia."""
+        vivas = self.data_folders()
+        self.folder_ids = {p: n for p, n in self.folder_ids.items() if p in vivas}
+
+    def find_renamed_folders(self) -> list[tuple[str, str]]:
+        """Parejas (ruta vieja, ruta nueva) de carpetas renombradas fuera de
+        DriloBoard. Se busca en la misma carpeta madre la que tiene el mismo
+        numero en el disco; sin numero apuntado (bibliotecas de antes), la
+        unica carpeta nueva que tiene todos los archivos que se conocian."""
+        conocidas = self.data_folders()
+        por_madre: dict[str, list[str]] = {}
+        for p in set(self.folder_ids) | conocidas:
+            por_madre.setdefault(os.path.dirname(p), []).append(p)
+        archivos_de: dict[str, set[str]] = {}
+        for d in (self.notes, self.edits, self.video_marks, self.video_reviews,
+                  self.video_arcs, self.video_splines, self.times):
+            for p in d:
+                archivos_de.setdefault(os.path.dirname(p), set()).add(
+                    canon_path(os.path.basename(p)))
+        pares: list[tuple[str, str]] = []
+        for madre in sorted(por_madre, key=len):
+            if not madre or any(madre == a or madre.startswith(a.rstrip(os.sep) + os.sep)
+                                for a, _ in pares):
+                continue
+            try:
+                dev_madre = os.stat(madre).st_dev
+                with os.scandir(madre) as it:
+                    entradas = list(it)
+            except OSError:
+                continue
+            nombres: set[str] = set()
+            por_numero: dict[int, list[str]] = {}
+            subcarpetas: list[str] = []
+            for e in entradas:
+                try:
+                    if e.name.startswith(".") or not e.is_dir(follow_symlinks=False):
+                        continue
+                    nombre = canon_path(e.name)
+                    nombres.add(nombre)
+                    ruta = canon_path(e.path)
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if st.st_dev != dev_madre:
+                    continue                # un disco montado ahi: no es la misma carpeta
+                subcarpetas.append(ruta)
+                if st.st_ino > 0:
+                    por_numero.setdefault(int(st.st_ino), []).append(ruta)
+            usadas = {b for _, b in pares}
+            for p in sorted(por_madre[madre]):
+                if canon_path(os.path.basename(p)) in nombres:
+                    continue                # sigue ahi con el mismo nombre
+                nueva = None
+                n = self.folder_ids.get(p)
+                if n:
+                    hits = por_numero.get(n) or []
+                    if len(hits) == 1:
+                        nueva = hits[0]
+                elif p in conocidas and archivos_de.get(p):
+                    buscados = archivos_de[p]
+                    cands = []
+                    for c in subcarpetas:
+                        if c in conocidas or c in self.folder_ids:
+                            continue
+                        try:
+                            tiene = {canon_path(x) for x in os.listdir(c)}
+                        except OSError:
+                            continue
+                        if buscados <= tiene:
+                            cands.append(c)
+                    if len(cands) == 1:
+                        nueva = cands[0]
+                if nueva and nueva != p and nueva not in usadas:
+                    pares.append((p, nueva))
+                    usadas.add(nueva)
+        # solo cuentan las que tienen algo: los nombres viejos que se guardan
+        # para deshacer no se mueven si ya no queda nada bajo ellos
+        return [(a, b) for a, b in pares
+                if a in conocidas or any(k.startswith(a.rstrip(os.sep) + os.sep)
+                                         for k in conocidas)]
+
+    def relink_renamed_folders(self, refresh: bool = True) -> list[tuple[str, str]]:
+        """Si una carpeta se renombro en Finder, la biblioteca pasa a su nombre
+        nuevo con todas sus notas. No es un paso de deshacer: deshacerlo
+        volveria a un nombre que ya no existe en el disco."""
+        if self._closing or self._editors:
+            return []
+        hechas: list[tuple[str, str]] = []
+        for _ in range(8):                  # una carpeta y luego otra de dentro...
+            pares = self.find_renamed_folders()
+            if not pares:
+                break
+            if not hechas and refresh:
+                self.commit_note()
+                self.tracker.flush()
+            self._remap_folders(pares, refresh=refresh)
+            hechas += pares
+        self.remember_folder_ids()
+        return hechas
+
+    def _say_renamed(self, pares: list[tuple[str, str]]):
+        if len(pares) == 1 and not _blind:     # a ciegas no se dicen nombres
+            a, b = pares[0]
+            texto = "Folder '%s' was renamed to '%s': its notes go with it." % (
+                os.path.basename(a), os.path.basename(b))
+        else:
+            texto = ("%d folders were renamed outside DriloBoard: their notes go with them."
+                     % len(pares) if len(pares) > 1 else
+                     "A folder was renamed outside DriloBoard: its notes go with it.")
+        self.statusBar().showMessage(texto, 8000)
+
+    def _on_app_state(self, estado):
+        if estado == Qt.ApplicationState.ApplicationActive and not self._closing:
+            QTimer.singleShot(0, self._check_renamed)
+
+    def _check_renamed(self):
+        pares = self.relink_renamed_folders()
+        if pares:
+            self._say_renamed(pares)
 
     # ---------------- estado ---------------------------------------------- #
     def touch(self):
@@ -31091,6 +31301,7 @@ class MainWindow(QMainWindow):
             "empties": sorted(self.empties),
             "folders_done": sorted(self.folders_done),
             "folders_auto": sorted(self.folders_auto),
+            "folder_ids": self.folder_ids,
             "track_time": self.tracker.enabled,
             "show_timer": self.show_timer,
             "times": self.times,
@@ -31202,6 +31413,11 @@ class MainWindow(QMainWindow):
             crudo = data.get(clave)
             if isinstance(crudo, list):
                 destino.update(canon_path(p) for p in crudo if isinstance(p, str))
+        crudo = data.get("folder_ids")
+        self.folder_ids = {canon_path(p): int(n) for p, n in crudo.items()
+                           if isinstance(p, str) and p and isinstance(n, int)
+                           and not isinstance(n, bool) and n > 0} \
+            if isinstance(crudo, dict) else {}
         self.export_dir = data.get("export_dir", "")
         self.export_opts = clean_export_opts(data.get("export_opts"))
         self._set_mode(self.cmb_folder_order, data.get("folder_order", "manual"))

@@ -155,8 +155,11 @@ becomes a tree at any depth; empty and hidden subfolders (and hidden files such
 as `.*` / macOS `._*`) are left out, and expanded branches are remembered.
 Create **virtual folders** (right-click ▸ *New virtual folder…*) to group real
 folders inside DriloBoard without touching the disk, drag folders in or out, and
-tint real or virtual folders with *Folder colour*. If a folder was moved or
-renamed on disk (*not found*), right-click ▸ *Relocate folder…* repoints it
+tint real or virtual folders with *Folder colour*. Rename a folder in Finder or
+Explorer — a student's, a class's or the one you added — and DriloBoard follows
+it by itself the next time you come back to it (or press *Refresh*): it keeps
+every grade, comment, category, edit and rubric. If a folder was moved
+somewhere else on disk (*not found*), right-click ▸ *Relocate folder…* repoints it
 together with all of its grades, comments, categories, edits and rubrics. After
 each folder's name, a small icon and a number say how many images, videos,
 sounds and files not submitted it holds — dimmed for a kind that is not being

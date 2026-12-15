@@ -32,7 +32,8 @@ SUITES = ["test_bug_zoom.py", "test_edicion.py", "test_dibujo.py",
           "test_carpetas_virtuales.py", "test_laser_arcos.py",
           "test_auditoria_p0.py", "test_ia_y_mcp_rapido.py", "test_optimizacion_core.py",
           "test_optimizacion_media.py", "test_filtros_orden_stats.py", "test_ab_lotes_mcp.py",
-          "test_hover_y_ease.py", "test_borrar_parrafo.py"]
+          "test_hover_y_ease.py", "test_borrar_parrafo.py",
+          "test_renombrar_carpetas.py"]
 
 entorno = dict(os.environ, QT_QPA_PLATFORM="offscreen")
 entorno.setdefault("SCRATCH", str(RAIZ / "tests" / "_tmp"))

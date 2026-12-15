@@ -146,7 +146,11 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
   sin tocar el disco. Arrastra carpetas dentro o fuera (o usa *Move to virtual
   folder*); borrar una carpeta virtual mantiene intactas las carpetas reales de
   dentro. Clic derecho ▸ *Folder colour* tiñe cualquier carpeta real o virtual.
-- **Reubicar una carpeta movida**: si una carpeta cambió de sitio o de nombre en
+- **Carpetas renombradas**: si cambias el nombre de una carpeta en Finder o en
+  el Explorador (la de un alumno, la de la clase o la que añadiste), DriloBoard
+  la sigue solo al volver a él (o al pulsar *Refresh*) y conserva todas sus
+  notas, comentarios, categorías, ediciones y rúbricas.
+- **Reubicar una carpeta movida**: si una carpeta cambió de sitio en
   el disco (aparece *not found*), clic derecho ▸ *Relocate folder…* la reapunta
   junto con todas sus notas, comentarios, categorías, ediciones, anotaciones y
   rúbricas de un golpe.

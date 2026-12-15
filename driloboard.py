@@ -31161,7 +31161,9 @@ class MainWindow(QMainWindow):
                     nombre = canon_path(e.name)
                     nombres.add(nombre)
                     ruta = canon_path(e.path)
-                    st = e.stat(follow_symlinks=False)
+                    # os.stat y no e.stat(): en Windows la de scandir trae el
+                    # numero de la carpeta y el del disco a cero
+                    st = os.stat(e.path, follow_symlinks=False)
                 except OSError:
                     continue
                 if st.st_dev != dev_madre:

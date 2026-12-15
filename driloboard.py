@@ -36,7 +36,7 @@ from collections import OrderedDict, deque
 from pathlib import Path
 
 APP_NAME = "DriloBoard"
-VERSION = "3.2.0"
+VERSION = "3.2.1"
 MAC = sys.platform == "darwin"
 
 
@@ -1550,6 +1550,19 @@ def with_name(texto: str, path: str | None) -> str:
 
 def shown_text(texto: str) -> str:
     return texto.plain if _blind and isinstance(texto, NamedText) else str(texto)
+
+
+def file_date_text(path: str | None) -> str:
+    """Fecha y hora del archivo para el pie del visor: la de su ultima
+    modificacion. La de creacion no: al copiar o descargar el archivo pasa a
+    ser la de la copia, y la de modificacion sigue siendo la del trabajo."""
+    if not path or is_empty_file(path):
+        return ""
+    try:
+        t = os.stat(path).st_mtime
+    except OSError:
+        return ""
+    return datetime.datetime.fromtimestamp(t).strftime("%d/%m/%Y  %H:%M")
 
 
 def format_duration(ms: int | None) -> str:
@@ -17710,7 +17723,8 @@ class PreviewPane(QWidget):
 
     def _show_caption(self, path: str | None, *partes: str):
         """El pie de un archivo ya abierto, con su nota y su comentario detras."""
-        self._caption_args = (path, *partes)
+        fecha = file_date_text(path)
+        self._caption_args = (path, *partes, *((fecha,) if fecha else ()))
         self._paint_caption()
 
     def _paint_caption(self):

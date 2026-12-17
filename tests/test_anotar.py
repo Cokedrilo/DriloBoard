@@ -16,7 +16,7 @@ TMP.mkdir(parents=True, exist_ok=True)
 MUESTRA = APP / "tests" / "datos" / "muestra.webm"      # 3 s a 15 fps, 320 x 180
 
 from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QImage
+from PySide6.QtGui import QImage, QTextCursor
 from PySide6.QtWidgets import QApplication
 
 app = QApplication(sys.argv)
@@ -257,6 +257,43 @@ assert espera(lambda: not p._rv_dirty, 3000), "no se guardo solo"
 assert p.reviews()[0]["comment"].endswith("derecho")
 print("   sin Intro: se guarda solo a los 0,7 s")
 
+# pausa tras espacio o salto de linea: autoguardar no borra el espacio ni lleva el cursor al principio
+rb.txt.setPlainText("Revisa el arco ")
+rb.txt.moveCursor(QTextCursor.MoveOperation.End)
+assert rb.txt.textCursor().position() == len("Revisa el arco ")
+assert espera(lambda: not p._rv_dirty, 3000), "no se guardo con espacio final"
+assert p.reviews()[0]["comment"] == "Revisa el arco", p.reviews()[0]
+assert rb.txt.toPlainText() == "Revisa el arco ", repr(rb.txt.toPlainText())
+assert rb.txt.textCursor().position() == len("Revisa el arco "), rb.txt.textCursor().position()
+rb.txt.insertPlainText("del brazo")
+assert rb.txt.toPlainText() == "Revisa el arco del brazo", repr(rb.txt.toPlainText())
+
+rb.txt.setPlainText("Primera linea\n")
+rb.txt.moveCursor(QTextCursor.MoveOperation.End)
+assert espera(lambda: not p._rv_dirty, 3000)
+assert p.reviews()[0]["comment"] == "Primera linea", p.reviews()[0]
+assert rb.txt.toPlainText() == "Primera linea\n", repr(rb.txt.toPlainText())
+assert rb.txt.textCursor().position() == len("Primera linea\n"), rb.txt.textCursor().position()
+rb.txt.insertPlainText("Segunda linea")
+assert rb.txt.toPlainText() == "Primera linea\nSegunda linea", repr(rb.txt.toPlainText())
+p.flush_review()
+assert p.reviews()[0]["comment"] == "Primera linea\nSegunda linea"
+
+# Ctrl+Z de la ventana sigue actualizando la caja del mismo fotograma y deja el cursor al final
+w.undo()
+assert rb.txt.toPlainText() == "Primera linea", repr(rb.txt.toPlainText())
+assert rb.txt.textCursor().position() == len("Primera linea"), rb.txt.textCursor().position()
+
+# variacion de 1 ms al asentarse el fotograma real: no fuerza flush ni mueve el cursor
+rb.txt.setPlainText("Ajuste fino ")
+rb.txt.moveCursor(QTextCursor.MoveOperation.End)
+p._frame_start_us += 1000
+p._sync_review()
+assert p._rv_dirty, "un desfase de 1 ms en el mismo fotograma no debe vaciar el texto pendiente"
+assert rb.txt.toPlainText() == "Ajuste fino " and rb.txt.textCursor().position() == len("Ajuste fino ")
+p._frame_start_us -= 1000
+print("   autoguardar tras espacio/salto y asentar el fotograma mantienen el cursor al final")
+
 # y si se cambia de fotograma antes, no se pierde ni va al fotograma nuevo
 rb.txt.setPlainText("Primer comentario, sin guardar")
 p.step_frame(3)
@@ -267,6 +304,11 @@ assert rb.comment() == "" and p.overlay.shapes == [], "el fotograma 8 esta limpi
 print("   cambiar de fotograma guarda lo escrito en el fotograma de antes")
 
 # un comentario solo, sin dibujo, en otro fotograma
+rb.txt.setPlainText("   ")
+rb.txt.moveCursor(QTextCursor.MoveOperation.End)
+assert espera(lambda: not p._rv_dirty, 3000)
+assert rb.txt.toPlainText() == "   " and rb.txt.textCursor().position() == 3, (
+    repr(rb.txt.toPlainText()), rb.txt.textCursor().position())
 rb.txt.setPlainText("Aqui falta peso")
 rb.txt.submitted.emit()
 assert len(p.reviews()) == 2 and p.reviews()[1]["draw"] == [] and p.reviews()[1]["frame"] == 8
@@ -274,6 +316,15 @@ assert rb.b_list.text() == "Comments (2)"
 textos = [a.text() for a in rb.menu_list.actions()]
 assert textos[0].startswith("[0:00.3 · frame 5]") and textos[1].endswith("Aqui falta peso"), textos
 print("   lista de comentarios: %s" % " | ".join(textos))
+
+# volver a un fotograma ya comentado deja el cursor al final, listo para seguir escribiendo
+p.jump_review(-1)
+assert en_fotograma(5)
+assert rb.txt.toPlainText() == "Primer comentario, sin guardar", repr(rb.txt.toPlainText())
+assert rb.txt.textCursor().position() == len("Primer comentario, sin guardar"), rb.txt.textCursor().position()
+p.jump_review(1)
+assert en_fotograma(8)
+assert rb.txt.toPlainText() == "Aqui falta peso" and rb.txt.textCursor().position() == len("Aqui falta peso")
 
 # ---- moverse entre comentarios y verlos sin anotar ------------------------------ #
 print("\n5. VERLOS SIN ANOTAR")

@@ -36,7 +36,7 @@ from collections import OrderedDict, deque
 from pathlib import Path
 
 APP_NAME = "DriloBoard"
-VERSION = "3.2.1"
+VERSION = "3.2.2"
 MAC = sys.platform == "darwin"
 
 
@@ -10460,7 +10460,9 @@ class ReviewBar(QWidget):
         if self.txt.toPlainText() != texto:
             self.txt.blockSignals(True)
             self.txt.setPlainText(texto)
+            self.txt.moveCursor(QTextCursor.MoveOperation.End)   # para seguir escribiendo
             self.txt.blockSignals(False)
+            self.txt._fit()
 
     def comment(self) -> str:
         return self.txt.toPlainText()
@@ -17098,6 +17100,7 @@ class PreviewPane(QWidget):
         self.review_on = False                      # el modo anotar, que se mantiene de video a video
         self._review_tool = "trazo"
         self._rv_key = None                         # (video, ms) de lo que ensena la barra
+        self._rv_bar_key = None                     # (video, ms) cargado en la caja del comentario
         self._rv_dirty = False                      # comentario escrito y sin guardar
         self._rv_list_sig = None
         self._frame_start_us = 0                    # inicio del fotograma que se ve
@@ -18071,6 +18074,7 @@ class PreviewPane(QWidget):
         self._active_arc_id = None
         self._active_spline_id = None
         self._rv_key = None
+        self._rv_bar_key = None
         self._rv_list_sig = None
         qt_call(self.player, "stop")
         self.item.setPixmap(QPixmap())
@@ -18127,6 +18131,7 @@ class PreviewPane(QWidget):
             self.video_bar.hide()
             self.rv_track.hide()
             self._rv_key = None
+            self._rv_bar_key = None
             self._apply_review_ui()
         self._enable_shortcuts()
 
@@ -18481,6 +18486,7 @@ class PreviewPane(QWidget):
             qt_call(self.player, "pause")                 # se anota sobre un fotograma quieto
         if not self.review_on:
             self.flush_review()
+            self._rv_bar_key = None
         self._apply_review_ui()
         self._sync_review(force=True)
         if self.showing_video and self._fitted:
@@ -18501,6 +18507,10 @@ class PreviewPane(QWidget):
                                     and (activo or PreviewPane.show_comments))
             self.overlay.set_tool(self._review_tool if activo else None)
 
+    def _same_review_frame(self, clave, ms: int) -> bool:
+        return (clave is not None and clave[0] == self.loaded_path
+                and abs(ms - clave[1]) < self._review_tol())
+
     def _sync_review(self, force: bool = False):
         """Pone al dia lo que depende del fotograma: el dibujo encima, el
         comentario (en la barra, o abajo en el video), las marcas de la barra
@@ -18509,13 +18519,16 @@ class PreviewPane(QWidget):
             return
         a = self._review_here()
         ms = a["ms"] if a else self._review_ms_now()
-        if (self.loaded_path, ms) != self._rv_key:
-            self.flush_review()                 # lo escrito, al fotograma que se deja
+        mismo = self._same_review_frame(self._rv_key, ms)
+        if not mismo:
+            self.flush_review(sync=False)       # lo escrito, al fotograma que se deja
             a = self._review_here()
             ms = a["ms"] if a else self._review_ms_now()
             force = True
         elif not force:
             return
+        elif a is None and self._rv_key is not None:
+            ms = self._rv_key[1]                # mismo fotograma sin guardar aun: no mover su ms
         self._rv_key = (self.loaded_path, ms)
         lista = self.reviews()
         self.sld_pos.set_review_marks([x["ms"] for x in lista])
@@ -18547,8 +18560,15 @@ class PreviewPane(QWidget):
         self.b_rv_prev.setVisible(bool(lista))
         self.b_rv_next.setVisible(bool(lista))
         if self.review_on:
+            mismo_caja = self._same_review_frame(self._rv_bar_key, ms)
+            self._rv_bar_key = (self.loaded_path, ms)
             if not self._rv_dirty:
-                self.review_bar.set_comment(a["comment"] if a else "")
+                texto = a["comment"] if a else ""
+                # en el mismo fotograma, si lo guardado solo se diferencia en los
+                # espacios finales que el usuario acaba de escribir, no se toca la
+                # caja: setPlainText devolveria el cursor al principio
+                if not mismo_caja or self.review_bar.comment().rstrip() != texto:
+                    self.review_bar.set_comment(texto)
             dur = self.player.duration() if self.player is not None else 0
             n_total = self.frame_index(dur * 1000) or 1
             marca = review_stamp(ms, self.frame_index(ms * 1000))
@@ -18616,7 +18636,7 @@ class PreviewPane(QWidget):
     def _review_desc(self, que: str, ms: int) -> str:
         return "%s on frame %d" % (que, self.frame_index(ms * 1000))
 
-    def flush_review(self):
+    def flush_review(self, *, sync: bool = True):
         """Guarda el comentario escrito y aun no guardado, en el fotograma en que se escribio."""
         self._rv_timer.stop()
         if not self._rv_dirty:
@@ -18628,7 +18648,7 @@ class PreviewPane(QWidget):
         self._store_review(ms, comment=self.review_bar.comment(),
                            desc=self._review_desc("comment", ms))
         self._rv_list_sig = None
-        if self.showing_video:
+        if sync and self.showing_video:
             self._sync_review(force=True)
 
     def _on_review_typed(self):

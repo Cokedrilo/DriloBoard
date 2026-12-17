@@ -532,10 +532,11 @@ assert not visor.touch_on(w.b_settings) and w.b_settings.sizeHint().height() == 
 w.close()
 print("    se cambian sin reiniciar y se recuerdan")
 
-print("11. TRACKPAD DEL MAC: DOS DEDOS HACEN PANEO FUERA DEL MODO IPAD")
+print("11. TRACKPAD DEL MAC: SCROLL SUAVE PARA ZOOM Y PINCHAR+ARRASTRAR PARA MOVER")
 poner(touch="off")
 sc = visor.QGraphicsScene(0, 0, 1600, 1200)
 zv = visor.ZoomView(sc)
+zv.setDragMode(visor.QGraphicsView.DragMode.ScrollHandDrag)
 zv.resize(400, 300)
 zv.show()
 pasos(4)
@@ -544,34 +545,48 @@ zv.centerOn(800, 600)
 pasos()
 hz, vz = zv.horizontalScrollBar(), zv.verticalScrollBar()
 assert hz.maximum() > 100 and vz.maximum() > 100
-x0, y0, m0 = hz.value(), vz.value(), zv.transform().m11()
+m0 = zv.transform().m11()
 cz = zv.viewport().rect().center()
 gz = zv.viewport().mapToGlobal(cz)
 
-# inicio y fin de gesto con delta (0, 0): no hacen zoom
-for fase in (Qt.ScrollPhase.ScrollBegin, Qt.ScrollPhase.ScrollEnd):
+# inicio, fin, inercia al soltar y gesto lateral: no cambian el zoom
+for fase, pix, ang in (
+    (Qt.ScrollPhase.ScrollBegin, QPoint(0, 0), QPoint(0, 0)),
+    (Qt.ScrollPhase.ScrollEnd, QPoint(0, 0), QPoint(0, 0)),
+    (Qt.ScrollPhase.ScrollMomentum, QPoint(0, 40), QPoint(0, 160)),
+    (Qt.ScrollPhase.ScrollUpdate, QPoint(-30, 0), QPoint(-120, 0)),
+):
     QCoreApplication.sendEvent(zv.viewport(), QWheelEvent(
-        QPointF(cz), QPointF(gz), QPoint(0, 0), QPoint(0, 0),
+        QPointF(cz), QPointF(gz), pix, ang,
         B.NoButton, Qt.KeyboardModifier.NoModifier, fase, False))
-assert abs(zv.transform().m11() - m0) < 1e-6, "inicio/fin de trackpad no debe hacer zoom"
+assert abs(zv.transform().m11() - m0) < 1e-6, "inicio/fin/inercia/lateral no deben hacer zoom"
 
-# dos dedos en diagonal (ScrollUpdate + ScrollMomentum): paneo en X e Y sin zoom
-QCoreApplication.sendEvent(zv.viewport(), QWheelEvent(
-    QPointF(cz), QPointF(gz), QPoint(-24, -18), QPoint(-96, -72),
-    B.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.ScrollUpdate, False))
-assert hz.value() == x0 + 24 and vz.value() == y0 + 18, (hz.value() - x0, vz.value() - y0)
-assert abs(zv.transform().m11() - m0) < 1e-6, "dos dedos en trackpad no deben cambiar el zoom"
-QCoreApplication.sendEvent(zv.viewport(), QWheelEvent(
-    QPointF(cz), QPointF(gz), QPoint(10, 6), QPoint(40, 24),
-    B.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.ScrollMomentum, False))
-assert hz.value() == x0 + 14 and vz.value() == y0 + 12 and abs(zv.transform().m11() - m0) < 1e-6
-
-# Cmd/Ctrl + dos dedos en el trackpad: zoom suave proporcional (no 1.15x por pixel)
-QCoreApplication.sendEvent(zv.viewport(), QWheelEvent(
-    QPointF(cz), QPointF(gz), QPoint(0, 8), QPoint(0, 32),
-    B.NoButton, Qt.KeyboardModifier.ControlModifier, Qt.ScrollPhase.ScrollUpdate, False))
+# scroll vertical suave en trackpad: proporcional a los pixeles (mucho mas suave que 1.15x/evento)
+for _ in range(10):
+    QCoreApplication.sendEvent(zv.viewport(), QWheelEvent(
+        QPointF(cz), QPointF(gz), QPoint(0, 15), QPoint(0, 60),
+        B.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.ScrollUpdate, False))
 m1 = zv.transform().m11()
-assert m0 < m1 < m0 * 1.08, (m0, m1)
+esperado = m0 * (2.0 ** (150.0 / visor.TRACKPAD_ZOOM_PX))
+assert abs(m1 - esperado) < 1e-4, (m1, esperado)
+assert m1 < m0 * 1.25, "150 px de gesto deben acercar con suavidad, no dispararse"
+
+# pinchar y arrastrar con clic izquierdo mueve la imagen ampliada
+zv.centerOn(800, 600)
+pasos()
+x0, y0 = hz.value(), vz.value()
+p1, p2 = QPointF(200, 150), QPointF(140, 110)
+vpz = zv.viewport()
+QCoreApplication.sendEvent(vpz, QMouseEvent(
+    T.MouseButtonPress, p1, QPointF(vpz.mapToGlobal(p1.toPoint())),
+    B.LeftButton, B.LeftButton, Qt.KeyboardModifier.NoModifier))
+QCoreApplication.sendEvent(vpz, QMouseEvent(
+    T.MouseMove, p2, QPointF(vpz.mapToGlobal(p2.toPoint())),
+    B.NoButton, B.LeftButton, Qt.KeyboardModifier.NoModifier))
+QCoreApplication.sendEvent(vpz, QMouseEvent(
+    T.MouseButtonRelease, p2, QPointF(vpz.mapToGlobal(p2.toPoint())),
+    B.LeftButton, B.NoButton, Qt.KeyboardModifier.NoModifier))
+assert hz.value() == x0 + 60 and vz.value() == y0 + 40, (hz.value() - x0, vz.value() - y0)
 
 # rueda horizontal de raton (dy == 0): no hace zoom
 QCoreApplication.sendEvent(zv.viewport(), QWheelEvent(
@@ -579,32 +594,33 @@ QCoreApplication.sendEvent(zv.viewport(), QWheelEvent(
     B.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
 assert abs(zv.transform().m11() - m1) < 1e-6, "rueda horizontal no debe alejar"
 
-# rueda vertical de raton: sigue haciendo zoom de siempre
+# rueda vertical de raton: sigue haciendo zoom de siempre (1.15x)
 QCoreApplication.sendEvent(zv.viewport(), QWheelEvent(
     QPointF(cz), QPointF(gz), QPoint(), QPoint(0, 120),
     B.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
 assert abs(zv.transform().m11() - m1 * 1.15) < 1e-4
 zv.close()
 
-# tambien en el editor (CropView) fuera del modo iPad
+# en el editor (CropView) fuera del modo iPad: pasos finos del trackpad se acumulan
+# sin perderse por redondeo del deslizador entero
 d2 = visor.EditorDialog(str(ruta), None)
 d2.resize(900, 700)
 d2.show()
 pasos(6)
 assert not visor.touch_on(d2.view)
-d2.set_zoom(300)
+d2.set_zoom(50)
+d2.sld_zoom.setValue(50)
 pasos()
-he, ve = d2.view.horizontalScrollBar(), d2.view.verticalScrollBar()
-ex0, ey0, ez0 = he.value(), ve.value(), d2.sld_zoom.value()
 ce = d2.view.viewport().rect().center()
 ge = d2.view.viewport().mapToGlobal(ce)
-QCoreApplication.sendEvent(d2.view.viewport(), QWheelEvent(
-    QPointF(ce), QPointF(ge), QPoint(-20, -15), QPoint(-80, -60),
-    B.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.ScrollUpdate, False))
-assert he.value() == ex0 + 20 and ve.value() == ey0 + 15 and d2.sld_zoom.value() == ez0
+for _ in range(15):
+    QCoreApplication.sendEvent(d2.view.viewport(), QWheelEvent(
+        QPointF(ce), QPointF(ge), QPoint(0, 10), QPoint(0, 40),
+        B.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.ScrollUpdate, False))
+assert d2.sld_zoom.value() > 55, d2.sld_zoom.value()
 d2._sig_inicial = visor.edit_signature(d2.edit)
 d2.close()
-print("    dos dedos hacen paneo en X/Y en visor y editor; Cmd+gesto y raton hacen zoom")
+print("    scroll suave en trackpad sin inercia; pinchar y arrastrar mueve; raton igual")
 
 v.close()
 print("\nOK ipad")

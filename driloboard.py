@@ -36,7 +36,7 @@ from collections import OrderedDict, deque
 from pathlib import Path
 
 APP_NAME = "DriloBoard"
-VERSION = "3.2.3"
+VERSION = "3.2.4"
 MAC = sys.platform == "darwin"
 
 
@@ -8584,13 +8584,13 @@ def _pan_release(view, e) -> bool:
     return True
 
 
+TRACKPAD_ZOOM_PX = 600.0            # pixeles de gesto para doblar el zoom (2x)
+
+
 def _finger_pan(view, e) -> bool:
-    """Dos dedos en el trackpad (o un dedo en el iPad) arrastran la imagen;
-    el zoom queda para el pellizco, la rueda de un raton o Cmd/Ctrl+gesto."""
-    if not finger_scroll(e):
-        return False
-    mods = getattr(e, "modifiers", None)
-    if mods is not None and (mods() & Qt.KeyboardModifier.ControlModifier):
+    """En el iPad, un dedo que se arrastra sobre la imagen la mueve (el zoom es
+    el pellizco). Con un raton, o fuera del modo iPad, la rueda/scroll hace zoom."""
+    if not (touch_on(view) and finger_scroll(e)):
         return False
     pix = e.pixelDelta()
     if not pix.isNull():
@@ -8607,15 +8607,19 @@ def _finger_pan(view, e) -> bool:
 
 
 def _wheel_zoom_factor(e, paso: float) -> float | None:
-    """Factor de zoom para la rueda de un raton (o Cmd/Ctrl+trackpad).
-    None si no hay desplazamiento vertical (p. ej. rueda lateral o fin de gesto)."""
+    """Factor de zoom para la rueda de un raton o el scroll del trackpad.
+    En trackpad escala suavemente por pixeles y se frena al levantar los dedos
+    (sin inercia); con rueda de raton aplica un paso fijo por muesca."""
     if finger_scroll(e):
+        fase = getattr(e, "phase", None)
+        if fase is not None and fase() == Qt.ScrollPhase.ScrollMomentum:
+            return None
         pix = getattr(e, "pixelDelta", None)
         if pix is not None and not pix().isNull():
             dy = pix().y()
-            return max(0.5, min(2.0, paso ** (dy / 40.0))) if dy else None
+            return max(0.5, min(2.0, 2.0 ** (dy / TRACKPAD_ZOOM_PX))) if dy else None
         dy = e.angleDelta().y()
-        return max(0.5, min(2.0, paso ** (dy / 120.0))) if dy else None
+        return max(0.5, min(2.0, 2.0 ** (dy / (TRACKPAD_ZOOM_PX * 4.0)))) if dy else None
     dy = e.angleDelta().y()
     if not dy:
         return None
@@ -8655,21 +8659,31 @@ class ZoomView(QGraphicsView):
                     and (e.position().toPoint() - ini).manhattanLength() <= 4):
                 self.clicked.emit()
 
+    def _apply_zoom(self, f: float):
+        t = self.transform()
+        actual = math.hypot(t.m11(), t.m12())
+        if actual <= 0:
+            return
+        destino = max(0.02, min(32.0, actual * f))
+        if abs(destino - actual) < 1e-6:
+            return
+        k = destino / actual
+        self.scale(k, k)
+        self.zoomed.emit()
+
     def wheelEvent(self, e):
         if _finger_pan(self, e):
             return
         f = _wheel_zoom_factor(e, 1.15)
         if f is not None:
-            self.scale(f, f)
-            self.zoomed.emit()
+            self._apply_zoom(f)
         if hasattr(e, "accept"):
             e.accept()
 
     def viewportEvent(self, e):
         f = _pinch_factor(e)
         if f is not None:                   # pellizco (trackpad, o dos dedos en el iPad)
-            self.scale(f, f)
-            self.zoomed.emit()
+            self._apply_zoom(f)
             return True
         return super().viewportEvent(e)
 
@@ -9640,7 +9654,10 @@ class ReviewOverlay(QGraphicsItem):
                    if tool in ("arc", "spline") else
                    Qt.MouseButton.LeftButton if tool else Qt.MouseButton.NoButton)
         self.setAcceptedMouseButtons(botones)
-        self.setCursor(Qt.CursorShape.CrossCursor if tool else Qt.CursorShape.ArrowCursor)
+        if tool:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self.unsetCursor()
         self.update()
 
     def set_arcs(self, arcs: list[dict], current_ms: float | None, tol_ms: float = 20.0):
@@ -22609,9 +22626,15 @@ class EditorDialog(QDialog):
 
     def zoom_by(self, factor: float):
         # se parte del valor del deslizador, no de la transformacion: si esta
-        # aun no es valida (ventana sin dibujar), la rueda se quedaba muerta
-        self.sld_zoom.setValue(int(round(
-            max(ZOOM_MIN, min(ZOOM_MAX, self.sld_zoom.value() * factor)))))
+        # aun no es valida (ventana sin dibujar), la rueda se quedaba muerta.
+        # _zoom_f conserva los decimales entre pasos finos del trackpad.
+        v = self.sld_zoom.value()
+        base = getattr(self, "_zoom_f", None)
+        if base is None or int(round(base)) != v:
+            base = float(v)
+        nuevo = max(float(ZOOM_MIN), min(float(ZOOM_MAX), base * factor))
+        self._zoom_f = nuevo
+        self.sld_zoom.setValue(int(round(nuevo)))
 
     def on_zoom_slider(self, pct: int):
         self._auto_fit = False              # a partir de aqui manda el usuario
@@ -24033,9 +24056,9 @@ the arrow keys and the preview follows.</li>
 <li>The <b>viewer header</b>, above the picture, has the zoom on its left:
 <i>Fit</i> (key <b>0</b>) frames the whole picture, <i>100%</i> shows it at its
 real size, and <b>−</b> / <b>+</b> zoom out and in by steps, with the current
-percentage between them. The mouse wheel zooms too, and dragging (or the middle mouse
-button) pans; on a trackpad, two fingers pan and pinching (or <b>Ctrl</b> + two fingers)
-zooms. Next to the zoom, the <b>speech bubble</b> shows or hides the comments
+percentage between them. The wheel (or two-finger trackpad scroll, or pinching) zooms,
+and clicking and dragging (or the middle mouse button) pans. Next to the zoom, the
+<b>speech bubble</b> shows or hides the comments
 and drawings on video frames (crossed out: hidden; hiding deletes nothing, and
 while you annotate they always show). The file name is in the middle.</li>
 <li><b>Double-click an image to open the editor</b> (videos and GIFs open in the

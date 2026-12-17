@@ -203,7 +203,9 @@ queda abierta mientras trabajas, así que puedes ir siguiéndola.
   - La **cabecera del visor**, encima de la imagen, lleva el zoom a la
     izquierda: *Fit* (o la tecla `0`) la encuadra entera, *100%* la pone a su
     tamaño real, y **−** y **+** alejan y acercan a pasos, con el porcentaje en
-    medio. La rueda también hace zoom y arrastrando se mueve. Al lado, el
+    medio. La rueda del ratón también hace zoom y arrastrando se mueve; con el
+    trackpad, dos dedos hacen paneo y el pellizco (o `⌘`/`Ctrl` + dos dedos)
+    hace zoom. Al lado, el
     **bocadillo** muestra u oculta en todos los visores los comentarios y dibujos
     de los fotogramas de vídeo (tachado: ocultos; ocultar no borra nada, y
     anotando se ven siempre). El nombre del archivo va en medio.

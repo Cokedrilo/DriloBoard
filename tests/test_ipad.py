@@ -532,5 +532,79 @@ assert not visor.touch_on(w.b_settings) and w.b_settings.sizeHint().height() == 
 w.close()
 print("    se cambian sin reiniciar y se recuerdan")
 
+print("11. TRACKPAD DEL MAC: DOS DEDOS HACEN PANEO FUERA DEL MODO IPAD")
+poner(touch="off")
+sc = visor.QGraphicsScene(0, 0, 1600, 1200)
+zv = visor.ZoomView(sc)
+zv.resize(400, 300)
+zv.show()
+pasos(4)
+assert not visor.touch_on(zv), "fuera del modo iPad"
+zv.centerOn(800, 600)
+pasos()
+hz, vz = zv.horizontalScrollBar(), zv.verticalScrollBar()
+assert hz.maximum() > 100 and vz.maximum() > 100
+x0, y0, m0 = hz.value(), vz.value(), zv.transform().m11()
+cz = zv.viewport().rect().center()
+gz = zv.viewport().mapToGlobal(cz)
+
+# inicio y fin de gesto con delta (0, 0): no hacen zoom
+for fase in (Qt.ScrollPhase.ScrollBegin, Qt.ScrollPhase.ScrollEnd):
+    QCoreApplication.sendEvent(zv.viewport(), QWheelEvent(
+        QPointF(cz), QPointF(gz), QPoint(0, 0), QPoint(0, 0),
+        B.NoButton, Qt.KeyboardModifier.NoModifier, fase, False))
+assert abs(zv.transform().m11() - m0) < 1e-6, "inicio/fin de trackpad no debe hacer zoom"
+
+# dos dedos en diagonal (ScrollUpdate + ScrollMomentum): paneo en X e Y sin zoom
+QCoreApplication.sendEvent(zv.viewport(), QWheelEvent(
+    QPointF(cz), QPointF(gz), QPoint(-24, -18), QPoint(-96, -72),
+    B.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.ScrollUpdate, False))
+assert hz.value() == x0 + 24 and vz.value() == y0 + 18, (hz.value() - x0, vz.value() - y0)
+assert abs(zv.transform().m11() - m0) < 1e-6, "dos dedos en trackpad no deben cambiar el zoom"
+QCoreApplication.sendEvent(zv.viewport(), QWheelEvent(
+    QPointF(cz), QPointF(gz), QPoint(10, 6), QPoint(40, 24),
+    B.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.ScrollMomentum, False))
+assert hz.value() == x0 + 14 and vz.value() == y0 + 12 and abs(zv.transform().m11() - m0) < 1e-6
+
+# Cmd/Ctrl + dos dedos en el trackpad: zoom suave proporcional (no 1.15x por pixel)
+QCoreApplication.sendEvent(zv.viewport(), QWheelEvent(
+    QPointF(cz), QPointF(gz), QPoint(0, 8), QPoint(0, 32),
+    B.NoButton, Qt.KeyboardModifier.ControlModifier, Qt.ScrollPhase.ScrollUpdate, False))
+m1 = zv.transform().m11()
+assert m0 < m1 < m0 * 1.08, (m0, m1)
+
+# rueda horizontal de raton (dy == 0): no hace zoom
+QCoreApplication.sendEvent(zv.viewport(), QWheelEvent(
+    QPointF(cz), QPointF(gz), QPoint(), QPoint(120, 0),
+    B.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
+assert abs(zv.transform().m11() - m1) < 1e-6, "rueda horizontal no debe alejar"
+
+# rueda vertical de raton: sigue haciendo zoom de siempre
+QCoreApplication.sendEvent(zv.viewport(), QWheelEvent(
+    QPointF(cz), QPointF(gz), QPoint(), QPoint(0, 120),
+    B.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
+assert abs(zv.transform().m11() - m1 * 1.15) < 1e-4
+zv.close()
+
+# tambien en el editor (CropView) fuera del modo iPad
+d2 = visor.EditorDialog(str(ruta), None)
+d2.resize(900, 700)
+d2.show()
+pasos(6)
+assert not visor.touch_on(d2.view)
+d2.set_zoom(300)
+pasos()
+he, ve = d2.view.horizontalScrollBar(), d2.view.verticalScrollBar()
+ex0, ey0, ez0 = he.value(), ve.value(), d2.sld_zoom.value()
+ce = d2.view.viewport().rect().center()
+ge = d2.view.viewport().mapToGlobal(ce)
+QCoreApplication.sendEvent(d2.view.viewport(), QWheelEvent(
+    QPointF(ce), QPointF(ge), QPoint(-20, -15), QPoint(-80, -60),
+    B.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.ScrollUpdate, False))
+assert he.value() == ex0 + 20 and ve.value() == ey0 + 15 and d2.sld_zoom.value() == ez0
+d2._sig_inicial = visor.edit_signature(d2.edit)
+d2.close()
+print("    dos dedos hacen paneo en X/Y en visor y editor; Cmd+gesto y raton hacen zoom")
+
 v.close()
 print("\nOK ipad")

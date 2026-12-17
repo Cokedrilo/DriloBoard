@@ -192,7 +192,9 @@ and *Preview below*, *Names*, *Grades*, *Blind*, *Autoplay*, *Time*) live in the
 **Filters** drop-down in the top-right corner; ticking one does not close it,
 and the button says how many filters are hiding files, as in *Filters (1)*.
 The **viewer header**, above the picture, has the zoom on its left — *Fit* (`0`),
-*100%*, **−** and **+**, with the percentage in between — and a **speech bubble**
+*100%*, **−** and **+**, with the percentage in between (mouse wheel zooms,
+dragging or two fingers on a trackpad pan, and pinch or `Ctrl`/`Cmd` + two
+fingers zoom) — and a **speech bubble**
 that shows or hides the comments and drawings on video frames in every viewer
 (hiding deletes nothing; while annotating they always show). The file name sits in
 the middle and the large-window button on the right.

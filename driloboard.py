@@ -36,7 +36,7 @@ from collections import OrderedDict, deque
 from pathlib import Path
 
 APP_NAME = "DriloBoard"
-VERSION = "3.2.2"
+VERSION = "3.2.3"
 MAC = sys.platform == "darwin"
 
 
@@ -8162,7 +8162,14 @@ def tpx(widget, px: int) -> int:
 def finger_scroll(e) -> bool:
     """Si esa rueda es un desplazamiento de dedo o de trackpad (va poco a
     poco y con fases), y no la rueda de un raton."""
-    return e.phase() != Qt.ScrollPhase.NoScrollPhase or not e.pixelDelta().isNull()
+    fase = getattr(e, "phase", None)
+    if fase is not None and fase() != Qt.ScrollPhase.NoScrollPhase:
+        return True
+    pix = getattr(e, "pixelDelta", None)
+    if pix is not None and not pix().isNull():
+        return True
+    tipo = getattr(e, "deviceType", None)
+    return tipo is not None and tipo() == QInputDevice.DeviceType.TouchPad
 
 
 class IPadInput(QObject):
@@ -8578,16 +8585,41 @@ def _pan_release(view, e) -> bool:
 
 
 def _finger_pan(view, e) -> bool:
-    """En el iPad, un dedo que se arrastra sobre la imagen la mueve (el zoom es
-    el pellizco). Con un raton, o fuera del modo iPad, la rueda sigue siendo zoom."""
-    if not (touch_on(view) and finger_scroll(e)):
+    """Dos dedos en el trackpad (o un dedo en el iPad) arrastran la imagen;
+    el zoom queda para el pellizco, la rueda de un raton o Cmd/Ctrl+gesto."""
+    if not finger_scroll(e):
         return False
-    d = e.pixelDelta() if not e.pixelDelta().isNull() else e.angleDelta() / 2
-    h, v = view.horizontalScrollBar(), view.verticalScrollBar()
-    h.setValue(h.value() - d.x())
-    v.setValue(v.value() - d.y())
+    mods = getattr(e, "modifiers", None)
+    if mods is not None and (mods() & Qt.KeyboardModifier.ControlModifier):
+        return False
+    pix = e.pixelDelta()
+    if not pix.isNull():
+        dx, dy = pix.x(), pix.y()
+    else:
+        ad = e.angleDelta()
+        dx, dy = int(ad.x() / 4), int(ad.y() / 4)
+    if dx or dy:
+        h, v = view.horizontalScrollBar(), view.verticalScrollBar()
+        h.setValue(h.value() - dx)
+        v.setValue(v.value() - dy)
     e.accept()
     return True
+
+
+def _wheel_zoom_factor(e, paso: float) -> float | None:
+    """Factor de zoom para la rueda de un raton (o Cmd/Ctrl+trackpad).
+    None si no hay desplazamiento vertical (p. ej. rueda lateral o fin de gesto)."""
+    if finger_scroll(e):
+        pix = getattr(e, "pixelDelta", None)
+        if pix is not None and not pix().isNull():
+            dy = pix().y()
+            return max(0.5, min(2.0, paso ** (dy / 40.0))) if dy else None
+        dy = e.angleDelta().y()
+        return max(0.5, min(2.0, paso ** (dy / 120.0))) if dy else None
+    dy = e.angleDelta().y()
+    if not dy:
+        return None
+    return paso if dy > 0 else 1 / paso
 
 
 def _pinch_factor(e) -> float | None:
@@ -8626,9 +8658,12 @@ class ZoomView(QGraphicsView):
     def wheelEvent(self, e):
         if _finger_pan(self, e):
             return
-        f = 1.15 if e.angleDelta().y() > 0 else 1 / 1.15
-        self.scale(f, f)
-        self.zoomed.emit()
+        f = _wheel_zoom_factor(e, 1.15)
+        if f is not None:
+            self.scale(f, f)
+            self.zoomed.emit()
+        if hasattr(e, "accept"):
+            e.accept()
 
     def viewportEvent(self, e):
         f = _pinch_factor(e)
@@ -21567,7 +21602,11 @@ class CropView(QGraphicsView):
     def wheelEvent(self, e):
         if _finger_pan(self, e):
             return
-        self.zoomed.emit(1.2 if e.angleDelta().y() > 0 else 1 / 1.2)
+        f = _wheel_zoom_factor(e, 1.2)
+        if f is not None:
+            self.zoomed.emit(f)
+        if hasattr(e, "accept"):
+            e.accept()
 
     def viewportEvent(self, e):
         f = _pinch_factor(e)
@@ -23994,8 +24033,9 @@ the arrow keys and the preview follows.</li>
 <li>The <b>viewer header</b>, above the picture, has the zoom on its left:
 <i>Fit</i> (key <b>0</b>) frames the whole picture, <i>100%</i> shows it at its
 real size, and <b>−</b> / <b>+</b> zoom out and in by steps, with the current
-percentage between them. The wheel zooms too, and dragging (or the middle mouse
-button) pans. Next to the zoom, the <b>speech bubble</b> shows or hides the comments
+percentage between them. The mouse wheel zooms too, and dragging (or the middle mouse
+button) pans; on a trackpad, two fingers pan and pinching (or <b>Ctrl</b> + two fingers)
+zooms. Next to the zoom, the <b>speech bubble</b> shows or hides the comments
 and drawings on video frames (crossed out: hidden; hiding deletes nothing, and
 while you annotate they always show). The file name is in the middle.</li>
 <li><b>Double-click an image to open the editor</b> (videos and GIFs open in the

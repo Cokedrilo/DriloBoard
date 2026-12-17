@@ -466,8 +466,8 @@ resultado. En modo ciego se apaga.
 - Los botones **A+ / A−** (o `Ctrl` + rueda del ratón sobre la caja) agrandan o
   achican la letra del comentario en todas las cajas a la vez, y se recuerda.
   **¶** añade un salto de línea donde esté el cursor. Al pasar el ratón por un
-  párrafo aparece una **✕** al principio: un clic lo borra (`Ctrl+Z` lo trae).
-  Los botones del
+  párrafo aparecen **✕** y **+** al principio: **✕** lo borra (`Ctrl+Z` lo trae)
+  y **+** lo guarda en *Phrases*. Los botones del
   comentario (*Phrases*, *Rubric*, *Translate to EN*, *Rewrite formally*, ¶,
   quitar la nota, A− y A+) van justo debajo de su caja.
 - **Banco de frases** (como Feedback 3000): botón *Phrases* bajo el comentario,
@@ -488,8 +488,9 @@ resultado. En modo ciego se apaga.
     Feedback 3000.
   - Se abre en su propia ventana (con *Keep on top* no se esconde detrás); en
     la ventana grande sale a la derecha de la imagen. Escribe en el comentario
-    que tocaste el último. Las frases se guardan en `frases.json`, junto a
-    `biblioteca.json`.
+    que tocaste el último (del archivo, general o la anotación del fotograma de
+    un vídeo, con selector *File / Frame* abajo y botón *Phrases* en la barra de
+    anotar). Las frases se guardan en `frases.json`, junto a `biblioteca.json`.
 - **Traducir con DeepL** (opcional): botón *Translate* bajo el comentario.
   Envía el comentario (o solo el texto seleccionado) a
   [DeepL](https://www.deepl.com/pro-api) y lo sustituye por la traducción;

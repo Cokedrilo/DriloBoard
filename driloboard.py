@@ -36,7 +36,7 @@ from collections import OrderedDict, deque
 from pathlib import Path
 
 APP_NAME = "DriloBoard"
-VERSION = "3.2.4"
+VERSION = "3.3.0"
 MAC = sys.platform == "darwin"
 
 
@@ -10064,8 +10064,9 @@ class ReviewOverlay(QGraphicsItem):
         paint_review_caption(p, self.box.width(), self.box.height(), self.caption)
 
 
-# la franja a la izquierda de una caja de comentario donde sale la X del parrafo
-PARA_GUTTER = 16
+# la franja a la izquierda de una caja de comentario: X (borrar) y + (guardar en Phrases)
+PARA_BTN = 16
+PARA_GUTTER = PARA_BTN * 2
 
 
 def paragraph_span(lineas: list[str], i: int) -> tuple[int, int]:
@@ -10082,12 +10083,12 @@ def paragraph_span(lineas: list[str], i: int) -> tuple[int, int]:
 
 
 class ParagraphCloser(QObject):
-    """Una X al principio del parrafo que esta bajo el raton: un clic lo borra.
-    Es un cambio de texto normal, asi que Ctrl+Z lo trae de vuelta."""
+    """Una X y un + al principio del parrafo bajo el raton: la X lo borra (con
+    Ctrl+Z) y el + lo guarda como frase en Phrases."""
 
-    def __init__(self, caja: QPlainTextEdit, borrado=None):
+    def __init__(self, caja: QPlainTextEdit, borrado=None, guardar=None):
         super().__init__(caja)
-        self.caja, self.borrado = caja, borrado
+        self.caja, self.borrado, self.guardar = caja, borrado, guardar
         self.linea = -1
         self.x = QToolButton(caja)
         self.x.setText("\u2715")
@@ -10097,9 +10098,21 @@ class ParagraphCloser(QObject):
         self.x.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         themed(self.x, css="QToolButton { padding:0; border:none; font-size:11px; "
                            "color:%(dim)s; } QToolButton:hover { color:#ff5a5a; }")
-        self.x.setFixedSize(PARA_GUTTER, PARA_GUTTER)
+        self.x.setFixedSize(PARA_BTN, PARA_BTN)
         self.x.hide()
         self.x.clicked.connect(self.delete)
+        self.add = QToolButton(caja)
+        self.add.setText("+")
+        self.add.setToolTip("Add this paragraph to Phrases")
+        self.add.setAccessibleName("Add this paragraph to Phrases")
+        self.add.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.add.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        themed(self.add, css="QToolButton { padding:0; border:none; font-size:13px; "
+                             "font-weight:bold; color:%(dim)s; } "
+                             "QToolButton:hover { color:%(accent)s; }")
+        self.add.setFixedSize(PARA_BTN, PARA_BTN)
+        self.add.hide()
+        self.add.clicked.connect(self.save_phrase)
         for w in (caja, caja.viewport()):
             w.setMouseTracking(True)
             w.installEventFilter(self)
@@ -10108,6 +10121,7 @@ class ParagraphCloser(QObject):
 
     def hide(self, *_):
         self.x.hide()
+        self.add.hide()
         self.linea = -1
 
     def eventFilter(self, obj, e):
@@ -10122,7 +10136,7 @@ class ParagraphCloser(QObject):
         return False
 
     def hover(self, y: float):
-        """La X, en la primera linea del parrafo que hay a la altura y."""
+        """La X (y el +, si hay Phrases), en la primera linea del parrafo a la altura y."""
         caja = self.caja
         bloque = caja.firstVisibleBlock()
         while bloque.isValid():
@@ -10137,13 +10151,29 @@ class ParagraphCloser(QObject):
                 arriba = max(0.0, r.top() + (bloque.blockNumber() == 0) *
                              caja.document().documentMargin())
                 self.linea = bloque.blockNumber()
-                self.x.move(v.left() - PARA_GUTTER,
-                            v.top() + int(arriba + (alto - PARA_GUTTER) / 2))
+                top = v.top() + int(arriba + (alto - PARA_BTN) / 2)
+                if self.guardar is not None:
+                    self.x.move(v.left() - PARA_GUTTER, top)
+                    self.add.move(v.left() - PARA_BTN, top)
+                    self.add.show()
+                    self.add.raise_()
+                else:
+                    self.x.move(v.left() - PARA_BTN, top)
+                    self.add.hide()
                 self.x.show()
                 self.x.raise_()
                 return
             bloque = bloque.next()
         self.hide()
+
+    def save_phrase(self):
+        lineas = self.caja.toPlainText().split("\n")
+        if not 0 <= self.linea < len(lineas):
+            return
+        texto = lineas[self.linea].strip()
+        self.hide()
+        if texto and self.guardar is not None:
+            self.guardar(texto)
 
     def delete(self):
         doc = self.caja.document()
@@ -10170,6 +10200,7 @@ class ReviewText(QPlainTextEdit):
     Ocupa una linea y crece con lo que se escribe, hasta cuatro: asi no le
     quita sitio al video mientras esta vacio."""
     submitted = Signal()
+    focused = Signal()
     LINES = (1, 4)
 
     def __init__(self, parent=None):
@@ -10205,6 +10236,10 @@ class ReviewText(QPlainTextEdit):
             self.clearFocus()
             return
         super().keyPressEvent(e)
+
+    def focusInEvent(self, e):
+        super().focusInEvent(e)
+        self.focused.emit()
 
     def focusOutEvent(self, e):
         self.submitted.emit()
@@ -10298,6 +10333,8 @@ class ReviewBar(QWidget):
     clearSplines = Signal()
     commentTyped = Signal()                 # cada tecla; PreviewPane lo guarda con calma
     commentSubmitted = Signal()             # Intro o salir de la caja
+    commentFocused = Signal()               # al entrar en la caja (destino de Phrases)
+    phrasesRequested = Signal()             # boton Phrases de la barra de anotar
     deleteHere = Signal()
     deleteMany = Signal()                   # la lista para borrar varios fotogramas
     exportPdf = Signal()
@@ -10425,7 +10462,15 @@ class ReviewBar(QWidget):
         self.txt.setTabChangesFocus(True)
         self.txt.textChanged.connect(self.commentTyped.emit)
         self.txt.submitted.connect(self.commentSubmitted.emit)
+        self.txt.focused.connect(self.commentFocused.emit)
         fila2.addWidget(self.txt, 1)
+        self.b_phrases = QToolButton()
+        self.b_phrases.setAutoRaise(True)
+        themed(self.b_phrases, icon="bank")
+        self.b_phrases.setToolTip("Phrases: open the comment bank to insert phrases into this frame")
+        self.b_phrases.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.b_phrases.clicked.connect(self.phrasesRequested.emit)
+        fila2.addWidget(self.b_phrases)
         self.b_delete = QPushButton()
         themed(self.b_delete, icon="trash")
         self.b_delete.setToolTip("Delete: remove the comment and the drawing of this frame")
@@ -12783,9 +12828,11 @@ class NoteEditor(QWidget):
         self.gen_timer.setSingleShot(True)
         self.gen_timer.setInterval(800)
         self.gen_timer.timeout.connect(self.commit_general)
-        # la X de cada parrafo; lo borrado se guarda al momento (un paso de deshacer)
-        self.closers = (ParagraphCloser(self.txt, self.commit),
-                        ParagraphCloser(self.gen, self.commit_general))
+        # la X (borrar) y el + (guardar en Phrases) de cada parrafo
+        guardar = (lambda t: host.save_paragraph_to_phrases(t, self)) \
+            if hasattr(host, "save_paragraph_to_phrases") else None
+        self.closers = (ParagraphCloser(self.txt, self.commit, guardar),
+                        ParagraphCloser(self.gen, self.commit_general, guardar))
         host.note_editors.append(self)
         self.apply_font(host.note_font_pt())
         self.load(None)
@@ -13574,7 +13621,23 @@ class PhraseBank(QObject):
         self._done()
 
     def tags(self) -> list[str]:
-        return sorted({f["tag"] for f in self.phrases if f.get("tag")}, key=str.lower)
+        return self.tags_of(self.current)
+
+    def tags_of(self, bank_idx: int) -> list[str]:
+        if not 0 <= bank_idx < len(self.banks):
+            return []
+        return sorted({f["tag"] for f in self.banks[bank_idx]["phrases"] if f.get("tag")},
+                      key=str.lower)
+
+    def add_phrase_to(self, bank_idx: int, phrase: dict) -> dict | None:
+        limpia = clean_phrase(phrase)
+        if limpia is None:
+            return None
+        if not 0 <= bank_idx < len(self.banks):
+            bank_idx = self.current
+        self.banks[bank_idx]["phrases"].append(limpia)
+        self._done()
+        return limpia
 
     def names(self) -> list[str]:
         return [b["name"] for b in self.banks]
@@ -13793,18 +13856,83 @@ class BankList(QListWidget):
         QTimer.singleShot(0, self.reordered.emit)
 
 
+class FrameCommentTarget:
+    """Destino del banco de frases para el comentario del fotograma actual de
+    un PreviewPane (misma interfaz que NoteEditor)."""
+    is_frame_target = True
+
+    def __init__(self, pane):
+        self.pane = pane
+
+    def isVisible(self) -> bool:
+        return self.pane.isVisible()
+
+    def can_write(self) -> bool:
+        return bool(self.pane.showing_video and self.pane.loaded_path)
+
+    def active_box(self) -> QPlainTextEdit:
+        return self.pane.review_bar.txt
+
+    def target_name(self) -> str:
+        ms = self.pane._review_ms()
+        return "frame %d comment of %s" % (
+            self.pane.frame_index(ms * 1000), shown_name(self.pane.loaded_path) or "this video")
+
+    def ensure_visible(self):
+        if self.pane.showing_video and not self.pane.review_on:
+            self.pane.set_review_mode(True)
+
+    def insert_text(self, texto: str) -> bool:
+        if not self.can_write():
+            return False
+        self.ensure_visible()
+        texto = (texto or "").rstrip(" \t\n")
+        if not texto:
+            return False
+        caja = self.pane.review_bar.txt
+        c = caja.textCursor()
+        doc = caja.toPlainText()
+        antes = doc[:c.position()]
+        despues = doc[c.position():]
+        if antes and not antes.endswith("\n"):
+            texto = "\n" + texto
+        if despues and not despues.startswith("\n"):
+            texto = texto + "\n"
+        c.insertText(texto)
+        caja.setTextCursor(c)
+        caja.ensureCursorVisible()
+        self.pane.flush_review()
+        return True
+
+    def insert_paragraph(self) -> bool:
+        if not self.can_write():
+            return False
+        self.ensure_visible()
+        caja = self.pane.review_bar.txt
+        c = caja.textCursor()
+        while c.position() > 0 and caja.toPlainText()[c.position() - 1] == " ":
+            c.deletePreviousChar()
+        c.insertText("\n")
+        caja.setTextCursor(c)
+        caja.ensureCursorVisible()
+        return True
+
+
 class CommentBank(QWidget):
     """El banco de frases: dos columnas de tarjetas y el formulario de alta.
 
-    target() da el editor de nota en el que se escribe. Puede haber varios
-    bancos a la vez (la ventana suelta y el de la ventana grande): comparten
-    el PhraseBank y se repintan cuando cambia."""
+    target() da el editor de nota (o de fotograma) en el que se escribe. Puede
+    haber varios bancos a la vez (la ventana suelta y el de la ventana grande):
+    comparten el PhraseBank y se repintan cuando cambia."""
 
-    def __init__(self, store: PhraseBank, host, target, parent=None):
+    def __init__(self, store: PhraseBank, host, target, parent=None,
+                 frame_target=None, set_frame_mode=None):
         super().__init__(parent)
         self.store = store
         self.host = host
         self.target = target
+        self._frame_target = frame_target
+        self._set_frame_mode = set_frame_mode
         self.checked: set[int] = set()
         self.edit_idx: int | None = None
         self.say = self.tell
@@ -13972,6 +14100,29 @@ class CommentBank(QWidget):
         self.b_par.setToolTip("Start a new paragraph in the comment")
         self.b_par.clicked.connect(self.insert_paragraph)
         abajo.addWidget(self.b_par)
+        self.g_dst = QWidget()
+        dst_lay = QHBoxLayout(self.g_dst)
+        dst_lay.setContentsMargins(0, 0, 0, 0)
+        dst_lay.setSpacing(2)
+        self.dst_group = QButtonGroup(self)
+        self.b_dst_file = QToolButton()
+        self.b_dst_file.setText("File")
+        self.b_dst_file.setCheckable(True)
+        self.b_dst_file.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.b_dst_file.setToolTip("Insert phrases into the file or general comment")
+        self.b_dst_file.clicked.connect(lambda: self._switch_dest(False))
+        self.b_dst_frame = QToolButton()
+        self.b_dst_frame.setText("Frame")
+        self.b_dst_frame.setCheckable(True)
+        self.b_dst_frame.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.b_dst_frame.setToolTip("Insert phrases into the current video frame annotation")
+        self.b_dst_frame.clicked.connect(lambda: self._switch_dest(True))
+        self.dst_group.addButton(self.b_dst_file)
+        self.dst_group.addButton(self.b_dst_frame)
+        dst_lay.addWidget(self.b_dst_file)
+        dst_lay.addWidget(self.b_dst_frame)
+        self.g_dst.hide()
+        abajo.addWidget(self.g_dst)
         self.lbl_target = QLabel()
         self.lbl_target.setWordWrap(True)
         themed(self.lbl_target, css="color:%(dim)s; font-size:11px;")
@@ -14030,8 +14181,36 @@ class CommentBank(QWidget):
             ed = None
         return ed
 
+    def _avail_frame_target(self):
+        ft = self._frame_target() if self._frame_target else None
+        try:
+            if ft is not None and ft.can_write():
+                return ft
+        except RuntimeError:
+            pass
+        return None
+
+    def _switch_dest(self, to_frame: bool):
+        if to_frame:
+            ft = self._avail_frame_target()
+            if ft is not None:
+                ft.ensure_visible()
+        if self._set_frame_mode is not None:
+            self._set_frame_mode(bool(to_frame))
+        self.refresh_target()
+
     def refresh_target(self):
+        ft = self._avail_frame_target()
+        self.g_dst.setVisible(ft is not None and self._set_frame_mode is not None)
         ed = self._editor()
+        en_frame = bool(getattr(ed, "is_frame_target", False))
+        if self.g_dst.isVisible():
+            for b in (self.b_dst_file, self.b_dst_frame):
+                b.blockSignals(True)
+            self.b_dst_frame.setChecked(en_frame)
+            self.b_dst_file.setChecked(not en_frame)
+            for b in (self.b_dst_file, self.b_dst_frame):
+                b.blockSignals(False)
         if ed is None or not ed.can_write():
             self.lbl_target.setText("Choose a file: the phrases go into its comment.")
             return
@@ -14108,7 +14287,9 @@ class CommentBank(QWidget):
     # --- usar una frase -----------------------------------------------------
     @staticmethod
     def _target_name(ed) -> str:
-        """'comment of e0.png' o 'general comment of Ana', segun la caja."""
+        """'comment of e0.png', 'general comment of Ana' o 'frame 5 comment of v.mp4'."""
+        if getattr(ed, "is_frame_target", False):
+            return ed.target_name()
         if ed.active_box() is ed.gen:
             return "general comment of %s" % (
                 "this student" if _blind else os.path.basename(os.path.normpath(ed.gen_folder)))
@@ -14116,6 +14297,12 @@ class CommentBank(QWidget):
 
     def _target_ready(self):
         ed = self._editor()
+        if getattr(ed, "is_frame_target", False):
+            if not ed.can_write():
+                self.tell("Open a video first: the phrase goes into the current frame's comment.")
+                return None
+            ed.ensure_visible()
+            return ed
         if ed is None or not ed.can_write():
             self.tell("Choose a file first (click its thumbnail): the phrase goes into its "
                       "comment.")
@@ -14394,6 +14581,104 @@ class CommentBank(QWidget):
         self.say("Bank saved to %s" % ruta)
 
 
+def suggest_phrase_title(texto: str, maximo: int = 36) -> str:
+    """Titulo corto sugerido a partir de un parrafo, cortando por palabra."""
+    limpio = " ".join((texto or "").split())
+    if len(limpio) <= maximo:
+        return limpio
+    corte = limpio[:maximo].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return corte or limpio[:maximo]
+
+
+class SavePhraseDialog(QDialog):
+    """Dialogo rapido para guardar un parrafo de un comentario en Phrases."""
+    _last_col = 1
+
+    def __init__(self, store: PhraseBank, texto: str, parent=None):
+        super().__init__(parent)
+        self.store = store
+        self.chosen_bank = store.current
+        self.chosen_col = self._last_col
+        self.setWindowTitle("Add to Phrases")
+        self.resize(440, 290)
+
+        lay = QVBoxLayout(self)
+        lay.setSpacing(6)
+        fila_b = QHBoxLayout()
+        fila_b.addWidget(QLabel("Bank"))
+        self.cmb_bank = QComboBox()
+        self.cmb_bank.addItems(store.names())
+        self.cmb_bank.setCurrentIndex(store.current)
+        self.cmb_bank.currentIndexChanged.connect(self._sync_tags)
+        fila_b.addWidget(self.cmb_bank, 1)
+        lay.addLayout(fila_b)
+
+        fila = QHBoxLayout()
+        self.in_title = QLineEdit(suggest_phrase_title(texto))
+        self.in_title.setPlaceholderText("Title")
+        self.in_tag = QComboBox()
+        self.in_tag.setEditable(True)
+        self.in_tag.lineEdit().setPlaceholderText("Category")
+        self.in_tag.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        fila.addWidget(self.in_title, 1)
+        fila.addWidget(self.in_tag, 1)
+        lay.addLayout(fila)
+
+        self.in_text = QPlainTextEdit(texto.strip())
+        self.in_text.setPlaceholderText("Text…  Use {} for a blank filled in when inserting.")
+        self.in_text.setTabChangesFocus(True)
+        self.in_text.setFixedHeight(96)
+        lay.addWidget(self.in_text)
+
+        fila2 = QHBoxLayout()
+        self.in_color = QComboBox()
+        for clave, nombre, bg, _b in BANK_COLORS:
+            self.in_color.addItem(swatch_icon(bg), nombre, clave)
+        fila2.addWidget(self.in_color, 1)
+        b_cancel = QPushButton("Cancel")
+        b_cancel.clicked.connect(self.reject)
+        self.b_add_a = QPushButton("Add to A")
+        self.b_add_b = QPushButton("Add to B")
+        self.b_add_a.clicked.connect(lambda: self._accept_col(1))
+        self.b_add_b.clicked.connect(lambda: self._accept_col(2))
+        primario = self.b_add_b if self._last_col == 2 else self.b_add_a
+        primario.setProperty("primary", True)
+        primario.setDefault(True)
+        for w in (b_cancel, self.b_add_b, self.b_add_a):
+            fila2.addWidget(w)
+        lay.addLayout(fila2)
+
+        self._sync_tags(store.current)
+        self.in_title.setFocus()
+        self.in_title.selectAll()
+
+    def _sync_tags(self, idx: int):
+        actual = self.in_tag.currentText()
+        self.in_tag.blockSignals(True)
+        self.in_tag.clear()
+        self.in_tag.addItems(self.store.tags_of(idx))
+        self.in_tag.setEditText(actual)
+        self.in_tag.blockSignals(False)
+
+    def _accept_col(self, col: int):
+        if not self.in_title.text().strip() and not self.in_text.toPlainText().strip():
+            return
+        self.chosen_bank = self.cmb_bank.currentIndex()
+        self.chosen_col = col
+        SavePhraseDialog._last_col = col
+        self.accept()
+
+    def phrase_data(self) -> dict | None:
+        titulo = self.in_title.text().strip()
+        texto = self.in_text.toPlainText().strip()
+        if not titulo and not texto:
+            return None
+        return {"plano": titulo or suggest_phrase_title(texto), "texto": texto or titulo,
+                "tag": self.in_tag.currentText().strip(),
+                "color": self.in_color.currentData() or "white",
+                "col": self.chosen_col}
+
+
 class BankWindow(QWidget):
     """El banco en su propia ventana, para dejarla al lado (o en otra pantalla)."""
 
@@ -14405,7 +14690,11 @@ class BankWindow(QWidget):
         self.resize(640, 760)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        self.bank = CommentBank(host.bank_store, host, host.active_note_editor, self)
+        self.bank = CommentBank(
+            host.bank_store, host, host.active_note_editor, self,
+            frame_target=lambda: host.preview.frame_target,
+            set_frame_mode=lambda si: host.note_focused(
+                host.preview.frame_target if si else host.note_editor))
         lay.addWidget(self.bank, 1)
         fila = QHBoxLayout()
         fila.setContentsMargins(8, 0, 8, 8)
@@ -17414,12 +17703,17 @@ class PreviewPane(QWidget):
         rb.clearSplines.connect(self.clear_all_splines)
         rb.commentTyped.connect(self._on_review_typed)
         rb.commentSubmitted.connect(self.flush_review)
+        rb.commentFocused.connect(lambda: self.on_review_focused())
+        rb.phrasesRequested.connect(lambda: self.on_open_phrases())
         rb.deleteHere.connect(self.delete_review)
         rb.deleteMany.connect(self.choose_reviews_to_delete)
         rb.exportPdf.connect(self._on_review_export)
         rb.exportVideo.connect(self._on_review_export_video)
         rb.holdChanged.connect(self._on_review_hold)
         rb.jumpTo.connect(self._on_review_jump)
+        self.on_review_focused = lambda: None
+        self.on_open_phrases = lambda: None
+        self.frame_target = FrameCommentTarget(self)
         self.review_bar.hide()
 
         # barra de la herramienta de curva Bezier (solo visible con la herramienta activa)
@@ -18527,6 +18821,10 @@ class PreviewPane(QWidget):
         lista = self.reviews() if lista is None else lista
         i = review_index(lista, self._review_ms_now(), self._review_tol())
         return lista[i] if i is not None else None
+
+    def set_phrase_saver(self, fn):
+        """Activa el boton + de los parrafos del comentario de fotograma."""
+        self.review_bar.txt.closer.guardar = fn
 
     def set_review_mode(self, on: bool):
         self.review_on = bool(on)
@@ -24101,8 +24399,9 @@ them back, and <b>Library ▸ Removed files…</b> lists them to bring back any 
 grade box; <b>Tab</b> goes on to the comment. They are saved as you type.
 The copy icon in the top right corner of the box puts the text of the tab you see on the clipboard. Drag the little handle under
 the comment box to make it taller or shorter (double-click it for the usual size).
-Point at a paragraph of a comment and an <b>✕</b> appears at its start: a click deletes it
-(Undo brings it back).</li>
+Point at a paragraph of a comment and <b>✕</b> and <b>+</b> appear at its start:
+<b>✕</b> deletes it (Undo brings it back) and <b>+</b> saves that paragraph to
+<i>Phrases</i>.</li>
 <li><b>Comment bank</b> (<i>Phrases</i> under the comment, <b>[[bank]]</b>, or
 <i>View ▸ Comment bank</i>): your ready-made phrases, as in Feedback 3000, in two
 columns of coloured cards with a title and a category. <b>Click a card</b> and its text
@@ -24115,7 +24414,9 @@ lets you recolour, recategorise, move or delete them at once. Keep several banks
 language, per subject) and <b>Import</b> / <b>Export</b> them as .json — the files of
 Feedback 3000 open as they are. The bank opens in its own window (tick <i>Keep on
 top</i> to keep it in sight); in the large viewer it opens at the right of the image.
-It writes into the comment you clicked last, in the tab it shows (File or General).</li>
+It writes into the comment you clicked last — File, General, or a video frame's
+annotation (with a video open, a <i>File / Frame</i> switch at the bottom and the
+Phrases button on the annotation bar let you pick).</li>
 <li><b>Marking time</b> (tick <b>Time</b> at the top, or <i>View ▸ Track marking time</i>; off until you turn it on):
 it starts counting when you <b>click or double-click a file</b>, follows you when you move
 to another one (arrows, the large viewer) and <b>stops after 2 minutes without touching
@@ -24837,6 +25138,11 @@ class ImageViewer(QDialog):
                 self.pane.on_prefs_changed = parent.touch
             QShortcut(QKeySequence.StandardKey.Undo, self, self._undo)
             QShortcut(QKeySequence.StandardKey.Redo, self, lambda: self._history(parent.redo))
+        self._bank_to_frame = False
+        self.pane.on_review_focused = self._on_review_focused
+        self.pane.on_open_phrases = self._open_bank_for_frame
+        if hasattr(parent, "save_paragraph_to_phrases"):
+            self.pane.set_phrase_saver(lambda t: parent.save_paragraph_to_phrases(t, self))
 
         QShortcut(QKeySequence(Qt.Key.Key_Right), self, lambda: self.step(1))
         QShortcut(QKeySequence(Qt.Key.Key_Left), self, lambda: self.step(-1))
@@ -24856,13 +25162,45 @@ class ImageViewer(QDialog):
         else:
             self.load()
 
+    def _bank_target(self):
+        if self._bank_to_frame and self.pane.frame_target.can_write():
+            return self.pane.frame_target
+        return self.pane.notes_box
+
+    def _set_bank_frame_mode(self, si: bool):
+        self._bank_to_frame = bool(si)
+        if self.bank is not None:
+            self.bank.refresh_target()
+
+    def _on_review_focused(self):
+        self._bank_to_frame = True
+        if self.bank is not None:
+            self.bank.refresh_target()
+        if (self.bank is None or not self.bank.isVisible()) \
+                and hasattr(self.host, "note_focused"):
+            self.host.note_focused(self.pane.frame_target)
+
+    def _on_note_focused(self):
+        self._bank_to_frame = False
+        if self.bank is not None:
+            self.bank.refresh_target()
+
+    def _open_bank_for_frame(self):
+        self._bank_to_frame = True
+        if self.bank is None or not self.bank.isVisible():
+            self.toggle_bank()
+        if self.bank is not None:
+            self.bank.refresh_target()
+
     def toggle_bank(self):
         """Muestra u oculta el banco de frases a la derecha de la imagen."""
         if self.bank is None:
             if not hasattr(self.host, "bank_store"):
                 return
-            self.bank = CommentBank(self.host.bank_store, self.host,
-                                    lambda: self.pane.notes_box, self)
+            self.bank = CommentBank(
+                self.host.bank_store, self.host, self._bank_target, self,
+                frame_target=lambda: self.pane.frame_target,
+                set_frame_mode=self._set_bank_frame_mode)
             self.split.addWidget(self.bank)
             ancho = self.width()
             if ancho < 1300 and not self.isFullScreen() and not self.isMaximized():
@@ -25902,6 +26240,9 @@ class MainWindow(QMainWindow):
         self.preview.on_export_review = self.export_video_review
         self.preview.on_export_review_video = self.export_video_annotated
         self.preview.on_prefs_changed = self.touch
+        self.preview.on_review_focused = lambda: self.note_focused(self.preview.frame_target)
+        self.preview.on_open_phrases = self._open_bank_for_frame
+        self.preview.set_phrase_saver(lambda t: self.save_paragraph_to_phrases(t, self))
         self.preview.openBig.connect(self.open_viewer_current)
         self.preview.on_mode_changed = self._sync_panel
         self.preview.hide()
@@ -26763,13 +27104,57 @@ class MainWindow(QMainWindow):
                 % (len(changes), "" if len(changes) == 1 else "s"))
         return self.apply_batch_ai_changes(changes, desc)
 
+    def save_paragraph_to_phrases(self, texto: str, parent=None) -> bool:
+        """Abre el dialogo rapido para guardar un parrafo de un comentario en Phrases."""
+        texto = (texto or "").strip()
+        if not texto or not hasattr(self, "bank_store"):
+            return False
+        dlg = SavePhraseDialog(self.bank_store, texto, parent or self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return False
+        datos = dlg.phrase_data()
+        if datos is None:
+            return False
+        guardada = self.bank_store.add_phrase_to(dlg.chosen_bank, datos)
+        if guardada is None:
+            return False
+        banco = self.bank_store.names()[dlg.chosen_bank]
+        aviso = "\u2713 Saved to Phrases (%s, column %s)" % (
+            banco, "AB"[guardada["col"] - 1])
+        self.statusBar().showMessage(aviso, 4000)
+        if self.bank_window is not None and self.bank_window.isVisible():
+            self.bank_window.bank.tell(aviso, ok=True)
+        win = parent.window() if hasattr(parent, "window") else None
+        if isinstance(win, ImageViewer) and win.bank is not None and win.bank.isVisible():
+            win.bank.tell(aviso, ok=True)
+        return True
+
+    def _open_bank_for_frame(self):
+        self._active_note = self.preview.frame_target
+        self.show_bank()
+        if self.bank_window is not None:
+            self.bank_window.bank.refresh_target()
+
     def note_focused(self, editor):
+        if not getattr(editor, "is_frame_target", False):
+            v = editor.window() if hasattr(editor, "window") else None
+            if isinstance(v, ImageViewer):
+                v._on_note_focused()
         self._active_note = editor
+        if self.bank_window is not None and self.bank_window.isVisible():
+            self.bank_window.bank.refresh_target()
 
     def active_note_editor(self):
-        """Donde escribe el banco: el editor de nota que tocaste ultimo."""
+        """Donde escribe el banco: el editor de nota (o fotograma) que tocaste ultimo."""
         ed = self._active_note
-        if ed is not None and ed in self.live_note_editors() \
+        if getattr(ed, "is_frame_target", False):
+            try:
+                if ed.can_write() and ed.pane.window().isVisible():
+                    return ed
+            except RuntimeError:
+                pass
+            self._active_note = None
+        elif ed is not None and ed in self.live_note_editors() \
                 and not isinstance(ed.window(), ImageViewer):
             return ed
         return self.note_editor

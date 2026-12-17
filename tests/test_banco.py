@@ -310,4 +310,177 @@ assert visor.ERROR_LOG in win3.statusBar().currentMessage()
 win3.close()
 print("   errores.log y aviso en la ventana ok")
 
+print("\n7. PARRAFOS A PHRASES Y PHRASES EN ANOTACIONES DE FRAME")
+from PySide6.QtCore import QEvent, QPointF
+from PySide6.QtGui import QMouseEvent
+from PySide6.QtWidgets import QDialog
+import time as _time
+
+assert visor.suggest_phrase_title("El arco del brazo derecho se rompe arriba en el extremo final") == \
+    "El arco del brazo derecho se rompe"
+
+win4 = visor.MainWindow()
+win4.resize(1300, 860)
+win4.show()
+win4.add_folders([str(fotos)])
+win4.chk_preview.setChecked(True)
+win4.note_editor.set_path(ana)
+win4.show_bank()
+app.processEvents()
+b4 = win4.bank_window.bank
+assert b4.g_dst.isHidden(), "con una imagen no sale el selector File/Frame"
+
+# guardar un parrafo del comentario de archivo en Phrases usando el boton +
+win4.note_editor.txt.setPlainText("Primer parrafo\n\nRevisa el spacing del brazo en la bajada")
+app.processEvents()
+closer = win4.note_editor.closers[0]
+bloque2 = win4.note_editor.txt.document().findBlockByNumber(2)
+y2 = win4.note_editor.txt.blockBoundingGeometry(bloque2).translated(
+    win4.note_editor.txt.contentOffset()).center().y()
+p2 = QPointF(30, y2)
+app.sendEvent(win4.note_editor.txt.viewport(), QMouseEvent(
+    QEvent.Type.MouseMove, p2, win4.note_editor.txt.viewport().mapToGlobal(p2),
+    Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+assert not closer.x.isHidden() and not closer.add.isHidden() and closer.linea == 2
+assert closer.add.geometry().right() < win4.note_editor.txt.viewport().geometry().left(), \
+    "el boton + no debe tapar el texto"
+
+orig_exec = visor.SavePhraseDialog.exec
+def _aceptar_b(self):
+    self.in_tag.setEditText("Spacing")
+    self._accept_col(2)
+    return QDialog.DialogCode.Accepted
+visor.SavePhraseDialog.exec = _aceptar_b
+n_antes = len(win4.bank_store.phrases)
+closer.add.click()
+app.processEvents()
+assert len(win4.bank_store.phrases) == n_antes + 1
+nueva = win4.bank_store.phrases[-1]
+assert nueva["texto"] == "Revisa el spacing del brazo en la bajada"
+assert nueva["tag"] == "Spacing" and nueva["col"] == 2
+assert "Saved to Phrases" in b4.lbl_msg.text()
+# cancelar no anade nada
+visor.SavePhraseDialog.exec = lambda self: QDialog.DialogCode.Rejected
+app.sendEvent(win4.note_editor.txt.viewport(), QMouseEvent(
+    QEvent.Type.MouseMove, p2, win4.note_editor.txt.viewport().mapToGlobal(p2),
+    Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+closer.add.click()
+assert len(win4.bank_store.phrases) == n_antes + 1
+visor.SavePhraseDialog.exec = orig_exec
+print("   boton + en parrafos guarda en Phrases (banco, categoria, columna) y cancelar no toca nada")
+
+if visor.HAS_VIDEO:
+    muestra = APP / "tests" / "datos" / "muestra.webm"
+    vdest = fotos / "clip.webm"
+    shutil.copy(muestra, vdest)
+    vpath = str(vdest)
+    win4.chk_videos.setChecked(True)
+    win4.rescan()
+    win4.note_editor.set_path(vpath)
+    pv = win4.preview
+    pv.show_path(vpath, immediate=True)
+    lim = _time.time() + 6
+    while _time.time() < lim and not (pv.showing_video and pv.player.duration() > 0
+                                      and abs(pv._frame_us - 66666.7) < 50):
+        app.processEvents()
+        _time.sleep(0.01)
+    assert pv.showing_video
+    pv.step_frame(4)
+    lim = _time.time() + 4
+    while _time.time() < lim and not (pv._want_us is None and pv.frame_index(pv._frame_start_us) == 4):
+        app.processEvents()
+        _time.sleep(0.01)
+
+    b4.refresh_target()
+    assert not b4.g_dst.isHidden() and b4.b_dst_file.isChecked()
+    # cambiar al destino Frame desde Phrases abre Annotate si estaba cerrado e inserta
+    b4.b_dst_frame.click()
+    app.processEvents()
+    assert pv.review_on and b4.b_dst_frame.isChecked()
+    assert "frame 4" in b4.lbl_target.text(), b4.lbl_target.text()
+
+    # funciona aunque Notas/Grades este oculto
+    win4.show_notes = False
+    idx_nueva = len(win4.bank_store.phrases) - 1
+    b4.insert_phrase(idx_nueva)
+    assert pv.review_bar.txt.toPlainText() == "Revisa el spacing del brazo en la bajada"
+    assert pv.reviews()[0]["frame"] == 4
+    assert pv.reviews()[0]["comment"] == "Revisa el spacing del brazo en la bajada"
+
+    # segunda frase con hueco {} en el mismo fotograma: entra en parrafo aparte, sin salto colgando
+    win4.bank_store.add_phrase_to(win4.bank_store.current, {
+        "plano": "Arco", "texto": "Falta arco en {}.", "tag": "Animación", "col": 1, "color": "info"})
+    idx_arco = len(win4.bank_store.phrases) - 1
+    QInputDialog.getText = staticmethod(lambda *a, **k: ("la mano", True))
+    b4.insert_phrase(idx_arco)
+    assert pv.review_bar.txt.toPlainText() == \
+        "Revisa el spacing del brazo en la bajada\nFalta arco en la mano."
+    assert pv.reviews()[0]["comment"] == \
+        "Revisa el spacing del brazo en la bajada\nFalta arco en la mano."
+
+    # el boton + tambien aparece en la caja del fotograma y guarda su parrafo
+    pv.review_bar.txt.setFocus()
+    app.processEvents()
+    rcloser = pv.review_bar.txt.closer
+    rbl = pv.review_bar.txt.document().findBlockByNumber(1)
+    ry = pv.review_bar.txt.blockBoundingGeometry(rbl).translated(
+        pv.review_bar.txt.contentOffset()).center().y()
+    rp = QPointF(30, ry)
+    app.sendEvent(pv.review_bar.txt.viewport(), QMouseEvent(
+        QEvent.Type.MouseMove, rp, pv.review_bar.txt.viewport().mapToGlobal(rp),
+        Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+    assert not rcloser.add.isHidden() and rcloser.linea == 1
+    visor.SavePhraseDialog.exec = _aceptar_b
+    n_fr = len(win4.bank_store.phrases)
+    rcloser.add.click()
+    visor.SavePhraseDialog.exec = orig_exec
+    assert len(win4.bank_store.phrases) == n_fr + 1
+    assert win4.bank_store.phrases[-1]["texto"] == "Falta arco en la mano."
+
+    # al cambiar de fotograma, Phrases sigue escribiendo en el fotograma nuevo
+    pv.step_frame(3)
+    lim = _time.time() + 4
+    while _time.time() < lim and not (pv._want_us is None and pv.frame_index(pv._frame_start_us) == 7):
+        app.processEvents()
+        _time.sleep(0.01)
+    b4.insert_phrase(idx_nueva)
+    assert [a["frame"] for a in pv.reviews()] == [4, 7]
+    assert pv.reviews()[1]["comment"] == "Revisa el spacing del brazo en la bajada"
+
+    # volver a File escribe de nuevo en el comentario del archivo
+    win4.show_notes = True
+    b4.b_dst_file.click()
+    win4.note_editor.txt.clear()
+    b4.insert_phrase(idx_nueva)
+    assert win4.note_editor.txt.toPlainText() == "Revisa el spacing del brazo en la bajada\n"
+
+    # en la ventana grande (ImageViewer), el boton Phrases de la barra de anotar apunta al frame
+    iv = visor.ImageViewer([vpath], 0, win4)
+    iv.show()
+    lim = _time.time() + 6
+    while _time.time() < lim and not (iv.pane.showing_video and iv.pane.player.duration() > 0):
+        app.processEvents()
+        _time.sleep(0.01)
+    iv.pane.set_review_mode(True)
+    iv.pane.step_frame(2)
+    lim = _time.time() + 4
+    while _time.time() < lim and not (iv.pane._want_us is None and iv.pane.frame_index(iv.pane._frame_start_us) == 2):
+        app.processEvents()
+        _time.sleep(0.01)
+    iv.pane.review_bar.b_phrases.click()
+    app.processEvents()
+    assert iv.bank is not None and iv.bank.isVisible() and iv.bank.b_dst_frame.isChecked()
+    iv.bank.insert_phrase(idx_nueva)
+    assert iv.pane.review_bar.txt.toPlainText() == "Revisa el spacing del brazo en la bajada"
+    assert any(a["frame"] == 2 for a in win4.reviews_of(vpath))
+    iv.done(0)
+
+    # volver a una imagen oculta el selector y devuelve Phrases al comentario del archivo
+    pv.show_path(ana, immediate=True)
+    app.processEvents()
+    b4.refresh_target()
+    assert b4.g_dst.isHidden() and b4._editor() is win4.note_editor
+    print("   Phrases inserta en fotogramas (previa y ventana grande), cambia de frame y vuelve a File ok")
+win4.close()
+
 print("\nBANCO OK")

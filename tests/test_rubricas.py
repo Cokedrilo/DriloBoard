@@ -254,6 +254,38 @@ assert win.set_rubric_grade(ctx, 8.5) and win.notes[a0]["grade"] == 8.5
 assert win.rubric_levels(ctx)["c1"] == "l4"
 assert win.rubric_breakdown(a0) == \
     "Composición: Excelente (10/10)\nColor: Suficiente (5/10)\nAcabado: Notable (7.5/10)"
+# el PDF de ese archivo lleva la tabla de la rubrica detras de su pagina
+from PySide6.QtPdf import QPdfDocument
+pdf1 = TMP / "con_tabla.pdf"
+assert win.write_selection_pdf([a0], str(pdf1))
+doc = QPdfDocument()
+doc.load(str(pdf1))
+assert doc.pageCount() == 2, "la imagen y la tabla de la rubrica: %d" % doc.pageCount()
+pg = doc.pagePointSize(1)
+assert pg.width() > pg.height(), "la tabla va apaisada"
+assert win.rubric_table(a0)["levels"] == {"c1": "l4", "c2": "l2", "c3": "l3"}
+assert win.rubric_table(a0)["grade"] == 8.5, "la nota del archivo, retocada a mano"
+render = doc.render(1, doc.pagePointSize(1).toSize() * 3)
+render.save(str(TMP / "tabla_p2.png"))
+doc.close()
+# sin comentarios (show_comment=False) no se anade; un archivo sin rubrica, tampoco
+pdf2 = TMP / "sin_comentarios.pdf"
+assert win.write_selection_pdf([a0], str(pdf2), show_comment=False)
+doc = QPdfDocument()
+doc.load(str(pdf2))
+assert doc.pageCount() == 1
+doc.close()
+assert win.rubric_table(a1) is None
+# a medias: la tabla sale con lo elegido y avisa de lo que falta
+win.rubric_marks[a0]["levels"].pop("c3")
+pdf3 = TMP / "a_medias.pdf"
+assert win.write_selection_pdf([a0], str(pdf3))
+doc = QPdfDocument()
+doc.load(str(pdf3))
+assert doc.pageCount() == 2
+doc.close()
+win.rubric_marks[a0]["levels"]["c3"] = "l3"
+print("   el PDF lleva la tabla de la rubrica")
 # al comentario, con los descriptores; el que ya habia se queda
 win.notes[a0]["comment"] = "Buen trabajo."
 assert win.rubric_to_comment(ctx)
@@ -333,6 +365,18 @@ win.undo()
 assert win.folder_grades == {} and luis not in win.rubric_marks, "deshacer quita la nota de la entrega"
 win.redo()
 assert win.folder_grades == {luis: 5.0}
+# el PDF del alumno: sus archivos y, tras el resumen de portada, la tabla de la entrega
+resumen = win.student_pdf_summary(luis, "Luis")
+assert resumen["rubric_table"]["grade"] == 5.0
+pdf4 = TMP / "alumno.pdf"
+win.write_folder_pdfs([("Luis", luis, [l0, l1])], "", destinos=[str(pdf4)])
+doc = QPdfDocument()
+doc.load(str(pdf4))
+assert doc.pageCount() == 4, "resumen + tabla + 2 archivos: %d" % doc.pageCount()
+assert doc.pagePointSize(0).height() > doc.pagePointSize(0).width() and \
+    doc.pagePointSize(1).width() > doc.pagePointSize(1).height(), "el resumen y, detras, la tabla"
+doc.render(1, doc.pagePointSize(1).toSize() * 2).save(str(TMP / "tabla_alumno.png"))
+doc.close()
 # cambiar la rubrica de la carpeta desde el panel
 panel.cmb_scope.setCurrentIndex(panel.cmb_scope.findData("file"))
 panel.cmb_scope.activated.emit(panel.cmb_scope.currentIndex())

@@ -141,6 +141,10 @@ the PDF as always.
   breakdown per criterion (a column in the CSV, a few lines in the PDF and in Word) and a row
   for each whole submission. Rubrics live in `rubricas.json` next to the program; editing a
   rubric keeps what you had scored, and an exported library carries its rubrics.
+- **In the PDF**: the rubric goes in as a **table** (criteria in rows, levels in columns, the
+  level you chose highlighted, the grade underneath) on its own landscape page right after the
+  file it scores, or after the student's cover summary when it scores the whole submission.
+  It follows the *comment* setting of the export.
 
 **Marking time** (optional): the time you spend on each file and each student,
 counted from your click on a file and paused after 2 minutes without touching

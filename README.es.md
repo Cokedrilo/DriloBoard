@@ -574,6 +574,10 @@ resultado. En modo ciego se apaga.
     PDF y el Word) y una fila por cada entrega entera. Las rúbricas van en
     `rubricas.json`, junto a `biblioteca.json`; editar una rúbrica conserva lo ya
     puntuado, y la biblioteca exportada lleva sus rúbricas.
+  - **En el PDF**: la rúbrica entra como una **tabla** (criterios en filas, niveles en
+    columnas, el nivel elegido resaltado y la nota debajo), en su propia página apaisada justo
+    después del archivo que puntúa, o tras la portada del alumno si puntúa la entrega entera.
+    Sigue el ajuste *comentario* de la exportación.
 - **Tiempo de corrección**: casilla **Time** arriba, junto a *Grades* (o
   *View ▸ Track marking time*). Viene apagado. Empieza a contar al hacer **clic o doble clic en un
   archivo**; si pasas a otro (con las flechas o en la ventana grande), el

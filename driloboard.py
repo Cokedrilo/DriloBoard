@@ -36,7 +36,7 @@ from collections import OrderedDict, deque
 from pathlib import Path
 
 APP_NAME = "DriloBoard"
-VERSION = "3.3.0"
+VERSION = "3.4.0"
 MAC = sys.platform == "darwin"
 
 
@@ -3825,9 +3825,11 @@ def write_selection_pdf(items: list[dict], destino: str, titulo: str, *,
                         show_comment: bool = True, images=None,
                         before_after: bool = False, labels=BEFORE_AFTER_LABELS,
                         summary: dict | None = None, compact: bool = False):
-    """items: {path, name, grade, comment, rubric?}. 'images' da la imagen de
+    """items: {path, name, grade, comment, rubric?, rubric_table?}. 'images' da la imagen de
     cada uno (por defecto, la editada); asi las pruebas no dependen de disco.
     Un hueco (None) en 'images' es la imagen editada de ese archivo.
+    Con 'rubric_table' ({rubric, levels}) se anade, tras la pagina del archivo
+    (o del resumen), la tabla de esa rubrica con lo elegido resaltado.
     Con 'summary' ({student, grade, comment, rubric}) se anade una portada de
     resumen antes de los archivos si tiene datos visibles. Con 'compact=True'
     se reducen resolucion y calidad JPEG para aligerar el PDF."""
@@ -3905,6 +3907,83 @@ def write_selection_pdf(items: list[dict], destino: str, titulo: str, *,
         por_pag = max(1, (area.height() - alto_cab_cont - pie - 24) // linea_h)
         bloques = [resto[k:k + por_pag] for k in range(0, len(resto), por_pag)]
         return alto_pie, primera, bloques
+
+    # --- Tabla de la rubrica (criterios en filas, niveles en columnas, el nivel
+    # elegido resaltado), en paginas apaisadas detras de lo que puntua.
+    f_cel, f_cel_b, f_cel_s = QFont(), QFont(), QFont()
+    f_cel.setPointSizeF(9)
+    f_cel_b.setPointSizeF(9)
+    f_cel_b.setBold(True)
+    f_cel_s.setPointSizeF(8)
+    pad_cel = 14
+    flags_cel = int(Qt.TextFlag.TextWordWrap) | int(Qt.AlignmentFlag.AlignLeft) \
+        | int(Qt.AlignmentFlag.AlignTop)
+
+    def _alto_parrafos(parrafos, ancho: int) -> int:
+        h = 2 * pad_cel
+        for f, _color, t in parrafos:
+            h += QFontMetrics(f, writer).boundingRect(
+                QRect(0, 0, max(1, ancho - 2 * pad_cel), 100000), flags_cel, t).height() + 4
+        return h
+
+    def _plan_tabla(tabla, titulo: str) -> dict | None:
+        """Reparte la tabla en paginas: {titulo, w_crit, w_niv, paginas: [[fila]]}.
+        None si no hay rubrica puntuada que mostrar."""
+        if not isinstance(tabla, dict) or not tabla.get("rubric"):
+            return None
+        rub, niveles = tabla["rubric"], tabla.get("levels") or {}
+        st = rubric_score(rub, niveles)
+        crits = [c for c in rub.get("criteria") or [] if rubric_max(c) > 0]
+        if not st["rows"] or not crits:
+            return None
+        cols = max(len(c["levels"]) for c in crits)
+        ancho = area_land.width()
+        w_crit = int(ancho * 0.22)
+        w_niv = (ancho - w_crit) // cols
+        pesos = sum(c["weight"] for c in crits) or 1.0
+        y_lim = area_land.height() - pie - 24
+        h_max = y_lim - alto_cab_cont
+        filas = []
+        for c in crits:
+            crit = [(f_cel_b, "#222222", c["name"]),
+                    (f_cel_s, "#777777", "%s %%" % format_grade(round(100 * c["weight"] / pesos, 1)))]
+            if c.get("description"):
+                crit.append((f_cel_s, "#777777", c["description"]))
+            celdas = [(crit, False, w_crit)]
+            marcado = niveles.get(c["id"])
+            for l in c["levels"]:
+                par = [(f_cel_b, "#222222", "%s · %s" % (l["name"], format_grade(l["points"])))]
+                if l.get("text"):
+                    par.append((f_cel_s, "#444444", l["text"]))
+                celdas.append((par, l["id"] == marcado, w_niv))
+            celdas += [([], False, w_niv)] * (cols - len(c["levels"]))
+            h = min(h_max, max(_alto_parrafos(p, w) for p, _o, w in celdas))
+            filas.append({"kind": "row", "cells": celdas, "h": h})
+        # la nota que lleva el archivo (puede haberse retocado a mano), no la de la rubrica
+        real = tabla["grade"] if "grade" in tabla else st["grade"]
+        nota = real if show_grade else None
+        if nota is not None:
+            pie_txt = "Grade  %s / 10" % format_grade(nota)
+        elif not st["complete"]:
+            pie_txt = "%d of %d criteria scored" % (st["chosen"], st["total"])
+        else:
+            pie_txt = ""
+        if pie_txt:
+            filas.append({"kind": "foot", "text": pie_txt, "grade": nota,
+                          "h": alto_nombre + 40})
+        paginas, actual, y = [], [], alto_cab_cont
+        for fila in filas:
+            if actual and y + fila["h"] > y_lim:
+                paginas.append(actual)
+                actual, y = [], alto_cab_cont
+            actual.append(fila)
+            y += fila["h"]
+        paginas.append(actual)
+        return {"titulo": titulo, "paginas": paginas}
+
+    def _titulo_tabla(tabla: dict, nombre: str) -> str:
+        t = "Rubric — %s" % (tabla["rubric"].get("name") or "Rubric")
+        return t + (" · %s" % nombre if nombre else "")
 
     # --- 1. Paginas de resumen del alumno (si hay datos visibles)
     paginas_resumen: list[dict] = []
@@ -3987,10 +4066,22 @@ def write_selection_pdf(items: list[dict], destino: str, titulo: str, *,
                 _, _, bloques = _partir_comentario(
                     comentario, area_land if horiz else area_port, alto_linea)
                 extra = len(bloques)
+        tabla = _plan_tabla(it.get("rubric_table"), _titulo_tabla(it["rubric_table"], nombre)) \
+            if show_comment and it.get("rubric_table") else None
         planes_item.append({"nota": nota, "comentario": comentario, "nombre": nombre,
-                            "alto_linea": alto_linea, "extra": extra})
+                            "alto_linea": alto_linea, "extra": extra, "tabla": tabla})
 
-    total_paginas = len(paginas_resumen) + sum(1 + p["extra"] for p in planes_item)
+    tabla_resumen = None
+    if isinstance(summary, dict) and show_comment and summary.get("rubric_table"):
+        s_nombre = (summary.get("student") or "").strip() if show_name else ""
+        tabla_resumen = _plan_tabla(summary["rubric_table"],
+                                    _titulo_tabla(summary["rubric_table"], s_nombre))
+
+    def _paginas_tabla(plan) -> int:
+        return len(plan["paginas"]) if plan else 0
+
+    total_paginas = (len(paginas_resumen) + _paginas_tabla(tabla_resumen)
+                     + sum(1 + p["extra"] + _paginas_tabla(p["tabla"]) for p in planes_item))
     if total_paginas == 0:
         return
 
@@ -4022,6 +4113,49 @@ def write_selection_pdf(items: list[dict], destino: str, titulo: str, *,
         painter.setPen(QPen(QColor("#dddddd"), 2))
         y_sep = area.top() + alto_nombre + 8
         painter.drawLine(area.left(), y_sep, area.right(), y_sep)
+
+    def _pintar_tabla(plan):
+        if not plan:
+            return
+        for k, filas in enumerate(plan["paginas"]):
+            area = _abrir_pagina(True)
+            _pintar_cab_cont(area, plan["titulo"] + (" (continued)" if k else ""))
+            y = area.top() + alto_cab_cont
+            for fila in filas:
+                if fila["kind"] == "foot":
+                    painter.setFont(f_nombre)
+                    ancho = fm_nombre.horizontalAdvance(fila["text"]) + 56
+                    badge = QRect(area.left(), y + 20, ancho, alto_nombre)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QColor(grade_color(fila["grade"]))
+                                     if fila["grade"] is not None else QColor("#888888"))
+                    painter.drawRoundedRect(badge, 12, 12)
+                    painter.setPen(QColor("white"))
+                    painter.drawText(badge, int(Qt.AlignmentFlag.AlignCenter), fila["text"])
+                    y += fila["h"]
+                    continue
+                x = area.left()
+                for j, (parrafos, marcada, w) in enumerate(fila["cells"]):
+                    r = QRect(x, y, w, fila["h"])
+                    painter.setBrush(QColor("#cfe3fa") if marcada else
+                                     QColor("#f3f3f3") if j == 0 else Qt.BrushStyle.NoBrush)
+                    painter.setPen(QPen(QColor("#1f6fc5" if marcada else "#bbbbbb"),
+                                        7 if marcada else 2))
+                    painter.drawRect(r)
+                    painter.save()
+                    painter.setClipRect(r.adjusted(2, 2, -2, -2))
+                    yy = y + pad_cel
+                    for f, color, t in parrafos:
+                        painter.setFont(f)
+                        painter.setPen(QColor(color))
+                        caja = QRect(x + pad_cel, yy, w - 2 * pad_cel, 100000)
+                        usado = painter.boundingRect(caja, flags_cel, t)
+                        painter.drawText(caja, flags_cel, t)
+                        yy += usado.height() + 4
+                    painter.restore()
+                    x += w
+                y += fila["h"]
+            _pintar_pie(area)
 
     # --- 3. Pintar paginas de resumen
     for pg in paginas_resumen:
@@ -4073,6 +4207,7 @@ def write_selection_pdf(items: list[dict], destino: str, titulo: str, *,
                 painter.drawText(QPoint(area.left(), y + fm_texto.ascent()), txt)
                 y += linea_h
         _pintar_pie(area)
+    _pintar_tabla(tabla_resumen)
 
     # --- 4. Pintar cada archivo (y sus paginas de continuacion si el comentario es largo)
     for n, (it, plan) in enumerate(zip(items, planes_item)):
@@ -4137,6 +4272,7 @@ def write_selection_pdf(items: list[dict], destino: str, titulo: str, *,
                     painter.drawText(
                         QPoint(area_c.left(), y_txt + k * linea_h + fm_texto.ascent()), ln)
                 _pintar_pie(area_c)
+        _pintar_tabla(plan["tabla"])
 
     if painter is not None:
         painter.end()
@@ -24553,6 +24689,10 @@ the breakdown of each criterion (a column in the CSV, a few lines in the PDF and
 and a row for each whole submission. Rubrics live in <i>rubricas.json</i>, next to the
 library; editing a rubric keeps what you had already scored, and an exported library
 carries its rubrics along.</p>
+<p>In the exported <b>PDF</b> the rubric goes in as a <b>table</b> (criteria in rows, levels in
+columns, the level you chose highlighted, with the grade underneath): on its own landscape page
+right after the page of the file it scores, or after the cover summary of the student when the
+rubric scores the whole submission. It follows the <i>comment</i> setting of the export.</p>
 
 <h3>3 · Comparing two images</h3>
 <ul>
@@ -26666,6 +26806,16 @@ class MainWindow(QMainWindow):
         rub = self.rubric_store.get(m["rubric"]) if m else None
         return rubric_lines(rub, m["levels"], con_texto=False) if rub else ""
 
+    def rubric_table(self, destino: str) -> dict | None:
+        """La rubrica y los niveles elegidos de un archivo o alumno, para dibujar
+        su tabla en el PDF. None si no se puntuo con ninguna."""
+        m = self.rubric_marks.get(destino)
+        rub = self.rubric_store.get(m["rubric"]) if m else None
+        nota = (self.notes.get(destino) or {}).get("grade")
+        if nota is None:
+            nota = self.folder_grades.get(destino)
+        return {"rubric": rub, "levels": dict(m["levels"]), "grade": nota} if rub else None
+
     def refresh_rubric_panels(self):
         vivos = []
         for p in self.rubric_panels:
@@ -27477,6 +27627,7 @@ class MainWindow(QMainWindow):
             out.append({"path": p, "name": shown_name(p), "grade": n.get("grade"),
                         "comment": n.get("comment", ""),
                         "rubric": self.rubric_breakdown(p),
+                        "rubric_table": self.rubric_table(p),
                         "edit": self.edits.get(p) if edicion else None})
         return out
 
@@ -27503,7 +27654,8 @@ class MainWindow(QMainWindow):
                     texto = it["comment"].strip() + "\n" + texto   # el del video, en la primera
                 items.append(dict(it, comment=texto, edit=None,
                                   grade=it.get("grade") if k == 0 else None,
-                                  rubric=it.get("rubric", "") if k == 0 else ""))
+                                  rubric=it.get("rubric", "") if k == 0 else "",
+                                  rubric_table=it.get("rubric_table") if k == 0 else None))
                 img = review_page_image(f, a)
                 if before_after and a.get("draw"):
                     img = before_after_image(review_page_image(f, dict(a, draw=[])), img, labels)
@@ -27813,7 +27965,8 @@ class MainWindow(QMainWindow):
         if nota is None and not comentario and not rubrica:
             return None
         alumno = "" if _blind else (os.path.basename(os.path.normpath(carpeta)) or nombre)
-        return {"student": alumno, "grade": nota, "comment": comentario, "rubric": rubrica}
+        return {"student": alumno, "grade": nota, "comment": comentario, "rubric": rubrica,
+                "rubric_table": self.rubric_table(carpeta)}
 
     def write_folder_pdfs(self, plan, carpeta: str, con_progreso: bool = False,
                           destinos: list[str] | None = None, **opciones) -> list[str]:

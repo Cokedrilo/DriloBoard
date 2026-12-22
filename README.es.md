@@ -21,7 +21,7 @@ botón *Export*.
 ## Arrancar
 
 **Versión portable (lo normal).** Descomprime
-`DriloBoard-3.2.0-portable-win64.zip` donde quieras —disco, USB, carpeta de
+`DriloBoard-3.5.0-portable-win64.zip` donde quieras —disco, USB, carpeta de
 red— y ejecuta `DriloBoard.exe`. No instala nada ni escribe en el registro.
 La biblioteca y la caché de miniaturas se crean **dentro de esa misma
 carpeta**, así que copiándola te llevas también toda la clasificación.
@@ -30,11 +30,11 @@ La primera vez Windows puede avisar de que el origen es desconocido (el
 ejecutable no está firmado): *Más información* → *Ejecutar de todas formas*.
 
 **Versión portable para Mac.** Descomprime
-`DriloBoard-3.2.0-portable-macos.zip`: sale una carpeta `DriloBoard` con
-`DriloBoard.app` dentro. Una sola app para Mac Intel y Apple Silicon, macOS 13
-Ventura o posterior. Igual que en Windows, la biblioteca y la caché se crean
-**en esa carpeta, junto a la app** (nunca dentro del `.app`), así que se puede
-llevar en un USB.
+`DriloBoard-3.5.0-portable-macos.zip`: sale una carpeta `DriloBoard` con
+`DriloBoard.app` dentro. Es para Mac con Apple Silicon (M1 o posterior) y macOS
+13 Ventura o posterior; en un Mac Intel, desde el código fuente. Igual que en
+Windows, la biblioteca y la caché se crean **en esa carpeta, junto a la app**
+(nunca dentro del `.app`), así que se puede llevar en un USB.
 
 La app no está notarizada por Apple, así que la primera vez macOS no la abre:
 doble clic, cierra el aviso, y en *Ajustes del Sistema* → *Privacidad y
@@ -664,6 +664,41 @@ resultado. En modo ciego se apaga.
 
 ![Poniendo nota a un GIF desde el visor grande, con un tramo en bucle sobre la barra de fotogramas](docs/grades.png)
 
+## Ver en Ateneo cómo va cada corrección
+
+Ateneo, el planificador de clases, dice en cada tarea de corregir cuántas
+entregas llevas, para no llevar la cuenta en dos sitios. En DriloBoard no hay
+nada que encender: deja las cifras de cada carpeta de clase (la que tiene una
+subcarpeta por alumno) en `avance.json`, junto a la biblioteca. También puede
+leerlo una hoja de cálculo u otro programa; en *Detalles* está lo que lleva.
+
+1. **Añade la carpeta de la clase** a DriloBoard, como siempre, y corrige.
+   - Una entrega está **empezada** en cuanto tiene una nota, un comentario, una
+     edición o un dibujo, o un minuto de tiempo de corrección.
+   - Está **hecha** cuando su carpeta tiene la marca, que se pone sola la primera
+     vez que todos sus archivos tienen nota (o la pones tú).
+   - Si marcas también la carpeta de la clase, la corrección entera cuenta como
+     terminada.
+2. **Enlázala en Ateneo**, una vez por ejercicio y grupo. La tarea de corregir, y
+   también *Plan del curso → Ejercicios*, pregunta «¿Su carpeta de DriloBoard
+   es…?»: **Sí, enlazarla**, **Otra…** o **No** (ese grupo no se corrige aquí).
+   Para cambiarlo después, botón derecho → *DriloBoard*.
+3. **Mira la tarea**: entregas empezadas y hechas, el tiempo que llevas y lo que
+   llevará el resto. **Abrir** trae esa carpeta a DriloBoard, y la abre si estaba
+   cerrada. Cuando está terminada, *Corregir ejercicios* pregunta «¿lo marcas?»:
+   el check lo pones tú.
+
+Para que salga todo:
+
+- El **tiempo**, y con él el cálculo de lo que falta, necesita la casilla
+  **Time** de arriba.
+- **Abrir** entra por la misma puerta que un asistente de IA: deja marcada *Let AI
+  assistants control DriloBoard on this computer* (*Help* → *Connect an AI
+  (MCP)…*). Viene marcada.
+- «⚠ Además, 2 sin nada que ver» son entregas en las que DriloBoard no encuentra
+  nada que enseñar, casi siempre un `.zip` sin descomprimir. No cuentan entre las
+  entregas hasta que las descomprimes.
+
 ## Importar y exportar la biblioteca
 
 Menú **Library** ▸ *Export library…* guarda en un archivo `.driloboard` **toda
@@ -1029,6 +1064,19 @@ claude mcp add driloboard -- /ruta/a/DriloBoard.app/Contents/MacOS/DriloBoard --
   sincronizar) sale en gris como *not found* y conserva todo: al conectarla,
   *Refresh* (o *Relocate folder…* si cambió de ruta). En el editor, `Esc`,
   la X o *Cancel* preguntan antes de tirar lo dibujado.
+- **`avance.json`: cómo va cada corrección, solo en cifras.** Junto a la
+  biblioteca queda un archivo pequeño para que otros programas (Ateneo, una hoja
+  de cálculo) digan cómo va una corrección sin abrir `biblioteca.json`, que
+  lleva nombres, notas y comentarios. Tiene una entrada por cada carpeta
+  principal con alumnos dentro: su ruta y su nombre, cuántas entregas hay
+  (`submissions`), cuántas están empezadas (`started`: con cualquier marca tuya o
+  un minuto de trabajo) y marcadas como hechas (`done`), si has marcado la
+  carpeta entera (`finished`), los segundos que llevas, cuándo fue la última vez,
+  el nombre de su rúbrica y `unseen`: las subcarpetas en las que DriloBoard no ve
+  nada, como un `.zip` sin descomprimir, que no cuentan entre las entregas.
+  **Nunca lleva el nombre de un alumno o de un archivo, una nota ni un
+  comentario.** Se rehace al abrir DriloBoard y cada vez que cambia una cifra:
+  se puede borrar sin miedo.
 - Las miniaturas se cachean en la carpeta `cache\` del programa (en JPEG para
   fotos opacas y PNG cuando hay transparencia, vídeo o sonido). Se puede
   borrar sin miedo: se regenera sola.

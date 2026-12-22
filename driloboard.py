@@ -36,7 +36,7 @@ from collections import OrderedDict, deque
 from pathlib import Path
 
 APP_NAME = "DriloBoard"
-VERSION = "3.4.0"
+VERSION = "3.5.0"
 MAC = sys.platform == "darwin"
 
 
@@ -1047,6 +1047,12 @@ def fit_to_screen(w: int, h: int, disponible: tuple[int, int]) -> tuple[int, int
     """El tamano que se quiere, sin pasarse del 95 % de la pantalla."""
     return min(w, int(disponible[0] * 0.95)), min(h, int(disponible[1] * 0.95))
 STATE_FILE = DATA_DIR / "biblioteca.json"
+# El avance de cada carpeta de clase, en cifras, junto a la biblioteca: para que
+# otro programa (un planificador, una hoja de calculo) diga como va una
+# correccion sin leer la biblioteca, que lleva nombres, notas y comentarios
+PROGRESS_NAME = "avance.json"
+PROGRESS_FORMAT = 1
+STARTED_SECONDS = 60                 # mirar una entrega menos de esto no es empezarla
 MIME_IMAGES = "application/x-driloboard-images"
 THUMB_BOX = 512                      # tamano al que se cachea la miniatura en disco
 THUMB_RAM_MB = 256                   # tope de miniaturas guardadas en memoria
@@ -1726,8 +1732,9 @@ def scan_folder(folder: str, recursive: bool, exts: set[str]) -> list[str]:
 def build_tree(root: str, exts: set[str], tipos: dict | None = None) -> dict:
     """Recorre 'root' una sola vez (top-down con os.scandir) y devuelve el arbol.
 
-    Cada nodo: {path, name, exists, own, total, files_own, children}. Poda
-    carpetas ocultas antes de entrar y omite archivos ocultos y ramas vacias.
+    Cada nodo: {path, name, exists, own, total, files_own, children, bare}. Poda
+    carpetas ocultas antes de entrar y omite archivos ocultos y ramas vacias; de
+    estas quedan las rutas en bare (la entrega que solo trae un .zip, por ejemplo).
 
     Con tipos ({tipo: extensiones}) cada nodo lleva ademas kinds_own y kinds:
     cuantos archivos de cada tipo tiene, propios y con subcarpetas, ESTEN O NO
@@ -1764,6 +1771,7 @@ def build_tree(root: str, exts: set[str], tipos: dict | None = None) -> dict:
         files_own.sort(key=lambda p: natural_key(os.path.basename(p)))
         todos = dict(suyos)
         children: list[dict] = []
+        bare: list[str] = []
         subdirs.sort(key=lambda p: natural_key(os.path.basename(p)))
         for dpath in subdirs:
             kid = _scan(dpath)
@@ -1773,6 +1781,8 @@ def build_tree(root: str, exts: set[str], tipos: dict | None = None) -> dict:
                 todos[t] += cuantos
             if kid["total"]:
                 children.append(kid)
+            else:
+                bare.append(dpath)
         own = len(files_own)
         return {
             "path": dirpath,
@@ -1782,6 +1792,7 @@ def build_tree(root: str, exts: set[str], tipos: dict | None = None) -> dict:
             "total": own + sum(k["total"] for k in children),
             "files_own": files_own,
             "children": children,
+            "bare": bare,
             "kinds_own": suyos,
             "kinds": todos,
         }
@@ -1796,10 +1807,27 @@ def build_tree(root: str, exts: set[str], tipos: dict | None = None) -> dict:
             "total": 0,
             "files_own": [],
             "children": [],
+            "bare": [],
             "kinds_own": dict.fromkeys(tipos, 0),
             "kinds": dict.fromkeys(tipos, 0),
         }
     return nodo
+
+
+def class_nodes(nodos: list[dict]) -> list[dict]:
+    """De las carpetas principales, las que son de una clase: llevan dentro una
+    subcarpeta por alumno.
+
+    Algun archivo suelto (un video de ejemplo) no lo impide mientras haya menos
+    que subcarpetas. Y una que esta dentro de otra de clase solo cuenta si tiene
+    mas subcarpetas que ella (EJERCICIO/ENTREGA): si no, es la de un alumno.
+    """
+    con_subcarpetas = [n for n in nodos
+                       if n["children"] and (not n["own"] or len(n["children"]) > n["own"])]
+    return [n for n in con_subcarpetas
+            if not any(n["path"].startswith(otra["path"].rstrip(os.sep) + os.sep)
+                       and len(n["children"]) <= len(otra["children"])
+                       for otra in con_subcarpetas if otra is not n)]
 
 
 def _collect_node_files(node: dict, recursive: bool) -> list[str]:
@@ -24694,6 +24722,32 @@ columns, the level you chose highlighted, with the grade underneath): on its own
 right after the page of the file it scores, or after the cover summary of the student when the
 rubric scores the whole submission. It follows the <i>comment</i> setting of the export.</p>
 
+<a name="progress"></a><h3>Marking progress in your planner</h3>
+<p>The planner where you keep your tasks can say how each marking job is going, so you do
+not keep count in two places. There is nothing to switch on: DriloBoard leaves the figures
+of every class folder (one with a subfolder per student) in <code>avance.json</code>, next
+to the library. <i>Ateneo</i>, the lesson planner it was made for, reads that file, and so
+can a spreadsheet or a program of yours.</p>
+<ol>
+<li><b>Add the class folder</b> here, as always, and grade. A submission is <b>started</b>
+as soon as it has a grade, a comment, an edit or a drawing, or a minute of marking time. It
+is <b>done</b> when its folder is ticked, which happens by itself the first time every file
+in it has a grade. Tick the class folder too and the whole job counts as finished.</li>
+<li><b>Link it in Ateneo</b>, once per exercise and group: the marking task (and <i>Plan del
+curso → Ejercicios</i>) asks whether its folder is the one that looks like it. Say yes,
+choose another, or say that group is not marked here. Right-click ▸ <i>DriloBoard</i>
+changes it later.</li>
+<li><b>Look at the task</b>: submissions started and done, the time spent and how long the
+rest will take. <i>Abrir</i> brings that folder up here, and when it is finished the task
+asks whether you want to tick it.</li>
+</ol>
+<p>The times need <b>Time</b> ticked at the top. A submission with nothing DriloBoard can
+show, such as a .zip nobody has unpacked, is counted apart, and the task warns you.
+<i>Abrir</i> comes in through the same door as an AI assistant, so leave <i>Let AI
+assistants control DriloBoard</i> ticked (<b>Help ▸ Connect an AI (MCP)…</b>; it comes
+ticked). The file holds figures and the names of the class folders and their rubrics: never
+a student's name, a grade or a comment.</p>
+
 <h3>3 · Comparing two images</h3>
 <ul>
 <li>Pick one thumbnail and press <b>Mark A</b> (key <b>A</b>), pick another and
@@ -24870,6 +24924,9 @@ holds the classification (with <code>biblioteca.json.bak</code> plus up to five
 rolling backups in <code>backups/</code>), <code>cache\\</code> holds the thumbnails
 already generated (safe to delete — it rebuilds itself). Copy the folder to a USB
 stick and your classification travels with it.</p>
+<p><code>avance.json</code> says how far each class folder is marked, in figures only
+(submissions, started, done and time — never a student's name, a grade or a comment),
+so that a planner or a spreadsheet can read it. It also rebuilds itself.</p>
 
 <h3>Dark or light</h3>
 <p>The <b>Light / Dark</b> button at the top right, <b>View ▸ theme</b> or
@@ -25857,6 +25914,8 @@ class MainWindow(QMainWindow):
         self._missing_at_start: list[str] = []
         self._damaged_copy: str | None = None
         self._backed_up = False                 # biblioteca.json.bak, una vez por sesion
+        self._progress_saved: list | None = None    # lo ultimo que se dejo en avance.json
+        self._progress_broken = False
         self.load_state()
         renombradas = self.relink_renamed_folders(refresh=False)
         self.prune_folder_ids()
@@ -28673,6 +28732,74 @@ class MainWindow(QMainWindow):
         for f in self.folders:
             visita(self.tree_of(f))
         return cambio
+
+    def class_progress(self) -> list[dict]:
+        """Como va cada carpeta de clase, en cifras, para avance.json.
+
+        Ni un nombre de alumno, ni una nota, ni un comentario: cuantas entregas
+        hay, cuantas estan empezadas y cuantas hechas (la marca de la columna de
+        carpetas) y el tiempo que llevan. 'finished' es la marca de la propia
+        carpeta de la clase; 'unseen', las subcarpetas en las que DriloBoard no
+        ve nada (solo un .zip, o vacias) y nadie ha dicho que falte el trabajo.
+        """
+        clases = class_nodes([self.tree_of(f) for f in self.folders])
+        alumnos = {k["path"]: {"mark": False, "seconds": 0, "last": 0, "removed": 0}
+                   for c in clases for k in c["children"]}
+        de: dict[str, list[dict]] = {}
+
+        def suyos(carpeta: str) -> list[dict]:
+            """Lo de los alumnos en cuya carpeta esta esa (o que es ella misma)."""
+            if carpeta not in de:
+                arriba = os.path.dirname(carpeta)
+                de[carpeta] = ([alumnos[carpeta]] if carpeta in alumnos else []) \
+                    + (suyos(arriba) if arriba != carpeta else [])
+            return de[carpeta]
+
+        for p, tramos in self.times.items():
+            segundos = time_total(tramos)
+            fin = max((t[0] + t[1] for t in tramos if t[1] > 0), default=0)
+            for a in suyos(os.path.dirname(p)):
+                a["seconds"] += segundos
+                a["last"] = max(a["last"], fin)
+        tocados = [p for p, n in self.notes.items()
+                   if n.get("grade") is not None or (n.get("comment") or "").strip()]
+        tocados += [p for p, e in self.edits.items() if not is_empty_edit(e)]
+        for por_video in (self.video_reviews, self.video_arcs, self.video_splines):
+            tocados += [p for p, v in por_video.items() if v]
+        tocados += [p for p, texto in self.folder_comments.items() if texto.strip()]
+        tocados += [*self.rubric_marks, *self.folder_grades]     # del archivo o del alumno
+        for p in tocados:
+            for a in suyos(p):
+                a["mark"] = True
+        self._sync_nodes_index()
+        for p in self.removed:
+            if p in self._known_files:
+                for a in suyos(os.path.dirname(p)):
+                    a["removed"] += 1
+
+        filas = []
+        for c in clases:
+            fila = {"path": c["path"], "name": c["name"], "submissions": 0, "unseen": 0,
+                    "started": 0, "done": 0, "finished": c["path"] in self.folders_done,
+                    "seconds": 0, "timed": 0, "last": 0, "rubric": None}
+            for k in c["children"]:
+                a = alumnos[k["path"]]
+                if a["removed"] >= k["total"] and not self.empties_in(k["path"]):
+                    continue                    # quitado entero de DriloBoard: no cuenta
+                hecho = k["path"] in self.folders_done
+                con_tiempo = a["seconds"] >= STARTED_SECONDS
+                fila["submissions"] += 1
+                fila["started"] += int(hecho or a["mark"] or con_tiempo)
+                fila["done"] += int(hecho)
+                fila["timed"] += int(con_tiempo)
+                fila["seconds"] += a["seconds"]
+                fila["last"] = max(fila["last"], a["last"])
+            fila["unseen"] = sum(1 for p in c["bare"] if not self.empties_in(p))
+            asignada = self.rubric_assignment(c["path"])
+            if asignada is not None:
+                fila["rubric"] = self.rubric_store.get(asignada[1]["rubric"])["name"]
+            filas.append(fila)
+        return filas
 
     def on_folder_checked(self, item, col):
         f = item.data(0, Qt.ItemDataRole.UserRole)
@@ -31985,6 +32112,33 @@ class MainWindow(QMainWindow):
             tmp.replace(STATE_FILE)
         except OSError as e:
             self.statusBar().showMessage("Could not save: %s" % e, 6000)
+        self.save_progress()
+
+    def save_progress(self):
+        """Deja avance.json junto a la biblioteca (ver class_progress).
+
+        Solo se escribe si cambia alguna cifra. Es un extra que se rehace solo:
+        si algo falla aqui, ni se deja de guardar la biblioteca ni de cerrar.
+        """
+        if self._progress_broken:
+            return
+        try:
+            filas = self.class_progress()
+            destino = STATE_FILE.with_name(PROGRESS_NAME)
+            if filas == self._progress_saved or not (filas or destino.exists()):
+                return
+            tmp = destino.with_suffix(".tmp")
+            tmp.write_text(json.dumps(
+                {"app": APP_NAME, "version": VERSION, "format": PROGRESS_FORMAT,
+                 "updated": int(time.time()), "folders": filas},
+                ensure_ascii=False, indent=1), encoding="utf-8")
+            tmp.replace(destino)
+            self._progress_saved = filas
+        except OSError:
+            pass
+        except Exception:                       # se apunta una vez, no a cada cambio
+            self._progress_broken = True
+            log_errors(*sys.exc_info())
 
     def load_state(self):
         if not STATE_FILE.exists():
@@ -34174,6 +34328,7 @@ def main():
     win.show()
     win.mcp = McpServer(win)                # a partir de aqui una IA puede manejarla
     win.mcp.start()
+    QTimer.singleShot(0, win.save_progress)     # al dia desde que se abre, sin tocar nada
     codigo = app.exec()
     if _restart_requested:
         relaunch()

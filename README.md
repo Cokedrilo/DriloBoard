@@ -1,7 +1,7 @@
 # DriloBoard - Image viewer and reviewer
 
-[![Download](https://img.shields.io/badge/Download-Windows%20portable%20·%2061%20MB-2ea44f?style=for-the-badge&logo=windows)](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.2.0-portable-win64.zip)
-[![Download](https://img.shields.io/badge/Download-macOS%20portable%20·%2038%20MB-2ea44f?style=for-the-badge&logo=apple)](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.2.0-portable-macos.zip)
+[![Download](https://img.shields.io/badge/Download-Windows%20portable%20·%2061%20MB-2ea44f?style=for-the-badge&logo=windows)](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.5.0-portable-win64.zip)
+[![Download](https://img.shields.io/badge/Download-macOS%20portable%20·%2038%20MB-2ea44f?style=for-the-badge&logo=apple)](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.5.0-portable-macos.zip)
 [![Release](https://img.shields.io/github/v/release/Cokedrilo/DriloBoard)](https://github.com/Cokedrilo/DriloBoard/releases/latest)
 [![Licence](https://img.shields.io/github/license/Cokedrilo/DriloBoard)](LICENSE)
 
@@ -15,16 +15,17 @@ sheets, before/after comparisons.
 
 ### ⬇ Try it in one minute
 
-**[Download DriloBoard for Windows](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.2.0-portable-win64.zip)** → unzip anywhere → run
+**[Download DriloBoard for Windows](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.5.0-portable-win64.zip)** → unzip anywhere → run
 `DriloBoard.exe`.
 
 Nothing is installed, nothing is written to the registry, and it runs happily
 from a USB stick. Windows will warn about an unknown publisher the first time
 (the executable is not signed): *More info* → *Run anyway*.
 
-**[Download DriloBoard for Mac](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.2.0-portable-macos.zip)**
-→ unzip → open `DriloBoard.app` inside the `DriloBoard` folder. One app for
-Intel and Apple Silicon, macOS 13 or later. [First launch on a Mac](#macos).
+**[Download DriloBoard for Mac](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.5.0-portable-macos.zip)**
+→ unzip → open `DriloBoard.app` inside the `DriloBoard` folder. For Apple
+Silicon (M1 or later), macOS 13 or later; on an Intel Mac, run it
+[from source](#from-source). [First launch on a Mac](#macos).
 
 On Linux, or to run from the source: [see below](#from-source).
 
@@ -151,6 +152,14 @@ counted from your click on a file and paused after 2 minutes without touching
 anything, with a foldable timer and a report you can export as CSV, JSON or a Markdown
 report ready to hand to an AI assistant. Select several files to see their
 average grade.
+
+**Marking progress in your planner**: the planner where you keep your tasks can say how each
+marking job is going, with nothing to switch on. DriloBoard leaves the figures of every class
+folder (submissions, started, done, time) in `avance.json`, next to the library, and never a
+student's name, a grade or a comment. Ateneo, the lesson planner it was made for, links each
+exercise to its folder, shows the count in the marking task, opens that folder in DriloBoard
+and, when it is finished, asks whether to tick the task. A spreadsheet or a program of yours
+can read the same file: see [Where your things live](#where-your-things-live).
 
 ## Features
 
@@ -482,8 +491,8 @@ the time twice.
 
 ### Prebuilt Windows package
 
-[**Download the ZIP**](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.2.0-portable-win64.zip)
-(60 MB) — or browse every version under
+[**Download the ZIP**](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.5.0-portable-win64.zip)
+(61 MB) — or browse every version under
 [Releases](https://github.com/Cokedrilo/DriloBoard/releases). Unpack it
 anywhere: hard disk, USB stick, network share.
 
@@ -499,8 +508,8 @@ with status 0 if everything is in place.
 
 ### Prebuilt Mac package
 
-[**Download the ZIP**](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.2.0-portable-macos.zip)
-(36 MB). It unzips to a `DriloBoard` folder holding `DriloBoard.app` and a
+[**Download the ZIP**](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.5.0-portable-macos.zip)
+(38 MB). It unzips to a `DriloBoard` folder holding `DriloBoard.app` and a
 short read-me. Keep the app in that folder: the library and the thumbnail
 cache are created **next to the app** (never inside it), so the folder is
 portable exactly like the Windows one.
@@ -637,10 +646,22 @@ Everything sits next to the program:
 | `biblioteca.json.bak` | the library as it was when you opened the program, written on the first save of each session |
 | `backups/` | up to 5 rolling timestamped backups of `biblioteca.json` |
 | `mcp.json` | where the open DriloBoard listens for an AI assistant; rewritten at every start |
+| `avance.json` | how far each class folder is marked, **in figures only**, for other programs to read (see below) |
 | `traduccion.json` | your DeepL key, if you use the translate button — private, never exported or committed |
 | `redaccion.json` | the instructions, style example and model of *Rewrite formally* — never exported or committed |
 | `rubricas.json` | your rubrics (criteria, weights and levels) — what you scored with them is in `biblioteca.json` |
 | `cache/` | thumbnails already generated — safe to delete, it rebuilds |
+
+`avance.json` lets a planner or a spreadsheet say how a marking job is going
+without opening the library, which holds names, grades and comments. It has one
+entry per top-level folder with students inside: its path and name, how many
+submissions there are and how many are started (marked in any way, or looked at
+for a minute), ticked as done and `finished` (the class folder's own tick), the
+seconds spent, when you last worked on it, the name of its rubric, and `unseen`:
+subfolders where DriloBoard finds nothing to show, such as a `.zip` nobody has
+unpacked, which are not counted as submissions. No student name, file name,
+grade or comment is ever written there. It is rebuilt when you open DriloBoard
+and whenever a figure changes, so deleting it is harmless.
 
 Nothing is lost without a warning: a `biblioteca.json` that cannot be read is
 set aside as `biblioteca.json.damaged-<date>` instead of being overwritten; a

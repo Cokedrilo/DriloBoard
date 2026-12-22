@@ -90,6 +90,7 @@ imprescindibles = {
     "biblioteca portable": "Export library",
     "donde vive todo": "biblioteca.json",
     "refrescar": "F5",
+    "como va la correccion, en el planificador": "avance.json",
 }
 # los atajos, como se leen en este sistema (en macOS, Ctrl+Z es ⌘Z)
 faltan = [k for k, v in imprescindibles.items() if visor.keys_text(v) not in texto]

@@ -217,16 +217,18 @@ if QPdfDocument is not None:
     assert "Ana" in tx_ana[0] and "Muy buena evolucion esta semana, Ana." in tx_ana[0], tx_ana[0]
     assert "1 / 3" in tx_ana[0] and "3 / 3" in tx_ana[2], tx_ana
 
-# Luis: 1 portada (nota 6 + comentario general + desglose rubrica) + 1 imagen = 2 paginas
-assert paginas_pdf(por_nombre["Luis.pdf"]) == 2, paginas_pdf(por_nombre["Luis.pdf"])
+# Luis: 1 portada (nota 6 + comentario general + desglose rubrica) + 1 con la tabla de la
+# rubrica (3.4.0) + 1 imagen = 3 paginas
+assert paginas_pdf(por_nombre["Luis.pdf"]) == 3, paginas_pdf(por_nombre["Luis.pdf"])
 if QPdfDocument is not None:
     tx_luis = texto_pdf(por_nombre["Luis.pdf"])
     assert "Luis" in tx_luis[0] and "6" in tx_luis[0], tx_luis[0]
     assert "Entrega correcta pero revisa la luz." in tx_luis[0], tx_luis[0]
     assert "Composicion: Alto (10/10)" in tx_luis[0] and "Luz: Bajo (2/10)" in tx_luis[0], tx_luis[0]
 
-# Marta: sin datos de entrega -> 1 pagina (solo m0), pero con comentario + desglose de rubrica de m0
-assert paginas_pdf(por_nombre["Marta.pdf"]) == 1, paginas_pdf(por_nombre["Marta.pdf"])
+# Marta: sin datos de entrega no hay portada: m0, con comentario + desglose de su rubrica, y
+# detras la tabla de esa rubrica (3.4.0) = 2 paginas
+assert paginas_pdf(por_nombre["Marta.pdf"]) == 2, paginas_pdf(por_nombre["Marta.pdf"])
 if QPdfDocument is not None:
     tx_marta = sin_cortes(texto_pdf(por_nombre["Marta.pdf"])[0])
     assert "Lamina impecable." in tx_marta, tx_marta

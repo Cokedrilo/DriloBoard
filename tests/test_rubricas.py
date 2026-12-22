@@ -9,6 +9,7 @@ programa de pruebas que apunta lo que recibe y contesta lo que se le pida.
 import csv
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -27,6 +28,11 @@ from PySide6.QtGui import QColor, QImage, QKeyEvent
 from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QApplication
 
+try:
+    from PySide6.QtPdf import QPdfDocument
+except ImportError:                                  # el Qt de Windows no lo trae
+    QPdfDocument = None
+
 app = QApplication(sys.argv)
 import driloboard as visor
 
@@ -34,6 +40,24 @@ visor.STATE_FILE = TMP / "biblioteca_de_pruebas.json"
 visor.REWRITE_FILE = TMP / "redaccion.json"
 visor.BANK_FILE = TMP / "frases_de_pruebas.json"
 visor.RUBRIC_FILE = TMP / "rubricas_de_pruebas.json"
+
+
+def hojas_pdf(ruta) -> list[tuple[float, float]]:
+    """(ancho, alto) de cada pagina, leidos del propio PDF: asi se comprueba
+    igual donde no hay QtPdf."""
+    return [tuple(float(n) for n in caja.split()[2:4]) for caja in re.findall(
+        rb"/Type\s*/Page\b.*?/MediaBox\s*\[([^\]]*)\]", Path(ruta).read_bytes(), re.S)]
+
+
+def foto_hoja(ruta, n: int, destino: Path, escala: int) -> None:
+    """La pagina n en una imagen, para mirarla. No comprueba nada."""
+    if QPdfDocument is None:
+        return
+    doc = QPdfDocument()
+    doc.load(str(ruta))
+    doc.render(n, doc.pagePointSize(n).toSize() * escala).save(str(destino))
+    doc.close()
+
 
 # --- el claude de mentira ------------------------------------------------------
 MODO = TMP / "modo.json"
@@ -255,35 +279,24 @@ assert win.rubric_levels(ctx)["c1"] == "l4"
 assert win.rubric_breakdown(a0) == \
     "Composición: Excelente (10/10)\nColor: Suficiente (5/10)\nAcabado: Notable (7.5/10)"
 # el PDF de ese archivo lleva la tabla de la rubrica detras de su pagina
-from PySide6.QtPdf import QPdfDocument
 pdf1 = TMP / "con_tabla.pdf"
 assert win.write_selection_pdf([a0], str(pdf1))
-doc = QPdfDocument()
-doc.load(str(pdf1))
-assert doc.pageCount() == 2, "la imagen y la tabla de la rubrica: %d" % doc.pageCount()
-pg = doc.pagePointSize(1)
-assert pg.width() > pg.height(), "la tabla va apaisada"
+hojas = hojas_pdf(pdf1)
+assert len(hojas) == 2, "la imagen y la tabla de la rubrica: %s" % hojas
+assert hojas[1][0] > hojas[1][1], "la tabla va apaisada: %s" % hojas
 assert win.rubric_table(a0)["levels"] == {"c1": "l4", "c2": "l2", "c3": "l3"}
 assert win.rubric_table(a0)["grade"] == 8.5, "la nota del archivo, retocada a mano"
-render = doc.render(1, doc.pagePointSize(1).toSize() * 3)
-render.save(str(TMP / "tabla_p2.png"))
-doc.close()
+foto_hoja(pdf1, 1, TMP / "tabla_p2.png", 3)
 # sin comentarios (show_comment=False) no se anade; un archivo sin rubrica, tampoco
 pdf2 = TMP / "sin_comentarios.pdf"
 assert win.write_selection_pdf([a0], str(pdf2), show_comment=False)
-doc = QPdfDocument()
-doc.load(str(pdf2))
-assert doc.pageCount() == 1
-doc.close()
+assert len(hojas_pdf(pdf2)) == 1
 assert win.rubric_table(a1) is None
 # a medias: la tabla sale con lo elegido y avisa de lo que falta
 win.rubric_marks[a0]["levels"].pop("c3")
 pdf3 = TMP / "a_medias.pdf"
 assert win.write_selection_pdf([a0], str(pdf3))
-doc = QPdfDocument()
-doc.load(str(pdf3))
-assert doc.pageCount() == 2
-doc.close()
+assert len(hojas_pdf(pdf3)) == 2
 win.rubric_marks[a0]["levels"]["c3"] = "l3"
 print("   el PDF lleva la tabla de la rubrica")
 # al comentario, con los descriptores; el que ya habia se queda
@@ -370,13 +383,10 @@ resumen = win.student_pdf_summary(luis, "Luis")
 assert resumen["rubric_table"]["grade"] == 5.0
 pdf4 = TMP / "alumno.pdf"
 win.write_folder_pdfs([("Luis", luis, [l0, l1])], "", destinos=[str(pdf4)])
-doc = QPdfDocument()
-doc.load(str(pdf4))
-assert doc.pageCount() == 4, "resumen + tabla + 2 archivos: %d" % doc.pageCount()
-assert doc.pagePointSize(0).height() > doc.pagePointSize(0).width() and \
-    doc.pagePointSize(1).width() > doc.pagePointSize(1).height(), "el resumen y, detras, la tabla"
-doc.render(1, doc.pagePointSize(1).toSize() * 2).save(str(TMP / "tabla_alumno.png"))
-doc.close()
+hojas = hojas_pdf(pdf4)
+assert len(hojas) == 4, "resumen + tabla + 2 archivos: %s" % hojas
+assert hojas[0][1] > hojas[0][0] and hojas[1][0] > hojas[1][1], "el resumen y, detras, la tabla"
+foto_hoja(pdf4, 1, TMP / "tabla_alumno.png", 2)
 # cambiar la rubrica de la carpeta desde el panel
 panel.cmb_scope.setCurrentIndex(panel.cmb_scope.findData("file"))
 panel.cmb_scope.activated.emit(panel.cmb_scope.currentIndex())

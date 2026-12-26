@@ -480,15 +480,56 @@ print("   copiar el programa a otro equipo no suplanta al primero: OK")
 
 # ------------------------------------------------------------------ 10
 print("10. LAS TILDES DE UN MAC EN WINDOWS")
-nfd, nfc = (unicodedata.normalize(f, "Ana García") for f in ("NFD", "NFC"))
-disco = {str(Path("/n")): ["CLASS"], str(Path("/n/CLASS")): [nfd, "Luis"],
-         str(Path("/n/CLASS") / nfd): ["e0.png"]}
-lista = lambda p: disco[str(p)]
-assert visor.disk_spelling("/n", "CLASS/%s/e0.png" % nfc, lista) == \
-    os.path.join("/n", "CLASS", nfd, "e0.png")
-assert visor.disk_spelling("/n", "CLASS/Iván/e0.png", lista) == \
-    os.path.join("/n", "CLASS", "Iván", "e0.png")
-print("   la nota encuentra su carpeta: OK")
+nfd = unicodedata.normalize("NFD", "Ana García")
+f1, f2 = Equipo(0, "cuatro"), Equipo(1, "cuatro")
+mac, existe = visor.MAC, os.path.exists
+
+
+def estricto(p):
+    """El disco del Mac da por iguales las dos formas; el de Windows, no."""
+    p = os.path.normpath(str(p))
+    return existe(p) and (p.isascii() or p == os.path.dirname(p) or (
+        os.path.basename(p) in os.listdir(os.path.dirname(p)) and estricto(os.path.dirname(p))))
+
+
+f1.abrir()
+f1.pon(ANA0, grade=7.0)
+f1.encender("uno_")
+clase2 = f2.nube["uno_"] / "CLASS" / "PINBALL"
+os.rename(clase2 / "Ana García", clase2 / "x")
+os.rename(clase2 / "x", clase2 / nfd)
+assert nfd in os.listdir(clase2)
+if mac:
+    visor.MAC, os.path.exists = False, estricto
+try:
+    f2.abrir()
+    f2.encender("uno_")
+    llevar(f1, f2)
+    f2.sincronizar()
+    en_disco = os.path.normpath(str(clase2 / nfd / "e0.png"))
+    assert f2.w.notes == {en_disco: {"grade": 7.0}}, list(f2.w.notes)
+    # la nota llega antes que la entrega: se queda esperando y luego la encuentra
+    f1.pon("CLASS/PINBALL/Iván/e0.png", grade=5.0)
+    f1.sincronizar()
+    llevar(f1, f2)
+    f2.sincronizar()
+    ivan = clase2 / unicodedata.normalize("NFD", "Iván")
+    ivan.mkdir()
+    shutil.copy2(clase2 / "Luis" / "e0.png", ivan / "e0.png")
+    f2.sincronizar()
+    ivan = os.path.normpath(str(ivan / "e0.png"))
+    assert f2.w.notes.get(ivan) == {"grade": 5.0} and len(f2.w.notes) == 2, list(f2.w.notes)
+    # y lo que se cambia alli vuelve con su nombre de aqui
+    f2.w.notes[ivan] = {"grade": 6.0}
+    f2.sincronizar()
+finally:
+    visor.MAC, os.path.exists = mac, existe
+llevar(f2, f1)
+f1.sincronizar()
+assert f1.nota("CLASS/PINBALL/Iván/e0.png") == {"grade": 6.0} and len(f1.w.notes) == 2
+f1.cerrar()
+f2.cerrar()
+print("   la nota encuentra su carpeta, aunque llegue antes que ella: OK")
 
 # ------------------------------------------------------------------ 11
 print("11. EL DIALOGO")

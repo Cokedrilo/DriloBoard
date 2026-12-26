@@ -33144,6 +33144,8 @@ class LibrarySync(QObject):
         """Al volver a la app se mira ya; al irte de ella se sube ya."""
         if look:
             self._looked = 0.0
+            if not MAC:                         # por si ya ha bajado una entrega cuya
+                self.local_changed()            # nota llego antes (ver _fix_spelling)
         else:
             self._changed_at = 0.0
         if self.enabled and self.timer.isActive():

@@ -68,6 +68,8 @@ class Equipo:
     def abrir(self):
         self.usar()
         self.w = visor.MainWindow()
+        # el tema, una vez: repintarlo con cada ventana era casi todo lo que tardaba
+        visor.apply_theme = lambda *a, **k: None
         self.w.show()
         app.processEvents()
         return self.w

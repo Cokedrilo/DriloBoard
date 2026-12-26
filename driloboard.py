@@ -13,6 +13,7 @@ import copy
 import csv
 import datetime
 import getpass
+import gzip
 import hashlib
 import heapq
 import html
@@ -32,11 +33,12 @@ import unicodedata
 import time
 import weakref
 import zipfile
+import zlib
 from collections import OrderedDict, deque
 from pathlib import Path
 
 APP_NAME = "DriloBoard"
-VERSION = "3.5.0"
+VERSION = "3.6.0"
 MAC = sys.platform == "darwin"
 
 
@@ -794,7 +796,7 @@ from PySide6.QtCore import (QAbstractListModel, QBuffer, QByteArray, QEvent, QEv
                             QCoreApplication, QItemSelectionModel, QLocale, QMetaObject, Q_ARG,
                             QMarginsF, QMimeData, QModelIndex,
                             QObject, QPoint, QPointF, QProcess, QProcessEnvironment,
-                            QRect, QRectF, QRunnable, QSize, QSizeF,
+                            QRect, QRectF, QRunnable, QSize, QSizeF, QSysInfo,
                             Qt, QThreadPool, QTimer, QUrl, Signal, Slot)
 from PySide6.QtGui import (QAction, QActionGroup, QColor, QDesktopServices, QFont, QFontInfo,
                            QGuiApplication, QIcon,
@@ -24918,6 +24920,14 @@ replaced, and importing the same file twice does not count the time twice.</li>
 <tr><td><b>[[shortcuts]]</b></td><td>keyboard shortcuts: see and <b>change</b> them (Help menu)</td></tr>
 </table>
 
+<h3>Sync between computers</h3>
+<p><b>Library ▸ Sync between computers…</b>, on each of them: tick the cloud folders
+where the submissions are (OneDrive, Google Drive, Dropbox…) and press <b>Apply</b>.
+Grades, comments, drawings, rubrics, marking time, folders and phrases then travel by
+themselves. Let the cloud finish uploading before you switch computers. If the same thing
+was changed on both, the latest wins and the other is kept under <b>Replaced versions</b>.
+<b>Ctrl+Z</b> undoes your changes, not the ones that came in.</p>
+
 <h3>Where your things live</h3>
 <p>Everything is inside the program's own folder: <code>biblioteca.json</code>
 holds the classification (with <code>biblioteca.json.bak</code> plus up to five
@@ -25916,7 +25926,10 @@ class MainWindow(QMainWindow):
         self._backed_up = False                 # biblioteca.json.bak, una vez por sesion
         self._progress_saved: list | None = None    # lo ultimo que se dejo en avance.json
         self._progress_broken = False
+        self.library_sync_rev = 0               # la ultima puesta en comun que tiene dentro
         self.load_state()
+        self.sync = LibrarySync(self)           # se enciende en Library; main() la arranca
+        self._sync_dialog: SyncDialog | None = None
         renombradas = self.relink_renamed_folders(refresh=False)
         self.prune_folder_ids()
         self._missing_at_start = [f for f in self.folders if not os.path.isdir(f)]
@@ -29847,6 +29860,9 @@ class MainWindow(QMainWindow):
         a.setToolTip("Save folders, categories, edits and drawings to a file")
         a = m.addAction("Import library…", self.import_library)
         themed(a, std="SP_DirOpenIcon")
+        a = m.addAction("Sync between computers…", self.show_sync)
+        a.setToolTip("Mark on one computer and carry on with the other, through your cloud "
+                     "folder")
         m.addSeparator()
         a = m.addAction("Export grades and comments…", self.export_notes)
         a.setToolTip("PDF, spreadsheet or Word with the grades and comments of the files in view")
@@ -30124,6 +30140,16 @@ class MainWindow(QMainWindow):
         self._help.activateWindow()
         if section:
             self._help.go_to(section)
+
+    def show_sync(self):
+        """Library > Sync between computers. No es modal: se deja abierta."""
+        if self._sync_dialog is None:
+            self._sync_dialog = SyncDialog(self)
+        else:
+            self._sync_dialog.load()
+        self._sync_dialog.show()
+        self._sync_dialog.raise_()
+        self._sync_dialog.activateWindow()
 
     def show_mcp(self):
         """Como conectar una IA, y el interruptor. No es modal: se deja abierta."""
@@ -30617,6 +30643,80 @@ class MainWindow(QMainWindow):
         self._undo.append((desc, self.snapshot()))
         self.restore(snap)
         self.statusBar().showMessage("Redone: %s" % shown_text(desc), 5000)
+
+    # ---------------- lo que llega de otro ordenador ---------------------- #
+    def apply_synced(self, cambios: dict, undo_too: bool = True):
+        """Mete en la biblioteca lo que ha cambiado en otro ordenador (ver
+        LibrarySync). No es un paso de deshacer; y con undo_too tambien entra en
+        las fotos de deshacer: si no, un Ctrl+Z de lo tuyo se lo llevaria por
+        delante, y de aqui pasaria a los demas."""
+        self.detach_note_editors()
+        memo: dict = {}
+        t = {c: getattr(self, c) for c in SYNC_FIELDS}
+        sync_apply(t, cambios, memo)
+        for c, v in t.items():
+            if v is not getattr(self, c):
+                setattr(self, c, v)
+        if undo_too:
+            for _desc, foto in self._undo + self._redo:
+                sync_apply(foto, cambios, memo)
+        self._snap_cache.clear()
+
+        rubricas = {sub: v for (sec, _p, sub), v in cambios.items() if sec == "rubric"}
+        if rubricas:
+            tienda = self.rubric_store
+            tienda.rubrics = [rubricas.pop(r["id"]) if r["id"] in rubricas else r
+                              for r in tienda.rubrics]
+            tienda.rubrics = [r for r in tienda.rubrics + list(rubricas.values()) if r]
+            tienda._done()
+        bancos = {sub: v for (sec, _p, sub), v in cambios.items() if sec == "bank"}
+        if bancos:
+            tienda = self.bank_store
+            elegido = bank_keys(tienda.banks)[tienda.current]
+            quedan = []
+            for clave, b in zip(bank_keys(tienda.banks), tienda.banks):
+                frases = bancos.pop(clave, b["phrases"])
+                if frases is not None:
+                    quedan.append({"name": b["name"], "phrases": frases})
+            quedan += [{"name": k, "phrases": f} for k, f in bancos.items() if f is not None]
+            tienda.banks = quedan or [{"name": "Phrases", "phrases": []}]
+            claves = bank_keys(tienda.banks)
+            tienda.current = claves.index(elegido) if elegido in claves else 0
+            tienda._done()
+
+        que = {sec for sec, _p, _s in cambios}
+        if que & {"folder", "empty", "removed"}:
+            self._tree_cache.clear()
+            self._nodes_by_path.clear()
+            self._known_files.clear()
+            self._nodes_roots_snap = ()
+            self._files_cache.clear()
+            self._exists_cache.clear()
+        antes, actual = set(self.selected_images()), self.current_image_path()
+        barra = self.view.verticalScrollBar()
+        altura = barra.value()
+        self.refresh_folders()
+        self.refresh_categories()
+        self.refresh_images()
+        editadas = {p for sec, p, _s in cambios if sec in ("edit", "empty")}
+        if editadas:
+            self.model.invalidate(editadas)
+        self.reselect(antes, actual)
+        barra.setValue(altura)
+        self.reload_note_editors()
+        if "time" in que:
+            self.tracker.changed.emit()
+        self.view.viewport().update()
+        pv = self.preview
+        if pv.path and not pv.comparing and any(p == pv.path for _sec, p, _s in cambios):
+            if pv.showing_video and pv.loaded_path == pv.path:
+                pv.refresh_marks()              # sin recargarlo: sigue donde estaba
+            elif pv.path in editadas:
+                pv.show_path(pv.path, immediate=True)
+            else:
+                pv.refresh_note()
+        self._reload_panel_if_stale()
+        self.touch()
 
     # ---------------- fotogramas clave de los videos ---------------------- #
     def marks_of(self, path: str | None) -> list[int]:
@@ -31999,6 +32099,7 @@ class MainWindow(QMainWindow):
     def _on_app_state(self, estado):
         if estado == Qt.ApplicationState.ApplicationActive and not self._closing:
             QTimer.singleShot(0, self._check_renamed)
+        self.sync.hurry(look=estado == Qt.ApplicationState.ApplicationActive)
 
     def _check_renamed(self):
         pares = self.relink_renamed_folders()
@@ -32009,7 +32110,7 @@ class MainWindow(QMainWindow):
     def touch(self):
         self._save_timer.start()
 
-    def save_state(self):
+    def save_state(self) -> bool:
         expandidas = (sorted(self.folder_tree.expanded_paths())
                       if self.folder_tree.topLevelItemCount()
                       else sorted(self.folders_expanded or ()))
@@ -32080,6 +32181,9 @@ class MainWindow(QMainWindow):
             "edit_smooth": EditorDialog.smooth,
             "ai_control": self.ai_control,
         }
+        if self.library_sync_rev:
+            data["sync_rev"] = self.library_sync_rev
+        bien = True
         try:
             if not self._backed_up and STATE_FILE.exists():
                 # la biblioteca tal como estaba al abrir: si algo sale mal en
@@ -32111,8 +32215,12 @@ class MainWindow(QMainWindow):
                            encoding="utf-8")
             tmp.replace(STATE_FILE)
         except OSError as e:
+            bien = False
             self.statusBar().showMessage("Could not save: %s" % e, 6000)
         self.save_progress()
+        if getattr(self, "sync", None) is not None:
+            self.sync.local_changed()
+        return bien
 
     def save_progress(self):
         """Deja avance.json junto a la biblioteca (ver class_progress).
@@ -32266,6 +32374,8 @@ class MainWindow(QMainWindow):
         self.preview.set_loop(PreviewPane.loop_default)
         EditorDialog.smooth = clean_smooth(data.get("edit_smooth"))
         self.ai_control = bool(data.get("ai_control", True))
+        rev = data.get("sync_rev")
+        self.library_sync_rev = rev if isinstance(rev, int) and not isinstance(rev, bool) else 0
         self.preview._sync_prefs_ui()
         anchos = data.get("edit_zone_widths")
         if isinstance(anchos, list) and len(anchos) == 2 and \
@@ -32372,6 +32482,7 @@ class MainWindow(QMainWindow):
         self.commit_note()
         self._save_timer.stop()
         self.save_state()
+        self.sync.close()                       # y lo ultimo, a la nube
         if self.bank_window is not None:        # se queda apuntado si estaba abierta
             self.bank_window.close()
             self.bank_window.deleteLater()
@@ -32393,6 +32504,1227 @@ class MainWindow(QMainWindow):
             pool.clear()
             pool.waitForDone(3000)
         super().closeEvent(e)
+
+
+# --------------------------------------------------------------------------- #
+#  Sincronizar entre ordenadores, por la carpeta de la nube de cada uno
+#
+#  Las entregas ya viajan solas (OneDrive, Google Drive, Dropbox...); aqui viaja
+#  lo que se corrige. No se comparte biblioteca.json: lleva rutas de un solo
+#  ordenador, y con dos escribiendo el mismo archivo uno pisa al otro.
+#
+#  - Dentro de cada carpeta de la nube elegida hay una "DriloBoard sync" con UN
+#    archivo por ordenador. Cada uno escribe solo el suyo y lee los demas.
+#  - Las rutas van relativas a esa carpeta de la nube, asi que da igual como se
+#    llame o donde este en cada equipo. Lo de una nube no sale de ella.
+#  - La biblioteca se trocea en datos sueltos (la nota de un archivo, su
+#    comentario, la anotacion de un fotograma...) y cada uno lleva apuntado que
+#    ordenador lo cambio y cuando. Si uno ya habia visto lo del otro, vale lo
+#    suyo; si los dos cambiaron lo mismo sin verse, gana lo mas reciente y lo
+#    otro se guarda en "Replaced versions". Un borrado nunca gana a un cambio
+#    que no habia visto.
+#  - sincro.json: los ajustes de este ordenador. sincro.estado: lo ultimo que se
+#    sincronizo. biblioteca.json lleva el numero de esa puesta en comun
+#    ("sync_rev"): si no casan (una copia restaurada, la biblioteca danada), lo
+#    que falte se recupera de la nube en vez de tomarse por borrado.
+# --------------------------------------------------------------------------- #
+SYNC_DIR = "DriloBoard sync"
+SYNC_EXT = ".drilosync"
+SYNC_FORMAT = 1
+SYNC_COMMON = ""                     # lo que no cuelga de una carpeta: frases, rubricas...
+SYNC_TICK_MS = 3000
+SYNC_IDLE_S = 15                     # se sube cuando llevas un rato sin cambiar nada
+SYNC_MAX_WAIT_S = 120                # o, como mucho, cada tanto
+SYNC_LOOK_S = 20                     # cada cuanto se mira si hay algo de los otros
+SYNC_BUSY_S = 3                      # no se mete lo de fuera mientras tecleas...
+SYNC_BUSY_MAX_S = 60                 # ...salvo que no pares nunca
+SYNC_BACKUPS = 10
+SYNC_REPLACED_MAX = 300
+
+SYNC_DICTS = {"edit": "edits", "marks": "video_marks", "arcs": "video_arcs",
+              "splines": "video_splines", "student": "folder_comments",
+              "rubric_of": "folder_rubrics", "levels": "rubric_marks",
+              "total": "folder_grades"}
+SYNC_SETS = {"done": "folders_done", "auto": "folders_auto", "removed": "removed",
+             "empty": "empties"}
+SYNC_FIELDS = ("notes", "video_reviews", "times", "folders", "folder_colors",
+               "virtual_folders", "categories", *SYNC_DICTS.values(), *SYNC_SETS.values())
+# lo que, si pierde, se guarda para poder recuperarlo: lo escrito o dibujado
+SYNC_KEPT = {"grade": "Grade", "comment": "Comment", "frames": "Video annotation",
+             "edit": "Edits and drawings", "arcs": "Motion arcs", "splines": "Motion paths",
+             "student": "General comment", "levels": "Rubric levels",
+             "total": "Grade of the submission", "rubric": "Rubric"}
+
+
+def sync_plain(v):
+    """El valor como queda tras pasar por un json, y sin compartir nada con el original."""
+    return json.loads(json.dumps(v, ensure_ascii=False))
+
+
+def sync_same(a, b) -> bool:
+    if a is _MISSING or b is _MISSING:
+        return a is b
+    return a == b or (a is not None and b is not None and sync_plain(a) == sync_plain(b))
+
+
+def sync_merge(sec: str, a: list, b: list) -> tuple[list, object]:
+    """Funde dos versiones de un dato, [{ordenador: cuando}, valor].
+
+    Devuelve la que vale y, si las dos cambiaron sin verse, el valor que se
+    queda fuera (_MISSING si no se pierde nada). Da lo mismo en que orden se
+    fundan: todos los ordenadores llegan al mismo resultado."""
+    va, vb = a[0], b[0]
+    if all(vb.get(d, 0) >= t for d, t in va.items()):
+        return (a if va == vb else b), _MISSING
+    if all(va.get(d, 0) >= t for d, t in vb.items()):
+        return a, _MISSING
+    vv = {d: max(va.get(d, 0), vb.get(d, 0)) for d in {**va, **vb}}
+    if a[1] is None or b[1] is None or sync_same(a[1], b[1]):
+        return [vv, b[1] if a[1] is None else a[1]], _MISSING
+    gana, pierde = sorted((a, b), reverse=True, key=lambda e: (
+        max(e[0].values(), default=0), json.dumps(e[1], sort_keys=True)))
+    if sec == "bank":                   # las frases de los dos, sin repetir
+        juntas = list(gana[1])
+        juntas += [f for f in pierde[1] if f not in juntas]
+        return [vv, juntas], _MISSING
+    return [vv, gana[1]], pierde[1]
+
+
+def sync_clean(sec: str, v):
+    """Un valor que viene de fuera, comprobado; _MISSING si no se entiende."""
+    if v is None:
+        return None
+
+    def uno(limpia, crudo):
+        return limpia({"x": crudo}).get("x", _MISSING)
+    try:
+        if sec in ("grade", "comment"):
+            n = uno(clean_notes, {sec: v})
+            return n if n is _MISSING else n.get(sec, _MISSING)
+        if sec == "frames":
+            r = uno(clean_reviews, [v])
+            return r if r is _MISSING else r[0]
+        if sec == "time":
+            r = uno(clean_times, [v])
+            return r if r is _MISSING else r[0]
+        if sec == "edit":
+            return dict(empty_edit(), **sync_plain(v)) if isinstance(v, dict) else _MISSING
+        if sec == "student":
+            return v if isinstance(v, str) and v.strip() else _MISSING
+        if sec in SYNC_SETS or sec in ("folder", "in_cat"):
+            return True if v is True else _MISSING
+        if sec == "color":
+            return QColor(v).name() if isinstance(v, str) and v and QColor(v).isValid() \
+                else _MISSING
+        if sec == "in_vfolder":
+            return v if is_virtual_folder(v) else _MISSING
+        if sec in ("vfolder", "cat"):
+            if not isinstance(v, dict) or (sec == "vfolder" and not (
+                    isinstance(v.get("name"), str) and v["name"].strip())):
+                return _MISSING
+            return {k: x if isinstance(x, str) else "" for k, x in
+                    ((k, v.get(k)) for k in ("name", "color", "parent"))}
+        if sec == "rubric":
+            r = clean_rubric(v)
+            return _MISSING if r is None else r
+        if sec == "bank":
+            return clean_phrases(v) if isinstance(v, list) else _MISSING
+        limpia = {"marks": clean_video_marks, "arcs": clean_arcs, "splines": clean_splines,
+                  "rubric_of": clean_folder_rubrics, "levels": clean_rubric_marks,
+                  "total": clean_folder_grades}.get(sec)
+        return uno(limpia, v) if limpia is not None else _MISSING
+    except (TypeError, ValueError, AttributeError, KeyError):
+        return _MISSING
+
+
+def bank_keys(bancos: list[dict]) -> list[str]:
+    """Un nombre distinto para cada banco de frases, en su orden."""
+    out = []
+    for b in bancos:
+        nombre, n = b["name"], 2
+        while nombre in out:
+            nombre = "%s (%d)" % (b["name"], n)
+            n += 1
+        out.append(nombre)
+    return out
+
+
+def sync_flatten(t: dict, rubricas: list, bancos: list) -> dict:
+    """La biblioteca en datos sueltos: {(que es, ruta, detalle): valor}."""
+    out: dict = {}
+    for p, n in t["notes"].items():
+        if n.get("grade") is not None:
+            out["grade", p, ""] = n["grade"]
+        if (n.get("comment") or "").strip():
+            out["comment", p, ""] = n["comment"]
+    for p, lista in t["video_reviews"].items():
+        for a in lista:
+            out["frames", p, str(a["ms"])] = a
+    for p, tramos in t["times"].items():
+        for tr in tramos:
+            sub = "%d%s" % (tr[0], "m" if len(tr) > 2 else "")
+            n = 2
+            while ("time", p, sub) in out:
+                sub = "%s#%d" % (sub.split("#")[0], n)
+                n += 1
+            out["time", p, sub] = tr
+    for sec, campo in SYNC_DICTS.items():
+        for p, v in t[campo].items():
+            if v is None or v in ("", [], {}) or (sec == "edit" and is_empty_edit(v)):
+                continue
+            out[sec, p, ""] = v
+    for sec, campo in SYNC_SETS.items():
+        for p in t[campo]:
+            out[sec, p, ""] = True
+    for p in t["folders"]:
+        out["folder", p, ""] = True
+    for k, c in t["folder_colors"].items():
+        out[("color", "", k) if is_virtual_folder(k) else ("color", k, "")] = c
+
+    def virtuales(lista, madre):
+        for vf in lista:
+            out["vfolder", "", vf["id"]] = {"name": vf["name"], "color": vf.get("color") or "",
+                                            "parent": madre}
+            hijos = vf.get("items") or []
+            for p in hijos:
+                if isinstance(p, str):
+                    out["in_vfolder", p, ""] = vf["id"]
+            virtuales([h for h in hijos if isinstance(h, dict)], vf["id"])
+    virtuales(t["virtual_folders"], "")
+
+    def cats(lista, madre):
+        for c in lista:
+            out["cat", "", c["name"]] = {"name": c["name"], "color": c["color"], "parent": madre}
+            for p in c["images"]:
+                out["in_cat", p, c["name"]] = True
+            cats(c["children"], c["name"])
+    cats(t["categories"], "")
+    for r in rubricas:
+        out["rubric", "", r["id"]] = r
+    for nombre, b in zip(bank_keys(bancos), bancos):
+        if b["phrases"] or nombre != "Phrases":     # el vacio de serie no cuenta
+            out["bank", "", nombre] = b["phrases"]
+    return out
+
+
+def _sync_virtual(viejas: list, vfs: list, dentro: list) -> list:
+    """Las carpetas virtuales con los cambios de fuera puestos."""
+    out = copy.deepcopy(viejas)
+    for _p, vid, v in vfs:
+        sitio = locate_vfolder_item(out, vid)
+        if v is None:
+            if sitio is not None:           # lo de dentro sube a donde estaba ella
+                lista, i, madre = sitio
+                lista[i:i + 1] = [h for h in lista[i].get("items") or []
+                                  if madre is not None or isinstance(h, dict)]
+        elif sitio is None:
+            out.append({"id": vid, "name": v["name"].strip(), "color": v["color"], "items": []})
+        else:
+            sitio[0][sitio[1]].update(name=v["name"].strip(), color=v["color"])
+    for _p, vid, v in vfs:
+        if v is None:
+            continue
+        lista, i, madre = locate_vfolder_item(out, vid)
+        if (madre["id"] if madre else "") == v["parent"]:
+            continue
+        vf = lista[i]
+        destino = find_vfolder(out, v["parent"]) if v["parent"] else None
+        if destino is not None and not vfolder_contains(vf, destino["id"]):
+            lista.pop(i)
+            destino.setdefault("items", []).append(vf)
+        elif not v["parent"]:
+            lista.pop(i)
+            out.append(vf)
+    for p, _s, vid in dentro:
+        sitio = locate_vfolder_item(out, p)
+        if sitio is not None and sitio[2] is not None and sitio[2]["id"] == vid:
+            continue
+        destino = find_vfolder(out, vid) if vid else None
+        if vid and destino is None:
+            continue
+        if sitio is not None:
+            sitio[0].pop(sitio[1])
+        if destino is not None:
+            destino.setdefault("items", []).append(p)
+    return out
+
+
+def _sync_cats(viejas: list, cambios: list, dentro: list) -> list:
+    """Las categorias con los cambios de fuera puestos."""
+    out = copy.deepcopy(viejas)
+    for _p, nombre, v in cambios:
+        sitio = locate_cat(out, nombre)
+        if v is None:
+            if sitio is not None:
+                lista, i = sitio
+                lista[i:i + 1] = lista[i]["children"]
+        elif sitio is None:
+            out.append({"name": nombre, "color": v["color"] or PALETTE[0],
+                        "images": [], "children": []})
+        elif v["color"]:
+            sitio[0][sitio[1]]["color"] = v["color"]
+    for _p, nombre, v in cambios:
+        if v is None:
+            continue
+        lista, i = locate_cat(out, nombre)
+        c = lista[i]
+        destino = find_cat(out, v["parent"]) if v["parent"] else None
+        nueva = destino["children"] if destino is not None else out
+        if nueva is lista or (v["parent"] and destino is None) or \
+                (destino is not None and find_cat([c], destino["name"]) is not None):
+            continue
+        lista.pop(i)
+        nueva.append(c)
+    for p, nombre, v in dentro:
+        c = find_cat(out, nombre)
+        if c is None:
+            continue
+        if v is None:
+            c["images"] = [x for x in c["images"] if x != p]
+        elif p not in c["images"]:
+            c["images"].append(p)
+    return out
+
+
+def sync_apply(t: dict, cambios: dict, memo: dict):
+    """Pone en 't' (la biblioteca, o una foto de deshacer) lo que ha cambiado
+    fuera: {(que es, ruta, detalle): valor o None}. Lo que cambia es siempre una
+    copia: las fotos de deshacer comparten trozos entre ellas, y 'memo' hace que
+    lo sigan compartiendo."""
+    por: dict[str, list] = {}
+    for (sec, p, sub), v in cambios.items():
+        por.setdefault(sec, []).append((p, sub, v))
+
+    def poner(campo: str, cambia):
+        if campo not in t:
+            return
+        viejo = t[campo]
+        clave = (campo, id(viejo))
+        if clave not in memo:
+            memo[clave] = (cambia(viejo), viejo)    # el viejo, vivo: su id no se reutiliza
+        t[campo] = memo[clave][0]
+
+    def notas(viejo):
+        out = dict(viejo)
+        for sec in ("grade", "comment"):
+            for p, _s, v in por.get(sec, ()):
+                n = dict(out.get(p) or {})
+                n.pop(sec, None)
+                if v is not None:
+                    n[sec] = v
+                out[p] = n
+                if not n:
+                    del out[p]
+        return out
+
+    def por_ruta(sec, clave, orden):
+        """Listas por ruta (anotaciones, tramos de tiempo) de las que cambian unas piezas."""
+        def cambia(viejo):
+            out = dict(viejo)
+            de: dict[str, dict] = {}
+            for p, sub, v in por[sec]:
+                de.setdefault(p, {})[sub] = v
+            for p, subs in de.items():
+                piezas = clave(p, out.get(p) or [])
+                for sub, v in subs.items():
+                    piezas.pop(sub, None)
+                    if v is not None:
+                        piezas[sub] = copy.deepcopy(v)
+                if piezas:
+                    # con el mismo momento manda el detalle: el mismo orden en todos
+                    out[p] = [v for _s, v in sorted(piezas.items(), key=lambda kv: (
+                        orden(kv[1]), len(kv[0]), kv[0]))]
+                else:
+                    out.pop(p, None)
+            return out
+        return cambia
+
+    def diccionario(sec):
+        def cambia(viejo):
+            out = dict(viejo)
+            for p, sub, v in por[sec]:
+                if v is None:
+                    out.pop(p or sub, None)
+                else:
+                    out[p or sub] = copy.deepcopy(v)
+            return out
+        return cambia
+
+    def conjunto(sec):
+        def cambia(viejo):
+            return (set(viejo) | {p for p, _s, v in por[sec] if v}) \
+                - {p for p, _s, v in por[sec] if not v}
+        return cambia
+
+    def tramos(p, lista):
+        vacio = dict.fromkeys(SYNC_FIELDS, {})
+        return {k[2]: v for k, v in sync_flatten(dict(vacio, times={p: lista}), [], []).items()}
+
+    if "grade" in por or "comment" in por:
+        poner("notes", notas)
+    if "frames" in por:
+        poner("video_reviews", por_ruta("frames", lambda p, l: {str(a["ms"]): a for a in l},
+                                        lambda a: a["ms"]))
+    if "time" in por:
+        poner("times", por_ruta("time", tramos, lambda x: x[0]))
+    for sec, campo in SYNC_DICTS.items():
+        if sec in por:
+            poner(campo, diccionario(sec))
+    for sec, campo in SYNC_SETS.items():
+        if sec in por:
+            poner(campo, conjunto(sec))
+    if "color" in por:
+        poner("folder_colors", diccionario("color"))
+    if "folder" in por:
+        fuera = {p for p, _s, v in por["folder"] if not v}
+        poner("folders", lambda viejo: list(dict.fromkeys(
+            [p for p in viejo if p not in fuera] + [p for p, _s, v in por["folder"] if v])))
+    if "vfolder" in por or "in_vfolder" in por:
+        poner("virtual_folders", lambda viejo: _sync_virtual(
+            viejo, por.get("vfolder", []), por.get("in_vfolder", [])))
+    if "cat" in por or "in_cat" in por:
+        poner("categories", lambda viejo: _sync_cats(
+            viejo, por.get("cat", []), por.get("in_cat", [])))
+
+
+def disk_spelling(raiz: str, rel: str, lista=os.listdir) -> str:
+    """La ruta tal como esta escrita en el disco. Un nombre con tildes que salio
+    de un Mac puede llegar descompuesto (e + tilde), y Windows y Linux lo tienen
+    por otro archivo: sin esto, la nota de 'García' no encontraria su carpeta."""
+    actual = raiz
+    for parte in rel.split("/"):
+        if parte.isascii():
+            actual = os.path.join(actual, parte)
+            continue
+        try:
+            nombres = lista(actual)
+        except OSError:
+            nombres = []
+        if parte not in nombres:
+            parte = next((n for n in nombres
+                          if unicodedata.normalize("NFC", n) == parte), parte)
+        actual = os.path.join(actual, parte)
+    return actual
+
+
+def cloud_folders() -> list[str]:
+    """Las carpetas de nube que se ven en este ordenador."""
+    casa = Path.home()
+    vistas: list[str] = []
+
+    def anade(p):
+        p = canon_path(os.path.normpath(str(p)))
+        if os.path.isdir(p) and p not in vistas:
+            vistas.append(p)
+    try:
+        if MAC:
+            for p in sorted((casa / "Library/CloudStorage").iterdir()):
+                if p.name.startswith("GoogleDrive"):
+                    for hijo in ("My Drive", "Mi unidad"):      # la raiz no admite archivos
+                        anade(p / hijo)
+                elif not p.name.startswith("."):
+                    anade(p)
+        elif sys.platform.startswith("win"):
+            import winreg
+            clave = r"Software\Microsoft\OneDrive\Accounts"
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, clave) as cuentas:
+                    for i in range(winreg.QueryInfoKey(cuentas)[0]):
+                        with winreg.OpenKey(cuentas, winreg.EnumKey(cuentas, i)) as c:
+                            try:
+                                anade(winreg.QueryValueEx(c, "UserFolder")[0])
+                            except OSError:
+                                pass
+            except OSError:
+                pass
+        for p in sorted(casa.glob("OneDrive*")) + [casa / "Dropbox"]:
+            if not p.is_symlink():              # en el Mac, un atajo a CloudStorage
+                anade(p)
+    except OSError:
+        pass
+    return vistas
+
+
+def write_gz(destino: Path, datos: dict):
+    """De golpe: quien lo lea nunca ve medio archivo. (OneDrive no sube los .tmp.)"""
+    tmp = destino.with_name(destino.name + ".tmp")
+    tmp.write_bytes(gzip.compress(json.dumps(
+        datos, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), 3))
+    os.replace(tmp, destino)
+
+
+def read_gz(ruta) -> dict:
+    d = json.loads(gzip.decompress(Path(ruta).read_bytes()).decode("utf-8"))
+    if not isinstance(d, dict):
+        raise ValueError("not a sync file")
+    return d
+
+
+def read_sync_folders(raices: list[str], propio: str, vistos: dict) -> list[dict]:
+    """Lo de los otros ordenadores que ha cambiado desde la ultima vez. Puede
+    tardar (la nube baja el archivo al abrirlo): se llama fuera de la ventana."""
+    out = []
+    for raiz in raices:
+        try:
+            archivos = sorted((Path(raiz) / SYNC_DIR).glob("*" + SYNC_EXT))
+        except OSError:
+            continue
+        for f in archivos:
+            if f.name == propio:
+                continue
+            uno = {"root": raiz, "file": str(f), "data": None, "error": ""}
+            try:
+                st = f.stat()
+                uno["sig"] = (st.st_mtime_ns, st.st_size)
+                if vistos.get(str(f)) == uno["sig"]:
+                    continue
+                uno["data"] = read_gz(f)
+            except (OSError, ValueError, EOFError, zlib.error) as e:
+                uno["error"] = str(e) or type(e).__name__   # a medio bajar: otra vez sera
+            out.append(uno)
+    return out
+
+
+class _SyncReadSignals(QObject):
+    done = Signal(list)
+
+
+class _SyncRead(QRunnable):
+    def __init__(self, signals, *args):
+        super().__init__()
+        self.signals, self.args = signals, args
+
+    def run(self):
+        try:
+            out = read_sync_folders(*self.args)
+        except Exception:                       # noqa: BLE001 - un hilo no tumba la app
+            out = []
+        try:
+            self.signals.done.emit(out)
+        except RuntimeError:
+            pass                                # la ventana ya se ha cerrado
+
+
+class LibrarySync(QObject):
+    """Pone en comun la biblioteca de esta ventana con la de los otros ordenadores."""
+    changed = Signal()
+
+    def __init__(self, win: "MainWindow"):
+        super().__init__(win)
+        self.win = win
+        self.config_file = STATE_FILE.with_name("sincro.json")
+        self.state_file = STATE_FILE.with_name("sincro.estado")
+        maquina = bytes(QSysInfo.machineUniqueId()) or QSysInfo.machineHostName().encode()
+        self.device = hashlib.sha1(maquina + b"|" + os.path.normcase(
+            str(STATE_FILE.parent)).encode("utf-8", "replace")).hexdigest()[:10]
+        self.name = re.sub(r"\.(local|lan|home)$", "", QSysInfo.machineHostName()) or "Computer"
+        self.enabled = False
+        self.roots: list[str] = []
+        self.spaces: dict[str, dict] = {}       # raiz ("" lo comun) -> {entries, odd, replaced}
+        self.rev = 0
+        self.dirty = True                       # hay algo de aqui sin mirar
+        self.unpublished = True                 # y algo sin dejar en la nube
+        self.problem = ""
+        self.peers: dict[str, dict] = {}        # archivo de otro -> {name, updated, root}
+        self.last_sync = 0.0
+        self.outside = 0                        # archivos con notas fuera de las nubes elegidas
+        self._seen: dict[str, tuple] = {}
+        self._inbox: list[dict] = []
+        self._inbox_since = 0.0
+        self._busy = self._reading = self._backed_up = self._session = False
+        self._kept = 0
+        self._ages: dict[str, int] = {}
+        self._changed_at = self._dirty_since = self._looked = self._retry_at = 0.0
+        self._spelled: set[str] = set()
+        self._pool = QThreadPool(self)
+        self._pool.setMaxThreadCount(1)
+        self._signals = _SyncReadSignals()
+        self._signals.done.connect(self._on_read, Qt.ConnectionType.QueuedConnection)
+        self.timer = QTimer(self)
+        self.timer.setInterval(SYNC_TICK_MS)
+        self.timer.timeout.connect(self.tick)
+        for tienda in (win.bank_store, win.rubric_store):
+            tienda.changed.connect(self.local_changed)
+        self._load()
+
+    # ---- ajustes y estado ------------------------------------------------ #
+    def _load(self):
+        try:
+            c = json.loads(self.config_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(c, dict):
+            return
+        mismo = c.get("device") == self.device
+        self.roots = [canon_path(r) for r in c.get("roots") or [] if isinstance(r, str) and r]
+        if not mismo:
+            # la carpeta del programa se copio a otro ordenador: aqui es otro
+            # equipo, con otro nombre y sin nada sincronizado todavia
+            self.roots = [r for r in self.roots if os.path.isdir(r)]
+        elif isinstance(c.get("name"), str) and c["name"].strip():
+            self.name = c["name"].strip()
+        self.enabled = bool(c.get("enabled")) and bool(self.roots)
+        if not mismo:
+            return
+        try:
+            s = read_gz(self.state_file)
+            if s.get("device") != self.device or s.get("format") != SYNC_FORMAT:
+                return
+            espacios = {}
+            for raiz, e in s["spaces"].items():
+                espacios[raiz] = {"entries": {(a, b, c_): [vv, v] for a, b, c_, vv, v in e["entries"]},
+                                  "odd": {(a, b, c_): v for a, b, c_, v in e["odd"]},
+                                  "replaced": dict(e["replaced"]), "fresh": False}
+            self.rev = int(s["rev"])
+        except (OSError, ValueError, EOFError, KeyError, TypeError, AttributeError, zlib.error):
+            return
+        if self.win.library_sync_rev != self.rev:
+            # la biblioteca no es la de la ultima puesta en comun (una copia
+            # restaurada, un cierre a medias): lo que le falte no esta borrado
+            for e in espacios.values():
+                e["fresh"] = True
+        self.spaces = espacios
+
+    def save_config(self):
+        try:
+            tmp = self.config_file.with_name(self.config_file.name + ".tmp")
+            tmp.write_text(json.dumps({"enabled": self.enabled, "roots": self.roots,
+                                       "name": self.name, "device": self.device},
+                                      indent=1, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.config_file)
+        except OSError as e:
+            self.problem = "Could not save the sync settings: %s" % e
+
+    @staticmethod
+    def _rows(e: dict) -> list:
+        return [[*k, vv, v] for k, (vv, v) in e["entries"].items()]
+
+    def _save_state(self):
+        write_gz(self.state_file, {
+            "format": SYNC_FORMAT, "device": self.device, "rev": self.rev,
+            "spaces": {r: {"entries": self._rows(e),
+                           "odd": [[*k, v] for k, v in e["odd"].items()],
+                           "replaced": e["replaced"]} for r, e in self.spaces.items()}})
+
+    def configure(self, enabled: bool, roots: list[str], name: str | None = None):
+        """Lo del dialogo. Apagarla no borra nada, ni aqui ni en la nube."""
+        roots = list(dict.fromkeys(canon_path(os.path.normpath(r)) for r in roots))
+        self.enabled = bool(enabled) and bool(roots)
+        self.roots = roots
+        if name is not None and name.strip():
+            self.name = name.strip()
+        self.dirty = self.unpublished = True
+        self._seen.clear()
+        self._inbox.clear()
+        self.peers.clear()
+        self.problem = ""
+        self.save_config()
+        self.start()
+        self.changed.emit()
+
+    def start(self):
+        if self.enabled:
+            self._looked = 0.0
+            self.timer.start()
+        else:
+            self.timer.stop()
+
+    # ---- cuando toca ----------------------------------------------------- #
+    def local_changed(self):
+        """Algo ha cambiado aqui (lo llama cada guardado de la biblioteca)."""
+        if self._busy:
+            return
+        ahora = time.monotonic()
+        if not self.dirty:
+            self._dirty_since = ahora
+        self.dirty = True
+        self._changed_at = ahora
+
+    def hurry(self, look: bool):
+        """Al volver a la app se mira ya; al irte de ella se sube ya."""
+        if look:
+            self._looked = 0.0
+        else:
+            self._changed_at = 0.0
+        if self.enabled and self.timer.isActive():
+            QTimer.singleShot(0, self.tick)
+
+    def tick(self):
+        if not self.enabled or self._busy or self.win._closing:
+            return
+        ahora = time.monotonic()
+        if not self._reading and (not self._looked or ahora - self._looked >= SYNC_LOOK_S):
+            self._looked = ahora
+            self._reading = True
+            self._pool.start(_SyncRead(self._signals, list(self.roots),
+                                       self.device + SYNC_EXT, dict(self._seen)))
+        if self._inbox:
+            if self._can_apply(ahora):
+                self._step(self._take_inbox())
+        elif self.dirty and (ahora - self._changed_at >= SYNC_IDLE_S
+                             or ahora - self._dirty_since >= SYNC_MAX_WAIT_S):
+            self._step([])
+        elif self.unpublished and not self.dirty and ahora >= self._retry_at:
+            self._publish()
+
+    def _can_apply(self, ahora: float) -> bool:
+        w = self.win
+        if w._editors or QApplication.activeModalWidget() is not None \
+                or QApplication.activePopupWidget() is not None \
+                or QApplication.mouseButtons() != Qt.MouseButton.NoButton:
+            return False
+        quieto = w.tracker.clock() - w._activity._ultimo
+        return quieto >= SYNC_BUSY_S or ahora - self._inbox_since >= SYNC_BUSY_MAX_S
+
+    def _on_read(self, lote: list):
+        self._reading = False
+        if not self.enabled or self.win._closing:
+            return
+        for uno in lote:
+            if uno["root"] not in self.roots:
+                continue
+            if uno["data"] is None:             # a medio bajar: en la siguiente vuelta
+                self.problem = self._unread(uno)
+                continue
+            if not self._inbox:
+                self._inbox_since = time.monotonic()
+            self._inbox = [x for x in self._inbox if x["file"] != uno["file"]] + [uno]
+        self.changed.emit()
+
+    @staticmethod
+    def _unread(uno: dict) -> str:
+        return "Could not read %s yet: %s" % (os.path.basename(uno["file"]), uno["error"])
+
+    def _take_inbox(self) -> list[dict]:
+        lote, self._inbox = self._inbox, []
+        return lote
+
+    def run_now(self) -> int:
+        """Todo a la vez, sin esperar turno: el boton 'Sync now' y las pruebas."""
+        if not self.enabled or self._busy or self.win._editors:
+            return 0
+        self._inbox.clear()
+        return self._step(read_sync_folders(self.roots, self.device + SYNC_EXT, self._seen))
+
+    def close(self):
+        """Al cerrar DriloBoard: lo de aqui se queda subido."""
+        self.timer.stop()
+        self._pool.clear()
+        if self.enabled and (self.dirty or self.unpublished):
+            self._step([])
+        self._pool.waitForDone(3000)
+
+    # ---- la puesta en comun ---------------------------------------------- #
+    def _here(self) -> list[str]:
+        """Las carpetas de nube elegidas que ahora mismo estan."""
+        return [r for r in self.roots if os.path.isdir(r)]
+
+    def _live(self, raices: list[str]) -> dict[str, dict]:
+        """La biblioteca de ahora, en datos sueltos y repartida por nubes."""
+        w = self.win
+        out: dict[str, dict] = {SYNC_COMMON: {}}
+        prefijos = []
+        for r in raices:
+            out[r] = {}
+            prefijos.append((r, os.path.normcase(r.rstrip(os.sep) + os.sep)))
+        fuera = set()
+        for (sec, p, sub), v in sync_flatten({c: getattr(w, c) for c in SYNC_FIELDS},
+                                             w.rubric_store.rubrics, w.bank_store.banks).items():
+            if not p:
+                out[SYNC_COMMON][sec, "", sub] = v
+                continue
+            norma = os.path.normcase(p) + os.sep
+            for r, pre in prefijos:
+                if norma.startswith(pre):
+                    rel = p[len(pre):].replace(os.sep, "/") or "."
+                    out[r][sec, unicodedata.normalize("NFC", rel), sub] = v
+                    break
+            else:
+                if sec in ("grade", "comment", "edit", "frames"):
+                    fuera.add(p)
+        self.outside = len(fuera)
+        return out
+
+    def _to_disk(self, raiz: str, rel: str) -> str:
+        if not rel or rel == ".":
+            return raiz if rel else ""
+        if MAC or rel.isascii():
+            return canon_path(os.path.normpath(os.path.join(raiz, rel.replace("/", os.sep))))
+        return os.path.normpath(disk_spelling(raiz, rel))
+
+    def _fix_spelling(self, raices: list[str]):
+        """Lo que llego antes que su archivo se apunto con las tildes de siempre;
+        cuando el archivo ya esta, se pasa a como lo tiene escrito el disco."""
+        if MAC:
+            return
+        w, pares = self.win, {}
+        for _sec, p, _sub in sync_flatten({c: getattr(w, c) for c in SYNC_FIELDS}, [], []):
+            if p.isascii() or p in self._spelled or p in pares:
+                continue
+            if os.path.exists(p):
+                self._spelled.add(p)
+                continue
+            for r in raices:
+                if os.path.normcase(p).startswith(os.path.normcase(r.rstrip(os.sep) + os.sep)):
+                    rel = unicodedata.normalize("NFC", os.path.relpath(p, r).replace(os.sep, "/"))
+                    real = os.path.normpath(disk_spelling(r, rel))
+                    if real != p and os.path.exists(real):
+                        pares[p] = real
+        pares = list(pares.items())
+        if pares:
+            self.win._remap_folders(pares)
+
+    def _age(self, k: tuple) -> int:
+        """De cuando es, mas o menos, un dato de antes de sincronizar: la ultima
+        vez que se corrigio ese archivo (si no se sabe, es lo mas viejo)."""
+        return self._ages.get(k[1], 1)
+
+    def _take_local(self, esp: str, vivo: dict, tocadas: set):
+        """Apunta lo que ha cambiado aqui desde la ultima puesta en comun."""
+        e = self.spaces.setdefault(esp, {"entries": {}, "odd": {}, "replaced": {}, "fresh": True})
+        entradas, raras = e["entries"], e["odd"]
+        ahora = int(time.time() * 1000)
+        if e["fresh"]:
+            # la primera vez no se sabe quien cambio que: lo de aqui entra como
+            # una version mas, y lo que falte se coge de fuera
+            quien = "%s~%x" % (self.device, ahora)
+            self._ages = {}
+            for (sec, p, _sub), tr in vivo.items():
+                if sec == "time" and tr[1] > 0:
+                    self._ages[p] = max(self._ages.get(p, 1),
+                                        min(ahora, (tr[0] + tr[1]) * 1000))
+            raras.clear()
+            for k, v in vivo.items():
+                mia = [{quien: self._age(k)}, sync_plain(v)]
+                vieja = entradas.get(k)
+                if vieja is None:
+                    entradas[k] = mia
+                elif not sync_same(vieja[1], mia[1]):
+                    self._merge_one(esp, k, mia, vivo, tocadas)
+                self.unpublished = True
+            tocadas.update((esp, k) for k, x in entradas.items()
+                           if k not in vivo and x[1] is not None)
+            e["fresh"] = False
+            return
+        for k, v in vivo.items():
+            x = entradas.get(k)
+            antes = raras[k] if k in raras else x[1] if x else None
+            if sync_same(antes, v):
+                continue
+            self._stamp(entradas, k, sync_plain(v), ahora)
+            raras.pop(k, None)
+        for k, x in list(entradas.items()):
+            if k not in vivo and (raras[k] if k in raras else x[1]) is not None:
+                self._stamp(entradas, k, None, ahora)
+                raras.pop(k, None)
+
+    def _stamp(self, entradas: dict, k: tuple, v, ahora: int):
+        vv = dict(entradas[k][0]) if k in entradas else {}
+        # siempre despues de lo que ya se habia visto, aunque los relojes no casen
+        vv[self.device] = max(ahora, max(vv.values(), default=0) + 1)
+        entradas[k] = [vv, v]
+        self.unpublished = True
+
+    def _merge_one(self, esp: str, k: tuple, otra: list, vivo: dict, tocadas: set):
+        e = self.spaces[esp]
+        mia = e["entries"].get(k)
+        junta, perdida = (otra, _MISSING) if mia is None else sync_merge(k[0], mia, otra)
+        if junta is not mia:
+            e["entries"][k] = junta
+            self.unpublished = True
+        if junta is mia and k in e["odd"]:
+            return
+        actual = vivo.get(k)
+        if sync_same(junta[1], actual):
+            e["odd"].pop(k, None)
+            tocadas.discard((esp, k))
+        else:
+            tocadas.add((esp, k))
+        if perdida is not _MISSING and k[0] in SYNC_KEPT:
+            self._keep(esp, k, perdida)
+
+    def _keep(self, esp: str, k: tuple, valor):
+        guardadas = self.spaces[esp]["replaced"]
+        clave = hashlib.sha1(json.dumps([*k, valor], sort_keys=True).encode()).hexdigest()[:12]
+        if clave not in guardadas:
+            self._kept += 1
+            guardadas[clave] = {"key": list(k), "value": valor, "when": int(time.time())}
+
+    def _merge_file(self, uno: dict, vivo: dict, tocadas: set):
+        """El archivo de otro ordenador, dentro. Lo que no se entienda, fuera."""
+        d, raiz = uno["data"], uno["root"]
+        for esp, campo in ((raiz, "entries"), (SYNC_COMMON, "common")):
+            if esp not in self.spaces:
+                continue
+            for fila in d.get(campo) if isinstance(d.get(campo), list) else []:
+                try:
+                    sec, rel, sub, vv, v = fila
+                    bien = all(isinstance(x, str) for x in (sec, rel, sub)) and vv and \
+                        all(isinstance(t, int) for t in vv.values())
+                except (TypeError, ValueError, AttributeError):
+                    continue
+                if not bien or is_abs_anywhere(rel) or ".." in rel.split("/") \
+                        or bool(rel) != bool(esp):
+                    continue
+                self._merge_one(esp, (sec, rel, sub), [vv, v], vivo[esp], tocadas)
+            otras = d.get("replaced" if esp else "common_replaced")
+            for clave, r in otras.items() if isinstance(otras, dict) else ():
+                if isinstance(r, dict) and isinstance(r.get("key"), list) and len(r["key"]) == 3 \
+                        and "value" in r and isinstance(r.get("when"), int):
+                    self.spaces[esp]["replaced"].setdefault(clave, r)
+            sobran = sorted(self.spaces[esp]["replaced"].items(),
+                            key=lambda kv: -kv[1]["when"])[SYNC_REPLACED_MAX:]
+            for clave, _r in sobran:
+                del self.spaces[esp]["replaced"][clave]
+
+    def _step(self, lote: list[dict]) -> int:
+        """Una puesta en comun. Devuelve cuantos datos han llegado de fuera."""
+        w = self.win
+        self._busy = True
+        self._kept = 0
+        nombres, aviso = [], ""
+        try:
+            raices = self._here()
+            buenos = []
+            for uno in lote:
+                d = uno["data"]
+                if d is None:
+                    aviso = self._unread(uno)
+                    continue
+                if not isinstance(d.get("format"), int) or d["format"] > SYNC_FORMAT:
+                    aviso = ("%s uses a newer DriloBoard: update this one to sync with it."
+                             % (d.get("name") or "Another computer"))
+                    continue
+                if uno["root"] in raices:
+                    buenos.append(uno)
+            if buenos:
+                w.commit_note()                 # lo que estes escribiendo cuenta como tuyo
+                w._commit_panel()
+            w._save_timer.stop()
+            if not self._session:
+                # un numero nuevo cada vez que se abre: asi una copia de otro dia
+                # (backups/, .bak) se reconoce aunque no haya llegado nada de fuera
+                self._new_rev()
+                self._session = True
+            # la biblioteca, siempre antes que el estado: si se corta en medio,
+            # lo de aqui se ve como un cambio y no se pierde
+            if not w.save_state():
+                self.problem = "The library could not be saved, so nothing was synced."
+                return 0
+            self._fix_spelling(raices)
+            vivo = self._live(raices)
+            tocadas: set = set()
+            for esp in vivo:
+                self._take_local(esp, vivo[esp], tocadas)
+            for uno in buenos:
+                self._merge_file(uno, vivo, tocadas)
+                self._seen[uno["file"]] = uno["sig"]
+                nombre = str(uno["data"].get("name") or "Another computer")
+                self.peers[uno["file"]] = {"name": nombre, "root": uno["root"],
+                                           "updated": uno["data"].get("updated") or 0}
+                if nombre not in nombres:
+                    nombres.append(nombre)
+            n = self._bring_in(tocadas, raices) if tocadas else 0
+            self.dirty = False
+            self._save_state()
+            if self.unpublished:
+                self._publish()
+            else:
+                self.problem = ""
+            self.problem = self.problem or aviso
+            if buenos and not any(u["data"] is None for u in lote):
+                self.last_sync = time.time()
+            if n:
+                texto = "Synced%s: %d change%s brought in." % (
+                    " with " + ", ".join(nombres) if nombres else "", n, "" if n == 1 else "s")
+                if self._kept:
+                    texto += (" %d older version%s kept in Library ▸ Sync between computers…"
+                              % (self._kept, "" if self._kept == 1 else "s"))
+                w.statusBar().showMessage(texto, 8000)
+            return n
+        except OSError as e:
+            self.problem = "Could not save the sync state: %s" % e
+            self.dirty = True
+            self._changed_at = time.monotonic()
+            return 0
+        finally:
+            self._busy = False
+            self.changed.emit()
+
+    def _new_rev(self):
+        self.rev = max(self.rev + 1, int(time.time() * 1000))
+        self.win.library_sync_rev = self.rev
+
+    def _bring_in(self, tocadas: set, raices: list[str]) -> int:
+        cambios = {}
+        for esp, e in self.spaces.items():      # en el orden en que venian
+            for k, x in e["entries"].items():
+                v = sync_clean(k[0], x[1]) if (esp, k) in tocadas else _MISSING
+                if v is not _MISSING:
+                    cambios[k[0], self._to_disk(esp, k[1]) if esp else "", k[2]] = v
+        if cambios:
+            self._backup(sum(1 for v in cambios.values() if v is None) > 20)
+            self.win.apply_synced(cambios)
+        self._new_rev()
+        self.win._save_timer.stop()
+        self.win.save_state()
+        # lo que no haya entrado tal cual (de una version mas nueva, por
+        # ejemplo) se apunta: asi no parece un cambio hecho aqui
+        queda = self._live(raices)
+        for esp, k in tocadas:
+            e = self.spaces[esp]
+            ahora = queda.get(esp, {}).get(k)
+            if sync_same(ahora, e["entries"][k][1]):
+                e["odd"].pop(k, None)
+            else:
+                e["odd"][k] = None if ahora is None else sync_plain(ahora)
+        return len(cambios)
+
+    def _backup(self, siempre: bool):
+        """La biblioteca de antes de que entre lo de fuera: una por sesion, y
+        otra cada vez que vaya a borrar muchas cosas."""
+        if self._backed_up and not siempre:
+            return
+        try:
+            carpeta = STATE_FILE.parent / "backups"
+            carpeta.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(STATE_FILE, carpeta / (
+                "before-sync-%s.json" % datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")))
+            for vieja in sorted(carpeta.glob("before-sync-*.json"))[:-SYNC_BACKUPS]:
+                vieja.unlink(missing_ok=True)
+            self._backed_up = True
+        except OSError:
+            pass
+
+    def _publish(self):
+        """Deja lo de aqui en cada nube, en el archivo de este ordenador."""
+        comun = self.spaces.get(SYNC_COMMON)
+        if comun is None:
+            return
+        fallo = ""
+        for r in self._here():
+            e = self.spaces.get(r)
+            if e is None:
+                continue
+            try:
+                carpeta = Path(r) / SYNC_DIR
+                carpeta.mkdir(exist_ok=True)
+                write_gz(carpeta / (self.device + SYNC_EXT), {
+                    "app": APP_NAME, "version": VERSION, "format": SYNC_FORMAT,
+                    "device": self.device, "name": self.name, "updated": int(time.time()),
+                    "entries": self._rows(e), "common": self._rows(comun),
+                    "replaced": e["replaced"], "common_replaced": comun["replaced"]})
+            except OSError as err:              # la nube lo tiene cogido, o no hay sitio
+                fallo = "Could not write to %s: %s" % (os.path.basename(r), err)
+        faltan = [r for r in self.roots if not os.path.isdir(r)]
+        self.unpublished = bool(fallo or faltan)
+        self._retry_at = time.monotonic() + SYNC_LOOK_S
+        if fallo:
+            self.problem = fallo
+        elif faltan:
+            self.problem = "Not found on this computer: %s" % ", ".join(faltan)
+        else:
+            self.problem = ""
+
+    # ---- las versiones que se quedaron fuera ----------------------------- #
+    def replaced(self) -> list[dict]:
+        out = []
+        for esp, e in self.spaces.items():
+            for clave, r in e["replaced"].items():
+                out.append(dict(r, space=esp, id=clave))
+        return sorted(out, key=lambda r: -r["when"])
+
+    def put_back(self, r: dict) -> bool:
+        """Vuelve a poner una version que se quedo fuera: es un cambio de aqui,
+        que se deshace con Ctrl+Z y viaja a los otros."""
+        sec, rel, sub = r["key"]
+        v = sync_clean(sec, r["value"])
+        if v is None or v is _MISSING or (rel and not os.path.isdir(r["space"])):
+            return False
+        self.win.commit_note()
+        self.win.push_undo("put back a replaced version")
+        self.win.apply_synced({(sec, self._to_disk(r["space"], rel) if rel else "", sub): v},
+                              undo_too=False)
+        self.win.touch()
+        return True
+
+
+def replaced_text(r: dict) -> str:
+    """Lo que decia una version que se quedo fuera, en corto."""
+    sec, v = r["key"][0], r["value"]
+    if sec in ("grade", "total") and isinstance(v, (int, float)):
+        return format_grade(v)
+    if sec in ("comment", "student") and isinstance(v, str):
+        return v
+    if sec == "frames" and isinstance(v, dict):
+        return (v.get("comment") or "").strip() or "(a drawing)"
+    if sec == "rubric" and isinstance(v, dict):
+        return str(v.get("name") or "")
+    return "(%s)" % SYNC_KEPT.get(sec, sec).lower()
+
+
+class SyncDialog(QDialog):
+    """Library > Sync between computers."""
+
+    def __init__(self, win: "MainWindow"):
+        super().__init__(win)
+        self.win = win
+        self._shown = None
+        self.setWindowTitle("%s — Sync between computers" % APP_NAME)
+        self.resize(640, 640)
+        intro = QLabel(
+            "Mark on any of your computers and find it on the others. Tick the <b>cloud "
+            "folders</b> where the submissions are (OneDrive, Google Drive, Dropbox…) and do "
+            "the same on each computer. Grades, comments, drawings, rubrics, marking time, "
+            "folders and phrases travel inside a <b>%s</b> folder in each one; what belongs "
+            "to one cloud folder never goes into another.<br><br>Before moving to the other "
+            "computer, let the cloud finish uploading. If the same thing was changed on both, "
+            "the latest wins and the other version is kept below." % SYNC_DIR)
+        intro.setWordWrap(True)
+        self.chk = QCheckBox("Sync this computer")
+        self.lst = QListWidget()
+        self.lst.setFixedHeight(110)
+        self.txt_name = QLineEdit(win.sync.name)
+        self.txt_name.setMaxLength(60)
+        anade = QPushButton("Add a folder…")
+        anade.clicked.connect(self.add_root)
+        fila = QHBoxLayout()
+        fila.addWidget(QLabel("This computer is called"))
+        fila.addWidget(self.txt_name, 1)
+        fila.addWidget(anade)
+        self.lbl = QLabel()
+        self.lbl.setWordWrap(True)
+        self.lbl.setTextFormat(Qt.TextFormat.RichText)
+        self.b_now = QPushButton("Sync now")
+        self.b_now.clicked.connect(self.sync_now)
+        self.old = QTreeWidget()
+        self.old.setHeaderLabels(["Date", "File", "What", "The version not used"])
+        self.old.setRootIsDecorated(False)
+        for i, ancho in enumerate((130, 160, 130)):
+            self.old.setColumnWidth(i, ancho)
+        self.old.itemSelectionChanged.connect(
+            lambda: self.b_back.setEnabled(bool(self.old.selectedItems())))
+        self.b_back = QPushButton("Put this one back")
+        self.b_back.setEnabled(False)
+        self.b_back.clicked.connect(self.put_back)
+        aplica = QPushButton("Apply")
+        aplica.clicked.connect(self.apply)
+        cerrar = QPushButton("Close")
+        cerrar.clicked.connect(self.close)
+        pie = QHBoxLayout()
+        pie.addWidget(self.b_back)
+        pie.addStretch(1)
+        for b in (self.b_now, aplica, cerrar):
+            pie.addWidget(b)
+        lay = QVBoxLayout(self)
+        lay.addWidget(intro)
+        lay.addWidget(self.chk)
+        lay.addWidget(self.lst)
+        lay.addLayout(fila)
+        lay.addWidget(self.lbl)
+        lay.addWidget(QLabel("<b>Replaced versions</b>"))
+        lay.addWidget(self.old, 1)
+        lay.addLayout(pie)
+        win.sync.changed.connect(self.refresh)
+        self.load()
+
+    def load(self):
+        s = self.win.sync
+        self.chk.setChecked(s.enabled or not s.roots)
+        self.txt_name.setText(s.name)
+        self.lst.clear()
+        usadas = [r for r in cloud_folders()
+                  if any(f == r or f.startswith(r + os.sep) for f in self.win.folders)
+                  or os.path.isdir(os.path.join(r, SYNC_DIR))]
+        for r in list(dict.fromkeys(s.roots + cloud_folders())):
+            self._add_item(r, r in s.roots or (not s.roots and r in usadas))
+        self.refresh()
+
+    def _add_item(self, ruta: str, puesta: bool):
+        casa = str(Path.home()) + os.sep
+        it = QListWidgetItem("~" + os.sep + ruta[len(casa):] if ruta.startswith(casa) else ruta)
+        it.setData(Qt.ItemDataRole.UserRole, ruta)
+        it.setToolTip(ruta)
+        it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+        it.setCheckState(Qt.CheckState.Checked if puesta else Qt.CheckState.Unchecked)
+        self.lst.addItem(it)
+
+    def add_root(self):
+        ruta = QFileDialog.getExistingDirectory(
+            self, "The cloud folder with the submissions", str(Path.home()))
+        if ruta:
+            self._add_item(canon_path(os.path.normpath(ruta)), True)
+
+    def ticked(self) -> list[str]:
+        items = [self.lst.item(i) for i in range(self.lst.count())]
+        return [i.data(Qt.ItemDataRole.UserRole) for i in items if i.checkState() == Qt.CheckState.Checked]
+
+    def apply(self) -> bool:
+        raices = self.ticked()
+        if self.chk.isChecked() and not raices:
+            QMessageBox.information(self, APP_NAME, "Tick at least one cloud folder.")
+            return False
+        dentro = [(a, b) for a in raices for b in raices if a != b and b.startswith(a + os.sep)]
+        if dentro:
+            QMessageBox.information(self, APP_NAME, "One of those folders is inside another:\n%s"
+                                    "\n\nTick only the outer one." % dentro[0][1])
+            return False
+        self.win.sync.configure(self.chk.isChecked(), raices, self.txt_name.text())
+        if self.win.sync.enabled:
+            self.win.sync.run_now()
+        self.refresh()
+        return True
+
+    def sync_now(self):
+        s = self.win.sync
+        if not s.enabled or s.roots != self.ticked() or not self.chk.isChecked():
+            self.apply()
+        else:
+            s.run_now()
+
+    def put_back(self):
+        it = self.old.currentItem()
+        if it is not None and self.win.sync.put_back(it.data(0, Qt.ItemDataRole.UserRole)):
+            self.win.statusBar().showMessage(
+                keys_text("Put back. Ctrl+Z undoes it."), 5000)
+
+    def refresh(self):
+        s = self.win.sync
+        lineas = []
+        if not s.enabled:
+            lineas.append("Off: nothing leaves this computer.")
+        else:
+            otros: dict[str, int] = {}
+            for p in s.peers.values():
+                otros[p["name"]] = max(otros.get(p["name"], 0), int(p["updated"]))
+            for nombre, cuando in sorted(otros.items()):
+                lineas.append("<b>%s</b>: its last changes are from %s at %s." % (
+                    html.escape(nombre), fecha(cuando), hora(cuando)))
+            if not otros:
+                lineas.append("No other computer seen yet: switch this on there too.")
+            if s.outside:
+                lineas.append("%d marked file%s outside the ticked folders: %s only here." % (
+                    s.outside, " is" if s.outside == 1 else "s are",
+                    "it stays" if s.outside == 1 else "they stay"))
+            if s.problem:
+                lineas.append("<b>%s</b>" % html.escape(s.problem))
+        self.lbl.setText("<br>".join(lineas))
+        viejas = s.replaced()
+        firma = (_blind, [r["id"] for r in viejas])
+        if firma == self._shown:                # que no se pierda la elegida
+            return
+        self._shown = firma
+        self.old.clear()
+        for r in viejas:
+            sec, rel, _sub = r["key"]
+            nombre = "—" if not rel else "(hidden)" if _blind else "/".join(rel.split("/")[-2:])
+            it = QTreeWidgetItem([
+                "%s %s" % (fecha(r["when"]), hora(r["when"])), nombre,
+                SYNC_KEPT.get(sec, sec), " ".join(replaced_text(r).split())[:200]])
+            it.setToolTip(3, replaced_text(r))
+            it.setData(0, Qt.ItemDataRole.UserRole, r)
+            self.old.addTopLevelItem(it)
+        self.b_back.setEnabled(False)
 
 
 # --------------------------------------------------------------------------- #
@@ -34328,6 +35660,7 @@ def main():
     win.show()
     win.mcp = McpServer(win)                # a partir de aqui una IA puede manejarla
     win.mcp.start()
+    win.sync.start()                        # y se mira si hay algo de los otros ordenadores
     QTimer.singleShot(0, win.save_progress)     # al dia desde que se abre, sin tocar nada
     codigo = app.exec()
     if _restart_requested:

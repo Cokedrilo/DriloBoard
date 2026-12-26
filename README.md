@@ -1,7 +1,7 @@
 # DriloBoard - Image viewer and reviewer
 
-[![Download](https://img.shields.io/badge/Download-Windows%20portable%20·%2061%20MB-2ea44f?style=for-the-badge&logo=windows)](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.5.0-portable-win64.zip)
-[![Download](https://img.shields.io/badge/Download-macOS%20portable%20·%2038%20MB-2ea44f?style=for-the-badge&logo=apple)](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.5.0-portable-macos.zip)
+[![Download](https://img.shields.io/badge/Download-Windows%20portable%20·%2061%20MB-2ea44f?style=for-the-badge&logo=windows)](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.6.0-portable-win64.zip)
+[![Download](https://img.shields.io/badge/Download-macOS%20portable%20·%2038%20MB-2ea44f?style=for-the-badge&logo=apple)](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.6.0-portable-macos.zip)
 [![Release](https://img.shields.io/github/v/release/Cokedrilo/DriloBoard)](https://github.com/Cokedrilo/DriloBoard/releases/latest)
 [![Licence](https://img.shields.io/github/license/Cokedrilo/DriloBoard)](LICENSE)
 
@@ -15,14 +15,14 @@ sheets, before/after comparisons.
 
 ### ⬇ Try it in one minute
 
-**[Download DriloBoard for Windows](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.5.0-portable-win64.zip)** → unzip anywhere → run
+**[Download DriloBoard for Windows](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.6.0-portable-win64.zip)** → unzip anywhere → run
 `DriloBoard.exe`.
 
 Nothing is installed, nothing is written to the registry, and it runs happily
 from a USB stick. Windows will warn about an unknown publisher the first time
 (the executable is not signed): *More info* → *Run anyway*.
 
-**[Download DriloBoard for Mac](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.5.0-portable-macos.zip)**
+**[Download DriloBoard for Mac](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.6.0-portable-macos.zip)**
 → unzip → open `DriloBoard.app` inside the `DriloBoard` folder. For Apple
 Silicon (M1 or later), macOS 13 or later; on an Intel Mac, run it
 [from source](#from-source). [First launch on a Mac](#macos).
@@ -491,7 +491,7 @@ the time twice.
 
 ### Prebuilt Windows package
 
-[**Download the ZIP**](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.5.0-portable-win64.zip)
+[**Download the ZIP**](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.6.0-portable-win64.zip)
 (61 MB) — or browse every version under
 [Releases](https://github.com/Cokedrilo/DriloBoard/releases). Unpack it
 anywhere: hard disk, USB stick, network share.
@@ -508,7 +508,7 @@ with status 0 if everything is in place.
 
 ### Prebuilt Mac package
 
-[**Download the ZIP**](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.5.0-portable-macos.zip)
+[**Download the ZIP**](https://github.com/Cokedrilo/DriloBoard/releases/latest/download/DriloBoard-3.6.0-portable-macos.zip)
 (38 MB). It unzips to a `DriloBoard` folder holding `DriloBoard.app` and a
 short read-me. Keep the app in that folder: the library and the thumbnail
 cache are created **next to the app** (never inside it), so the folder is
@@ -636,6 +636,31 @@ On Windows the command is `DriloBoard.exe --mcp`; from source,
   `~/.ssh/authorized_keys` (`restrict,command="/path/to/…/DriloBoard --mcp"
   ssh-ed25519 AAAA…`): that key cannot open a shell, only talk to DriloBoard.
 
+### Sync between computers
+
+Mark on one computer and carry on with the other: *Library ▸ Sync between
+computers…*, **on each of them**. Tick the **cloud folders** where the
+submissions are (OneDrive, Google Drive, Dropbox…), leave *Sync this computer* on
+and press **Apply**. Your changes are written about 15 seconds after the last one
+and when you close; the other computer's come in as soon as the cloud brings them
+(never while you are typing). **Let the cloud finish uploading before you switch.**
+
+- **What travels**: grades, comments, edits and drawings, video annotations,
+  rubrics and scores, marking time, folders, virtual folders, colours, categories,
+  removed and *Not submitted* files, folders done and phrase banks. The theme, the
+  window, the shortcuts, the DeepL key and the *Rewrite formally* settings do not.
+- **How**: each cloud folder gets a `DriloBoard sync` folder with one file per
+  computer, and each computer writes only its own. **What belongs to one cloud
+  never goes into another**; phrases, rubrics and the names of categories and
+  virtual folders, which belong to none, go in all of them. Submissions are never
+  touched, and DriloBoard itself does not go online.
+- **The same thing changed on both**: the latest wins and the other is kept under
+  *Replaced versions*, with **Put this one back**. A deletion never beats a change
+  it had not seen. The first time, both libraries are joined.
+- `Ctrl+Z` undoes your changes, not the ones that came in. A copy is kept in
+  `backups/before-sync-…json` first, and if you restore an old library or it gets
+  damaged, what is missing comes back from the cloud.
+
 ## Where your things live
 
 Everything sits next to the program:
@@ -650,6 +675,7 @@ Everything sits next to the program:
 | `traduccion.json` | your DeepL key, if you use the translate button — private, never exported or committed |
 | `redaccion.json` | the instructions, style example and model of *Rewrite formally* — never exported or committed |
 | `rubricas.json` | your rubrics (criteria, weights and levels) — what you scored with them is in `biblioteca.json` |
+| `sincro.json`, `sincro.estado` | which cloud folders this computer syncs through, and what it last synced |
 | `cache/` | thumbnails already generated — safe to delete, it rebuilds |
 
 `avance.json` lets a planner or a spreadsheet say how a marking job is going

@@ -24,6 +24,9 @@ redaccion.json
 redaccion.json.tmp
 rubricas.json
 avance.json
+sincro.json*
+sincro.estado*
+*.drilosync
 avance.tmp
 rubricas.tmp
 .DS_Store

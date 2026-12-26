@@ -21,7 +21,7 @@ botón *Export*.
 ## Arrancar
 
 **Versión portable (lo normal).** Descomprime
-`DriloBoard-3.5.0-portable-win64.zip` donde quieras —disco, USB, carpeta de
+`DriloBoard-3.6.0-portable-win64.zip` donde quieras —disco, USB, carpeta de
 red— y ejecuta `DriloBoard.exe`. No instala nada ni escribe en el registro.
 La biblioteca y la caché de miniaturas se crean **dentro de esa misma
 carpeta**, así que copiándola te llevas también toda la clasificación.
@@ -30,7 +30,7 @@ La primera vez Windows puede avisar de que el origen es desconocido (el
 ejecutable no está firmado): *Más información* → *Ejecutar de todas formas*.
 
 **Versión portable para Mac.** Descomprime
-`DriloBoard-3.5.0-portable-macos.zip`: sale una carpeta `DriloBoard` con
+`DriloBoard-3.6.0-portable-macos.zip`: sale una carpeta `DriloBoard` con
 `DriloBoard.app` dentro. Es para Mac con Apple Silicon (M1 o posterior) y macOS
 13 Ventura o posterior; en un Mac Intel, desde el código fuente. Igual que en
 Windows, la biblioteca y la caché se crean **en esa carpeta, junto a la app**
@@ -698,6 +698,40 @@ Para que salga todo:
 - «⚠ Además, 2 sin nada que ver» son entregas en las que DriloBoard no encuentra
   nada que enseñar, casi siempre un `.zip` sin descomprimir. No cuentan entre las
   entregas hasta que las descomprimes.
+
+## Sincronizar entre ordenadores
+
+Corrige en uno y sigue en el otro, sin exportar ni importar nada. Menú
+**Library** ▸ *Sync between computers…*, **en cada ordenador**:
+
+1. Marca las **carpetas de la nube** donde están las entregas (OneDrive, Google
+   Drive, Dropbox…). Salen solas las que encuentra; *Add a folder…* añade otra.
+2. Deja puesta *Sync this computer* y pulsa **Apply**.
+
+A partir de ahí va solo: lo tuyo se sube unos 15 segundos después de tu último
+cambio y al cerrar, y lo del otro entra en cuanto la nube lo baja (si estás
+escribiendo, espera a que pares). **Antes de cambiar de ordenador, deja que la
+nube termine de subir.**
+
+- **Qué viaja**: notas, comentarios (también el general), ediciones y dibujos,
+  anotaciones de vídeo, rúbricas y lo puntuado, tiempo de corrección, carpetas,
+  carpetas virtuales y sus colores, categorías, lo quitado, lo *Not submitted*,
+  las carpetas corregidas y los bancos de frases. **Qué no**: el tema, el tamaño
+  de la ventana, los atajos, la clave de DeepL y los ajustes de *Rewrite formally*.
+- **Cómo**: en cada nube queda una carpeta `DriloBoard sync` con un archivo por
+  ordenador. Cada uno escribe solo el suyo, así que no se pisan. **Lo de una nube
+  no pasa a otra**; las frases, las rúbricas y los nombres de categorías y
+  carpetas virtuales, que no son de ninguna, van en todas. Las entregas no se tocan.
+- **Si cambias lo mismo en los dos** sin que se hayan visto, gana lo más reciente
+  y la otra versión queda en *Replaced versions*, con **Put this one back**. La
+  nota y el comentario van por separado, y cada fotograma anotado también. Un
+  borrado nunca gana a un cambio que no había visto.
+- **La primera vez** se juntan las dos bibliotecas, sin borrar nada.
+- `Ctrl+Z` deshace lo tuyo, no lo que llegó del otro. Antes de que entre algo se
+  guarda una copia, `backups/before-sync-…json`. Si restauras una copia vieja o
+  la biblioteca se daña, lo que falte se recupera de la nube.
+- Lo que esté **fuera** de las nubes marcadas se queda solo en ese ordenador; el
+  diálogo te dice cuántos archivos son.
 
 ## Importar y exportar la biblioteca
 
